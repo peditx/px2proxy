@@ -391,7 +391,7 @@ async fn handle_udp_associate(
     if let Some(chain) = chain.clone() {
         let reader_relay = relay.clone();
         let reader_clients = clients.clone();
-        let mut reader_sock = chain.sock;
+        let reader_sock = chain.sock;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
             loop {
@@ -406,7 +406,7 @@ async fn handle_udp_associate(
                     continue;
                 };
                 let target = parsed.addr;
-                let client = match clients.lock() {
+                let client = match reader_clients.lock() {
                     Ok(m) => m.get(&target).copied(),
                     Err(_) => None,
                 };
