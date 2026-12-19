@@ -343,7 +343,7 @@ async fn handle_udp_associate(
     } else {
         bind_ip
     };
-    let relay = UdpSocket::bind((bind_ip, 0)).await?;
+    let relay = Arc::new(UdpSocket::bind((bind_ip, 0)).await?);
     let relay_addr = relay.local_addr()?;
 
     // Advertise the relay address to the client.

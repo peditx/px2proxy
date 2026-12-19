@@ -209,7 +209,6 @@ pub async fn start_core(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -299,7 +298,6 @@ pub async fn wait_for_port(
 pub async fn stop_core(mut child: Child) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         if let Some(pid) = child.id() {
             let _ = Command::new("taskkill")
                 .args(["/F", "/T", "/PID", &pid.to_string()])
