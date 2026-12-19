@@ -17,13 +17,31 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    // "Restart as Admin" marks the elevated relaunch: that instance must take
+    // over instead of handing off to this (non-elevated) one through the
+    // single-instance plugin, which would silently kill it.
+    let elevated_relaunch = std::env::var_os("PX2_ELEVATED_RELAUNCH").is_some();
+    std::env::remove_var("PX2_ELEVATED_RELAUNCH");
+    #[cfg(windows)]
+    let takeover = windows_startup(elevated_relaunch);
+    #[cfg(not(windows))]
+    let _ = elevated_relaunch;
+    #[cfg(not(windows))]
+    let takeover = false;
+
+    let builder = tauri::Builder::default();
+    let builder = if takeover {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.set_focus();
             }
         }))
+    };
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
@@ -37,9 +55,22 @@ pub fn run() {
             std::fs::create_dir_all(data_dir.join("cores"))?;
             std::fs::create_dir_all(data_dir.join("configs"))?;
 
-            let state = AppState::new(data_dir);
+            let state = AppState::new(data_dir.clone());
             logs::install_logger();
             app.manage(state);
+
+            // A previous run that died without cleanup (crash, task-manager
+            // kill) can leave its core process holding the tunnel ports.
+            #[cfg(windows)]
+            {
+                std::thread::spawn(move || engine::kill_orphan_cores(&data_dir));
+            }
+
+            // Window close: honor minimize-to-tray; otherwise shut down
+            // cleanly (kill the core, stop the engine) so nothing is orphaned.
+            if let Some(w) = app.get_webview_window("main") {
+                install_close_handler(app.handle().clone(), w);
+            }
 
             // System tray (best-effort; non-fatal on headless/dev).
             if let Err(e) = build_tray(app) {
@@ -71,6 +102,7 @@ pub fn run() {
             commands::health_check,
             commands::probe_node_cmd,
             commands::probe_all,
+            commands::ping_reference,
             commands::set_app_rule,
             commands::bulk_app_rule,
             commands::add_custom_app,
@@ -96,6 +128,127 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// Close button: hide to tray (the default, like every VPN client) or run a
+/// clean shutdown. Never lets the process die with a live core child.
+fn install_close_handler(app: tauri::AppHandle, w: tauri::WebviewWindow) {
+    let w2 = w.clone();
+    w.on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let minimize = app
+                .try_state::<AppState>()
+                .map(|s| {
+                    s.store
+                        .try_read()
+                        .map(|g| g.settings.minimize_to_tray)
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true);
+            if minimize {
+                let _ = w2.hide();
+            } else {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = handle.try_state::<AppState>() {
+                        let _ = commands::disconnect(state).await;
+                    }
+                    handle.exit(0);
+                });
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Windows: elevation takeover + watcher
+// ---------------------------------------------------------------------------
+
+/// Runs the Windows startup dance: singleton mutex, takeover-flag watcher.
+/// Returns true when this process is an elevated instance taking over from a
+/// running non-elevated one — it must skip the single-instance plugin, which
+/// would otherwise hand off to the old instance and kill us (making "run as
+/// administrator" a silent no-op).
+#[cfg(windows)]
+fn windows_startup(elevated_relaunch: bool) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    // Hold the singleton mutex for the lifetime of the process.
+    let name: Vec<u16> = "Local\\px2proxy-singleton"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: NUL-terminated name; the handle is intentionally leaked so the
+    // mutex lives exactly as long as this process.
+    unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let elevated = commands::admin_flag();
+
+    start_takeover_watcher();
+
+    if elevated && (already_running || elevated_relaunch) {
+        // Signal the running instance to shut down cleanly, then run
+        // without the single-instance plugin.
+        let _ = std::fs::write(takeover_flag_path(), std::process::id().to_string());
+        logs::record(
+            models::LogLevel::Info,
+            "app",
+            "elevated instance taking over from a running non-elevated one",
+        );
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn takeover_flag_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("px2proxy-elevated-takeover.flag")
+}
+
+/// Every instance watches for the takeover flag. A non-elevated instance
+/// yields to an elevated one: it kills its core child and exits (the OS closes
+/// its WinDivert handles with the process, so the network recovers at once).
+#[cfg(windows)]
+fn start_takeover_watcher() {
+    std::thread::Builder::new()
+        .name("px2proxy-elevate".into())
+        .spawn(|| {
+            let elevated = commands::admin_flag();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                let path = takeover_flag_path();
+                if !path.exists() {
+                    continue;
+                }
+                // Consume the flag. Stale flags (>15s, e.g. written by an
+                // instance that found no runner) are ignored, not acted on.
+                let fresh = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|t| {
+                        std::time::SystemTime::now()
+                            .duration_since(t)
+                            .map(|d| d < std::time::Duration::from_secs(15))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                let _ = std::fs::remove_file(&path);
+                if !fresh || elevated {
+                    continue;
+                }
+                let pid = commands::CORE_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
+                if pid != 0 {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                        .status();
+                }
+                std::process::exit(0);
+            }
+        })
+        .ok();
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -152,7 +305,17 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     let _ = w.hide();
                 }
             }
-            "quit" => app.exit(0),
+            // Clean shutdown: disconnect (kill core, stop engine) then exit —
+            // never leave an orphaned core holding the tunnel ports.
+            "quit" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(state) = handle.try_state::<AppState>() {
+                        let _ = commands::disconnect(state).await;
+                    }
+                    handle.exit(0);
+                });
+            }
             _ => {}
         });
 

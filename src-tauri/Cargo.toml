@@ -1,6 +1,6 @@
 [package]
 name = "px2proxy"
-version = "0.3.0"
+version = "0.3.1"
 description = "px2proxy — Windows split-tunnel proxy client with per-app routing and UDP forwarding"
 authors = ["PeDitX"]
 edition = "2021"
@@ -40,6 +40,7 @@ parking_lot = "0.12"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Networking_WinSock",

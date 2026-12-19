@@ -10,6 +10,15 @@ use anyhow::Result;
 use serde::Serialize;
 use tauri::{Manager, State};
 
+/// PID of the running core child process. Kept in a global so the elevation
+/// takeover watcher (a plain thread without tauri state access) can kill it
+/// when this instance is replaced by an elevated one. 0 = no core running.
+pub static CORE_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn set_core_pid(pid: Option<u32>) {
+    CORE_CHILD_PID.store(pid.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FullState {
@@ -297,9 +306,39 @@ pub async fn get_engine_stats(state: State<'_, AppState>) -> Result<Option<WdSta
     Ok(engine_stats_inner(&state).await)
 }
 
+/// Live reference ping in ms — the first configured health-check host,
+/// measured directly when disconnected and through the tunnel when connected.
+/// This is what the Overview "Ping" readout shows (never a stored value).
+#[tauri::command]
+pub async fn ping_reference(state: State<'_, AppState>) -> Result<Option<f64>, String> {
+    let (up, host) = {
+        let up = state.upstream.read().await.clone();
+        let s = state.store.read().await;
+        (up, s.settings.health_check_host.clone())
+    };
+    let host = host
+        .split(',')
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("google.com:443");
+    let (h, p) = match host.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) => (h.to_string(), port),
+            Err(_) => (host.to_string(), 443),
+        },
+        None => (host.to_string(), 443),
+    };
+    let timeout = std::time::Duration::from_secs(5);
+    let ms = match &up {
+        Upstream::Direct => crate::health::tcp_probe(&h, p, timeout).await.ok(),
+        other => crate::health::probe_via(other, &h, p, timeout).await.ok(),
+    };
+    Ok(ms)
+}
+
 /// Whether this process runs elevated (the WinDivert driver needs it).
 #[cfg(windows)]
-fn admin_flag() -> bool {
+pub(crate) fn admin_flag() -> bool {
     use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
     // SAFETY: plain Win32 query, no inputs.
     let admin = unsafe { IsUserAnAdmin() };
@@ -321,6 +360,9 @@ pub fn is_admin() -> bool {
 async fn restart_as_admin_inner() -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let exe = std::env::current_exe().map_err(|e| err(e))?;
+    // Marker for the elevated instance: it must NOT hand off to this process
+    // through the single-instance plugin (which would kill it), it takes over.
+    std::env::set_var("PX2_ELEVATED_RELAUNCH", "1");
     let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
     let file: Vec<u16> = exe
         .to_string_lossy()
@@ -746,6 +788,7 @@ pub async fn connect(
             match engine::start_core(&node, &settings, &state.data_dir, rdir.as_deref()).await {
                 Ok(started) => {
                     let engine_name = format!("{:?}", started.engine);
+                    set_core_pid(started.child.id());
                     *state.upstream.write().await = Upstream::Core {
                         host: "127.0.0.1".into(),
                         port: started.socks_port,
@@ -762,6 +805,7 @@ pub async fn connect(
                 }
                 Err(e) => {
                     let msg = err(e);
+                    set_core_pid(None);
                     *state.status.write().await = ConnStatusPayload {
                         status: ConnStatus::Error,
                         node_id: Some(node.id.clone()),
@@ -793,6 +837,7 @@ pub async fn connect(
                 engine::stop_core(child).await;
             }
         }
+        set_core_pid(None);
         let msg = err(e);
         *state.status.write().await = ConnStatusPayload {
             status: ConnStatus::Error,
@@ -829,6 +874,30 @@ pub async fn connect(
     *state.status.write().await = status.clone();
     logs::record(LogLevel::Info, "tunnel", format!("connected — {} via {}", node.name, node.protocol));
 
+    // Honest post-connect check: if the server cannot actually carry traffic,
+    // the logs say so instead of the UI showing a silently dead tunnel.
+    {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let state = app2.state::<AppState>();
+            let up = state.upstream.read().await.clone();
+            let timeout = std::time::Duration::from_secs(8);
+            match crate::health::probe_via(&up, "google.com", 443, timeout).await {
+                Ok(ms) => logs::record(
+                    LogLevel::Info,
+                    "health",
+                    format!("post-connect check ok — {ms:.0} ms through the tunnel"),
+                ),
+                Err(e) => logs::record(
+                    LogLevel::Error,
+                    "health",
+                    format!("post-connect check FAILED — the server is unreachable, no traffic will flow: {e:#}"),
+                ),
+            }
+        });
+    }
+
     Ok(status)
 }
 
@@ -840,6 +909,8 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload,
             engine::stop_core(child).await;
         }
     }
+    drop(tunnel);
+    set_core_pid(None);
     stop_wd_engine(&state).await;
     *state.upstream.write().await = Upstream::Direct;
     let status = ConnStatusPayload {

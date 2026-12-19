@@ -39,6 +39,8 @@ interface OverviewViewProps {
   appRules: Record<string, AppRuleState>;
   favorites: string[];
   healthStatus: { googleMs: number | null; cloudflareMs: number | null; checking: boolean };
+  /** Live reference ping (ms), polled by App — never a stored value. */
+  pingMs: number | null;
   onToggleConnection: () => void;
   onChangeMode: (mode: RoutingMode) => void;
   onRunHealthCheck: () => void;
@@ -136,6 +138,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   appRules,
   favorites,
   healthStatus,
+  pingMs,
   onToggleConnection,
   onChangeMode,
   onRunHealthCheck,
@@ -320,7 +323,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   Ping
                 </div>
                 <div className="font-display text-2xl font-bold tnum leading-tight text-[#A3E635]">
-                  {activeNode.latencyMs}
+                  {pingMs !== null ? pingMs : '—'}
                   <span className="ms-0.5 text-xs font-medium text-[#8B97AA]">ms</span>
                 </div>
               </div>

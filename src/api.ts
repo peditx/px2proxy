@@ -131,6 +131,7 @@ export const api = {
   connect: (nodeId: string | null) => invoke<ConnStatusPayload>('connect', { nodeId }),
   disconnect: () => invoke<ConnStatusPayload>('disconnect'),
   healthCheck: () => invoke<HealthSnapshot>('health_check'),
+  pingReference: () => invoke<number | null>('ping_reference'),
   probeAll: () => invoke<ProbeResult[]>('probe_all'),
 
   setAppRule: (id: string, action: RoutingAction, udpBoost: boolean | null) =>

@@ -384,7 +384,7 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
         .unwrap_or_else(|| "px2proxy.exe".to_string());
     let mut exclude_names: HashSet<String> = HashSet::new();
     exclude_names.insert(own_name.clone());
-    for n in ["sing-box.exe", "xray.exe", "aether.exe"] {
+    for n in ["sing-box.exe", "xray.exe", "aether.exe", "xray-pattn.exe"] {
         exclude_names.insert(n.to_string());
     }
 

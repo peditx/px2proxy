@@ -123,7 +123,6 @@ export default function App() {
   const [status, setStatus] = useState<ConnStatusPayload>(IDLE_STATUS);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const seededNode = useRef(false);
   const [sessionSeconds, setSessionSeconds] = useState(0);
   // Real throughput: engine stats polled every second while connected,
   // converted to Mbps deltas (the chart's unit).
@@ -138,6 +137,8 @@ export default function App() {
     cloudflareMs: number | null;
     checking: boolean;
   }>({ googleMs: null, cloudflareMs: null, checking: false });
+  // Live reference ping for the Overview readout (real probe, every 5s).
+  const [pingMs, setPingMs] = useState<number | null>(null);
   const [isProbing, setIsProbing] = useState(false);
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
 
@@ -247,6 +248,26 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(t);
   }, [isConnected]);
+
+  // Live reference ping — direct when disconnected, through the tunnel when
+  // connected. This is what the Overview "Ping" readout shows.
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const ms = await api.pingReference();
+        if (alive) setPingMs(ms !== null ? Math.round(ms) : null);
+      } catch {
+        if (alive) setPingMs(null);
+      }
+    };
+    void tick();
+    const t = window.setInterval(() => void tick(), 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, []);
 
   const handleRunHealthCheck = useCallback(async () => {
     setHealthStatus((s) => ({ ...s, checking: true }));
@@ -746,6 +767,7 @@ export default function App() {
                 appRules={appRules}
                 favorites={favorites}
                 healthStatus={healthStatus}
+                pingMs={pingMs}
                 onToggleConnection={handleToggleConnection}
                 onChangeMode={(mode: RoutingMode) => void handleUpdateSettings({ routingMode: mode })}
                 onRunHealthCheck={handleRunHealthCheck}

@@ -227,6 +227,12 @@ pub async fn start_core(
             (
                 identity.clone(),
                 vec![
+                    // Explicit protocol/scan/IP flags: without them Aether
+                    // asks interactive questions on first run, which hangs a
+                    // GUI-spawned child. These three = "nothing asked".
+                    "--masque".into(),
+                    "--balanced".into(),
+                    "-4".into(),
                     "--bind".into(),
                     format!("127.0.0.1:{socks_port}"),
                     "--http-proxy".into(),
@@ -381,5 +387,74 @@ pub fn engine_label(engine: CoreEngine) -> &'static str {
         CoreEngine::Wireguard => "sing-box (WireGuard)",
         CoreEngine::Aether => "Aether (WARP)",
         CoreEngine::PattN => "PattN (Xray)",
+    }
+}
+/// Kills core processes left behind by a previous run that died without
+/// cleanup (crash, task-manager kill, forced exit): any process whose image
+/// file lives in `{data_dir}/cores`. Called at startup so an orphaned
+/// xray/sing-box/aether can never hold the tunnel ports hostage.
+#[cfg(windows)]
+pub fn kill_orphan_cores(data_dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    let cores = cores_dir(data_dir);
+    let cores_prefix: String = cores.to_string_lossy().to_lowercase();
+    let own_pid = std::process::id();
+
+    // SAFETY: standard ToolHelp iteration; handles closed on every path.
+    let orphans: Vec<u32> = unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            Vec::new()
+        } else {
+            let mut found = Vec::new();
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut e) != 0;
+            while ok {
+                let pid = e.th32ProcessID;
+                if pid != own_pid && pid != 0 && pid != 4 {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        let got = QueryFullProcessImageNameW(
+                            h,
+                            PROCESS_NAME_WIN32,
+                            buf.as_mut_ptr(),
+                            &mut len,
+                        );
+                        CloseHandle(h);
+                        if got != 0 {
+                            let path = String::from_utf16_lossy(&buf[..len as usize])
+                                .to_lowercase();
+                            if path.starts_with(&cores_prefix) {
+                                found.push(pid);
+                            }
+                        }
+                    }
+                }
+                ok = Process32NextW(snap, &mut e) != 0;
+            }
+            CloseHandle(snap);
+            found
+        }
+    };
+
+    for pid in orphans {
+        log::warn!("killing orphaned core process {pid} from a previous run");
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
     }
 }

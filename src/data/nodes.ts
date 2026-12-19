@@ -9,23 +9,12 @@ import type {
   SubscriptionSource,
 } from '../types/proxy';
 
-export const DEFAULT_SUBSCRIPTIONS: SubscriptionSource[] = [
-  {
-    id: 'sub-eu-gaming',
-    name: 'EU Low-Ping Gaming Pack',
-    url: 'https://sub.px2proxy.net/api/v1/client/subscribe?token=demo-eu-pack',
-    userAgent: 'sing-box',
-    updateIntervalHours: 12,
-    lastUpdated: 'Today, 20:15',
-    nodeCount: 3,
-    usedGb: 42.6,
-    totalGb: 250,
-  },
-];
+export const DEFAULT_SUBSCRIPTIONS: SubscriptionSource[] = [];
 
 // Aether is a standalone WARP client: no server to fill in — connecting
-// registers an identity with Cloudflare and serves SOCKS5 locally. Seeded
-// into an empty store on first run so the app works out of the box.
+// registers an identity with Cloudflare and serves SOCKS5 locally. The
+// backend seeds it into an empty store on first run so the app works out of
+// the box; this constant is the frontend reference for the same node.
 export const AETHER_NODE: ProxyNode = {
   id: 'aether-warp',
   name: 'Cloudflare WARP (Aether)',
@@ -45,105 +34,6 @@ export const AETHER_NODE: ProxyNode = {
 
 export const DEFAULT_NODES: ProxyNode[] = [
   AETHER_NODE,
-  {
-    id: 'fra-hy2',
-    name: 'Frankfurt Game-01',
-    country: 'Germany',
-    city: 'Frankfurt',
-    region: 'Europe',
-    protocol: 'Hysteria 2',
-    core: 'sing-box',
-    host: 'de-fra1.px2proxy.net',
-    port: 443,
-    latencyMs: 38,
-    lossPercent: 0.0,
-    loadPercent: 24,
-    gamingReady: true,
-    source: 'subscription',
-    subscriptionId: 'sub-eu-gaming',
-  },
-  {
-    id: 'ams-vless',
-    name: 'Amsterdam Reality',
-    country: 'Netherlands',
-    city: 'Amsterdam',
-    region: 'Europe',
-    protocol: 'VLESS',
-    core: 'xray',
-    host: 'nl-ams2.px2proxy.net',
-    port: 443,
-    latencyMs: 44,
-    lossPercent: 0.0,
-    loadPercent: 31,
-    gamingReady: true,
-    source: 'subscription',
-    subscriptionId: 'sub-eu-gaming',
-  },
-  {
-    id: 'ist-hy2',
-    name: 'Istanbul Bridge',
-    country: 'Turkey',
-    city: 'Istanbul',
-    region: 'Middle East',
-    protocol: 'Hysteria 2',
-    core: 'sing-box',
-    host: 'tr-ist1.px2proxy.net',
-    port: 8443,
-    latencyMs: 26,
-    lossPercent: 0.1,
-    loadPercent: 42,
-    gamingReady: true,
-    source: 'preset',
-  },
-  {
-    id: 'dxb-wg',
-    name: 'Dubai Direct UDP',
-    country: 'UAE',
-    city: 'Dubai',
-    region: 'Middle East',
-    protocol: 'WireGuard',
-    core: 'wireguard',
-    host: 'ae-dxb1.px2proxy.net',
-    port: 51820,
-    latencyMs: 34,
-    lossPercent: 0.0,
-    loadPercent: 19,
-    gamingReady: true,
-    source: 'manual',
-  },
-  {
-    id: 'sgp-hy2',
-    name: 'Singapore APAC',
-    country: 'Singapore',
-    city: 'Singapore',
-    region: 'Asia',
-    protocol: 'Hysteria 2',
-    core: 'hysteria2',
-    host: 'sg-sin1.px2proxy.net',
-    port: 443,
-    latencyMs: 89,
-    lossPercent: 0.2,
-    loadPercent: 36,
-    gamingReady: true,
-    source: 'subscription',
-    subscriptionId: 'sub-eu-gaming',
-  },
-  {
-    id: 'nyc-ss',
-    name: 'New York Shadowsocks',
-    country: 'United States',
-    city: 'New York',
-    region: 'North America',
-    protocol: 'Shadowsocks',
-    core: 'sing-box',
-    host: 'us-nyc1.px2proxy.net',
-    port: 8388,
-    latencyMs: 118,
-    lossPercent: 0.1,
-    loadPercent: 28,
-    gamingReady: true,
-    source: 'manual',
-  },
 ];
 
 export function protocolToCore(protocol: ProtocolType): CoreEngine {
