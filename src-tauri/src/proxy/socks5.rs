@@ -467,19 +467,23 @@ async fn handle_udp_associate(
                 } else if chain.is_none() {
                     // Raw response from a target (direct mode): wrap and send back.
                     let target = src;
-                    if let Ok(m) = clients.lock() {
-                        if let Some(client) = m.get(&target).copied() {
-                            let mut out = Vec::with_capacity(n + 8);
-                            out.extend_from_slice(&[0, 0]);
-                            out.push(0x01);
-                            match target.ip() {
-                                IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
-                                IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
-                            }
-                            out.extend_from_slice(&target.port().to_be_bytes());
-                            out.extend_from_slice(packet);
-                            let _ = relay.send_to(&out, client).await;
+                    // Copy the client addr and drop the guard before awaiting
+                    // (std MutexGuard is not Send).
+                    let client = match clients.lock() {
+                        Ok(m) => m.get(&target).copied(),
+                        Err(_) => None,
+                    };
+                    if let Some(client) = client {
+                        let mut out = Vec::with_capacity(n + 8);
+                        out.extend_from_slice(&[0, 0]);
+                        out.push(0x01);
+                        match target.ip() {
+                            IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
+                            IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
                         }
+                        out.extend_from_slice(&target.port().to_be_bytes());
+                        out.extend_from_slice(packet);
+                        let _ = relay.send_to(&out, client).await;
                     }
                 }
             }
