@@ -1,0 +1,541 @@
+import React, { useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  Check,
+  Copy,
+  Plus,
+  Power,
+  ShieldCheck,
+  ShieldOff,
+  Zap,
+} from 'lucide-react';
+import type {
+  AppRuleState,
+  ProxyNode,
+  ProxySettings,
+  RoutingMode,
+  ServiceApp,
+  ServiceCategory,
+  ViewTab,
+} from '../types/proxy';
+import type { TranslationDict } from '../data/i18n';
+import { ServiceLogo } from './ServiceLogo';
+
+const HERO_TEXTURE = '/src/assets/images/px2proxy_hero_banner_1797655409781.jpg';
+
+interface OverviewViewProps {
+  t: TranslationDict;
+  isConnected: boolean;
+  isConnecting: boolean;
+  sessionSeconds: number;
+  throughputHistory: Array<{ down: number; up: number }>;
+  activeNode: ProxyNode;
+  settings: ProxySettings;
+  services: ServiceApp[];
+  appRules: Record<string, AppRuleState>;
+  healthStatus: { googleMs: number | null; cloudflareMs: number | null; checking: boolean };
+  onToggleConnection: () => void;
+  onChangeMode: (mode: RoutingMode) => void;
+  onRunHealthCheck: () => void;
+  onToggleCategoryPreset: (category: ServiceCategory, enable: boolean) => void;
+  onToggleAppQuick: (id: string) => void;
+  onNavigate: (tab: ViewTab) => void;
+  onOpenImport: () => void;
+}
+
+function formatDuration(totalSeconds: number): string {
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  return [hrs, mins, secs].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+function DualTelemetryChart({
+  history,
+}: {
+  history: Array<{ down: number; up: number }>;
+}) {
+  const width = 320;
+  const height = 84;
+  const maxVal = 72;
+  const step = history.length > 1 ? width / (history.length - 1) : width;
+
+  const buildPath = (vals: number[]) => {
+    const pts = vals.map((v, i) => {
+      const x = i * step;
+      const y = height - Math.min(1, v / maxVal) * (height - 10) - 5;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return `M ${pts.join(' L ')}`;
+  };
+
+  const downPath = buildPath(history.map((h) => h.down));
+  const upPath = buildPath(history.map((h) => h.up));
+  const downArea = `${downPath} L ${width},${height} L 0,${height} Z`;
+
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} className="h-[88px] w-full" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="px2DownGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#A3E635" stopOpacity="0.32" />
+          <stop offset="100%" stopColor="#A3E635" stopOpacity="0.01" />
+        </linearGradient>
+      </defs>
+      {/* Subtle oscilloscope grid lines */}
+      {[20, 42, 64].map((y) => (
+        <line
+          key={y}
+          x1="0"
+          y1={y}
+          x2={width}
+          y2={y}
+          stroke="rgba(255,255,255,0.05)"
+          strokeDasharray="3 4"
+        />
+      ))}
+      <path d={downArea} fill="url(#px2DownGrad)" />
+      <path d={downPath} fill="none" stroke="#A3E635" strokeWidth="2" strokeLinejoin="round" />
+      <path d={upPath} fill="none" stroke="#38BDF8" strokeWidth="1.6" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+const STREAM_DECK_IDS = [
+  'deadlock',
+  'cod-warzone',
+  'nfs-unbound',
+  'valorant',
+  'cs2',
+  'dota2',
+  'fortnite',
+  'minecraft',
+  'discord',
+  'discord-voice',
+  'steam',
+  'epic',
+  'chatgpt',
+  'claude',
+  'spotify',
+  'youtube',
+];
+
+export const OverviewView: React.FC<OverviewViewProps> = ({
+  t,
+  isConnected,
+  isConnecting,
+  sessionSeconds,
+  throughputHistory,
+  activeNode,
+  settings,
+  services,
+  appRules,
+  healthStatus,
+  onToggleConnection,
+  onChangeMode,
+  onRunHealthCheck,
+  onToggleCategoryPreset,
+  onToggleAppQuick,
+  onNavigate,
+  onOpenImport,
+}) => {
+  const [copiedEndpoint, setCopiedEndpoint] = useState(false);
+
+  const routedApps = useMemo(
+    () => services.filter((s) => appRules[s.id]?.action === 'proxy'),
+    [services, appRules],
+  );
+
+  const streamDeckApps = useMemo(
+    () =>
+      STREAM_DECK_IDS.map((id) => services.find((s) => s.id === id)).filter(
+        (s): s is ServiceApp => Boolean(s),
+      ),
+    [services],
+  );
+
+  const latest = throughputHistory[throughputHistory.length - 1] ?? { down: 0, up: 0 };
+
+  const handleCopyEndpoint = async () => {
+    try {
+      await navigator.clipboard.writeText(`${settings.localHost}:${settings.localPort}`);
+    } catch {
+      // ignore
+    }
+    setCopiedEndpoint(true);
+    window.setTimeout(() => setCopiedEndpoint(false), 1500);
+  };
+
+  const modeList: Array<{ id: RoutingMode; label: string }> = [
+    { id: 'split', label: t.home.modeSplit },
+    { id: 'full', label: t.home.modeFull },
+    { id: 'system-proxy', label: t.home.modeSystemProxy },
+    { id: 'direct', label: t.home.modeDirect },
+  ];
+
+  const categories: ServiceCategory[] = ['games', 'discord', 'launchers', 'ai', 'music', 'social'];
+
+  return (
+    <div className="space-y-4">
+      {/* PRIMARY GAMING COCKPIT */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* LEFT: TACTICAL REACTOR CONNECT STAGE */}
+        <section className="chamfer-card panel-ridge relative flex flex-col justify-between overflow-hidden border border-[#283347] bg-[#0D1118] p-5 lg:col-span-6">
+          {/* Atmospheric carbon fiber artwork */}
+          <img
+            src={HERO_TEXTURE}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-35"
+          />
+          <div
+            className={`pointer-events-none absolute inset-0 transition-opacity duration-500 ${
+              isConnected ? 'opacity-100' : 'opacity-45'
+            }`}
+            style={{
+              background: isConnected
+                ? 'radial-gradient(circle at 50% 45%, rgba(163,230,53,0.16) 0%, rgba(11,14,20,0.86) 58%, rgba(7,9,13,0.96) 100%)'
+                : 'radial-gradient(circle at 50% 45%, rgba(56,189,248,0.06) 0%, rgba(11,14,20,0.88) 60%, rgba(7,9,13,0.97) 100%)',
+            }}
+          />
+
+          {/* Top Bar inside Reactor */}
+          <div className="relative z-10 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-display text-xs font-semibold uppercase tracking-wider">
+              {isConnected ? (
+                <ShieldCheck className="h-4 w-4 text-[#A3E635]" />
+              ) : (
+                <ShieldOff className="h-4 w-4 text-[#6C7787]" />
+              )}
+              <span className={isConnected ? 'text-[#A3E635]' : 'text-[#9BA6B6]'}>
+                {isConnecting
+                  ? t.connecting
+                  : isConnected
+                    ? t.protected
+                    : t.unprotected}
+              </span>
+            </div>
+
+            <button
+              onClick={handleCopyEndpoint}
+              className="inline-flex items-center gap-1.5 rounded border border-[#2A3648] bg-[#07090D]/90 px-2.5 py-1 font-mono text-[11px] tnum text-[#CBD5E1] hover:border-[#A3E635]/60"
+            >
+              <span>
+                {settings.localHost}:{settings.localPort}
+              </span>
+              {copiedEndpoint ? (
+                <Check className="h-3 w-3 text-[#A3E635]" />
+              ) : (
+                <Copy className="h-3 w-3 text-[#6C7787]" />
+              )}
+            </button>
+          </div>
+
+          {/* CENTER: MULTI-RING ESPORTS POWER REACTOR */}
+          <div className="relative z-10 my-3 flex flex-col items-center justify-center">
+            <div className="relative flex h-52 w-52 items-center justify-center">
+              {/* Outer rotating calibration SVG ring */}
+              <svg
+                viewBox="0 0 220 220"
+                className={`pointer-events-none absolute inset-0 h-full w-full ${
+                  isConnecting ? 'animate-reactor-fast' : 'animate-reactor-slow'
+                }`}
+                aria-hidden="true"
+              >
+                <circle
+                  cx="110"
+                  cy="110"
+                  r="102"
+                  fill="none"
+                  stroke={isConnected ? 'rgba(163,230,53,0.45)' : 'rgba(148,163,184,0.18)'}
+                  strokeWidth="1.5"
+                  strokeDasharray="10 8"
+                />
+                <circle
+                  cx="110"
+                  cy="110"
+                  r="90"
+                  fill="none"
+                  stroke={isConnected ? 'rgba(163,230,53,0.22)' : 'rgba(148,163,184,0.1)'}
+                  strokeWidth="1"
+                  strokeDasharray="3 6"
+                />
+              </svg>
+
+              {/* Corner reticle ticks */}
+              <svg
+                viewBox="0 0 220 220"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+                aria-hidden="true"
+              >
+                <path
+                  d="M110 4v12M110 204v12M4 110h12M204 110h12"
+                  stroke={isConnected ? '#A3E635' : '#3B485E'}
+                  strokeWidth="2.5"
+                />
+              </svg>
+
+              {/* Main physical tactile Connect button */}
+              <button
+                onClick={onToggleConnection}
+                disabled={isConnecting}
+                aria-label={isConnected ? t.disconnect : t.connect}
+                className={`group relative flex h-36 w-36 flex-col items-center justify-center gap-1.5 rounded-full border-2 transition-all duration-200 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#A3E635]/40 ${
+                  isConnected
+                    ? 'border-[#BEF264] bg-[#A3E635] text-[#07090D] shadow-[0_0_55px_rgba(163,230,53,0.38)] hover:scale-[1.03]'
+                    : isConnecting
+                      ? 'border-[#F59E0B] bg-[#1E1A11] text-[#F59E0B]'
+                      : 'border-[#334155] bg-gradient-to-b from-[#1A2230] to-[#0D1219] text-[#F1F5F9] shadow-[inset_0_2px_0_rgba(255,255,255,0.08),0_12px_32px_rgba(0,0,0,0.65)] hover:border-[#A3E635] hover:text-[#A3E635] hover:scale-[1.03]'
+                }`}
+              >
+                <Power className="h-10 w-10 transition-transform duration-150 group-active:scale-95" strokeWidth={2.4} />
+                <span className="font-display text-sm font-bold uppercase tracking-widest">
+                  {isConnecting
+                    ? 'SYNC'
+                    : isConnected
+                      ? t.disconnect
+                      : t.connect}
+                </span>
+              </button>
+            </div>
+
+            {/* Esports Readout Bar */}
+            <div className="mt-1 flex items-center gap-6">
+              <div className="text-center">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-[#6C7787]">
+                  Ping
+                </div>
+                <div className="font-display text-2xl font-bold tnum leading-tight text-[#A3E635]">
+                  {activeNode.latencyMs}
+                  <span className="ms-0.5 text-xs font-medium text-[#8B97AA]">ms</span>
+                </div>
+              </div>
+              <div className="h-7 w-px bg-[#242E3F]" />
+              <div className="text-center">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-[#6C7787]">
+                  {t.home.session}
+                </div>
+                <div className="font-mono text-xl font-semibold tnum leading-tight text-[#F1F5F9]">
+                  {isConnected ? formatDuration(sessionSeconds) : '00:00:00'}
+                </div>
+              </div>
+              <div className="h-7 w-px bg-[#242E3F]" />
+              <div className="text-center">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-[#6C7787]">
+                  Apps
+                </div>
+                <div className="font-display text-2xl font-bold tnum leading-tight text-[#F1F5F9]">
+                  {routedApps.length}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Routing Mode Selector */}
+          <div className="relative z-10 grid grid-cols-2 gap-1 rounded-md border border-[#242E3F] bg-[#07090D]/90 p-1 sm:grid-cols-4">
+            {modeList.map((mode) => {
+              const active = settings.routingMode === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  onClick={() => onChangeMode(mode.id)}
+                  className={`whitespace-nowrap shrink-0 rounded px-2 py-1.5 font-display text-[11px] font-semibold uppercase tracking-wide transition-colors ${
+                    active
+                      ? 'bg-[#A3E635] text-[#07090D]'
+                      : 'text-[#8B97AA] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* RIGHT: LIVE TELEMETRY & ROUTE HOP CARD */}
+        <div className="flex flex-col gap-4 lg:col-span-6">
+          {/* Active Server Hop Display */}
+          <section className="chamfer-card panel-ridge border border-[#242E3F] bg-[#0E131B] p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#A3E635]">
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>{t.home.activeProfile}</span>
+                </div>
+                <div className="mt-1 truncate font-display text-xl font-bold tracking-wide text-[#F1F5F9]">
+                  {activeNode.name}
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#8B97AA]">
+                  <span className="text-[#CBD5E1]">{activeNode.protocol}</span>
+                  <span aria-hidden="true">/</span>
+                  <span>{settings.coreEngine}</span>
+                  <span aria-hidden="true">/</span>
+                  <span>{settings.tunMode}</span>
+                  <span aria-hidden="true">/</span>
+                  <span className="tnum">MTU {settings.tunMtu}</span>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  onClick={onOpenImport}
+                  className="chamfer-sm inline-flex h-8 items-center gap-1 bg-[#A3E635] px-3 font-display text-[11px] font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Import</span>
+                </button>
+                <button
+                  onClick={() => onNavigate('profiles')}
+                  className="h-8 rounded border border-[#2F3C50] bg-[#141B26] px-3 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
+                >
+                  {t.home.change}
+                </button>
+              </div>
+            </div>
+
+            {/* Visual Route Hop Strip */}
+            <div className="mt-3.5 flex items-center justify-between gap-2 rounded-md border border-[#1E2736] bg-[#07090D] px-3 py-2 font-mono text-[10px]">
+              <span className="text-[#9BA6B6]">LOCAL PC</span>
+              <span className="h-px flex-1 bg-gradient-to-r from-[#2F3C50] via-[#A3E635]/60 to-[#2F3C50]" />
+              <span className="text-[#A3E635] tnum">{settings.localHost}:{settings.localPort}</span>
+              <span className="h-px flex-1 bg-gradient-to-r from-[#2F3C50] via-[#38BDF8]/60 to-[#2F3C50]" />
+              <span className="text-[#F1F5F9] truncate max-w-[130px]">{activeNode.city}</span>
+            </div>
+          </section>
+
+          {/* Dual Telemetry Oscilloscope */}
+          <section className="chamfer-card panel-ridge border border-[#242E3F] bg-[#0E131B] p-4">
+            <div className="mb-2 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-5">
+                <div className="flex items-center gap-1.5">
+                  <ArrowDown className="h-3.5 w-3.5 text-[#A3E635]" />
+                  <span className="font-mono text-sm font-bold tnum text-[#F1F5F9]">
+                    {latest.down.toFixed(1)}
+                  </span>
+                  <span className="text-[10px] text-[#6C7787]">Mbps DL</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <ArrowUp className="h-3.5 w-3.5 text-[#38BDF8]" />
+                  <span className="font-mono text-sm font-bold tnum text-[#F1F5F9]">
+                    {latest.up.toFixed(1)}
+                  </span>
+                  <span className="text-[10px] text-[#6C7787]">Mbps UL</span>
+                </div>
+              </div>
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[#6C7787]">
+                Live Stream
+              </span>
+            </div>
+            <div className="overflow-hidden rounded-md border border-[#1E2736] bg-[#07090D] p-1.5">
+              <DualTelemetryChart history={throughputHistory} />
+            </div>
+          </section>
+
+          {/* TCP Health Check */}
+          <section className="panel-ridge rounded-lg border border-[#242E3F] bg-[#0E131B] p-3.5">
+            <div className="mb-2.5 flex items-center justify-between">
+              <div className="flex items-center gap-1.5 font-display text-xs font-semibold uppercase tracking-wide text-[#F1F5F9]">
+                <Activity className="h-3.5 w-3.5 text-[#A3E635]" />
+                <span>{t.home.healthCheck}</span>
+              </div>
+              <button
+                onClick={onRunHealthCheck}
+                disabled={healthStatus.checking}
+                className="rounded border border-[#2F3C50] bg-[#141B26] px-2.5 py-0.5 font-display text-[11px] font-semibold uppercase text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635] disabled:opacity-50"
+              >
+                {healthStatus.checking ? '...' : t.home.checkNow}
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 font-mono text-[11px]">
+              <div className="flex items-center justify-between rounded border border-[#1E2736] bg-[#07090D] px-3 py-1.5">
+                <span className="text-[#8B97AA]">google.com:443</span>
+                <span className="tnum font-semibold text-[#A3E635]">
+                  {healthStatus.googleMs !== null ? `${healthStatus.googleMs} ms` : '—'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between rounded border border-[#1E2736] bg-[#07090D] px-3 py-1.5">
+                <span className="text-[#8B97AA]">cloudflare.com:443</span>
+                <span className="tnum font-semibold text-[#A3E635]">
+                  {healthStatus.cloudflareMs !== null ? `${healthStatus.cloudflareMs} ms` : '—'}
+                </span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {/* STREAM-DECK STYLE QUICK GAME & SERVICE LOGO DOCK */}
+      <section className="chamfer-card panel-ridge border border-[#242E3F] bg-[#0E131B] p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-display text-sm font-bold uppercase tracking-wider text-[#F1F5F9]">
+              Quick Boost Dock
+            </h2>
+            <div className="flex flex-wrap items-center gap-1">
+              {categories.map((cat) => {
+                const catApps = services.filter((s) => s.category === cat);
+                const onCount = catApps.filter((s) => appRules[s.id]?.action === 'proxy').length;
+                const allOn = onCount === catApps.length;
+                return (
+                  <button
+                    key={cat}
+                    onClick={() => onToggleCategoryPreset(cat, !allOn)}
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] transition-colors ${
+                      allOn
+                        ? 'border-[#A3E635] bg-[#A3E635] font-semibold text-[#07090D]'
+                        : 'border-[#242E3F] bg-[#07090D] text-[#8B97AA] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {t.categories[cat]} {onCount}/{catApps.length}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <button
+            onClick={() => onNavigate('apps')}
+            className="inline-flex items-center gap-1 font-display text-xs font-semibold uppercase tracking-wide text-[#A3E635] hover:underline"
+          >
+            <span>{t.home.manageAll} ({services.length})</span>
+            <ArrowRight className="h-3.5 w-3.5 rtl:rotate-180" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+          {streamDeckApps.map((app) => {
+            const active = appRules[app.id]?.action === 'proxy';
+            return (
+              <button
+                key={app.id}
+                onClick={() => onToggleAppQuick(app.id)}
+                className={`group flex flex-col items-center gap-1.5 rounded-lg border p-2.5 transition-all duration-150 ${
+                  active
+                    ? 'border-[#A3E635]/65 bg-[#131C14] shadow-[inset_0_1px_0_rgba(163,230,53,0.25)]'
+                    : 'border-[#1E2736] bg-[#07090D] opacity-60 hover:opacity-100 hover:border-[#334155]'
+                }`}
+                title={`${app.name} — ${active ? 'Routed via proxy' : 'Direct'}`}
+              >
+                <ServiceLogo
+                  logoKey={app.logoKey}
+                  brandColor={app.brandColor}
+                  name={app.name}
+                  domain={app.domains[0]}
+                  iconUrl={app.iconUrl}
+                  iconSlug={app.iconSlug}
+                  steamAppId={app.steamAppId}
+                  size="lg"
+                />
+                <span className="w-full truncate text-center text-[10px] font-medium text-[#E2E8F0]">
+                  {app.name.split(' ')[0]}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+};

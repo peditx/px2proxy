@@ -1,0 +1,304 @@
+//! Core engine lifecycle: locate/install xray & sing-box, generate config,
+//! spawn the managed child process, wait for its local port, and tear it down.
+use crate::config;
+use crate::models::{CoreEngine, ProxyNode, ProxySettings};
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+
+#[derive(Debug, Clone, Copy)]
+pub struct CoreSpec {
+    pub engine: CoreEngine,
+    pub bin_name: &'static str,
+    pub repo: &'static str,
+    /// Substring that identifies the Windows x64 asset in the release.
+    pub asset_hint: &'static str,
+}
+
+pub const XRAY: CoreSpec = CoreSpec {
+    engine: CoreEngine::Xray,
+    bin_name: "xray.exe",
+    repo: "XTLS/Xray-core",
+    asset_hint: "windows-64.zip",
+};
+
+pub const SINGBOX: CoreSpec = CoreSpec {
+    engine: CoreEngine::SingBox,
+    bin_name: "sing-box.exe",
+    repo: "Sing-Box/sing-box",
+    asset_hint: "windows-amd64.zip",
+};
+
+pub fn spec_for(engine: CoreEngine) -> Option<CoreSpec> {
+    match engine {
+        CoreEngine::Xray => Some(XRAY),
+        CoreEngine::SingBox | CoreEngine::Hysteria2 | CoreEngine::Wireguard => Some(SINGBOX),
+        CoreEngine::Openvpn => None,
+    }
+}
+
+fn cores_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("cores")
+}
+
+/// Locate an already-installed core binary.
+pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(cores_dir(data_dir).join(spec.bin_name));
+    if let Some(rd) = resource_dir {
+        candidates.push(rd.join("cores").join(spec.bin_name));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    // Fall back to PATH.
+    if let Ok(out) = std::process::Command::new("where")
+        .arg(spec.bin_name.trim_end_matches(".exe"))
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+/// Download + extract the latest release core binary into `{data_dir}/cores`.
+pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
+    let dest_dir = cores_dir(data_dir);
+    std::fs::create_dir_all(&dest_dir)?;
+    let dest = dest_dir.join(spec.bin_name);
+    if dest.is_file() {
+        return Ok(dest);
+    }
+
+    log::info!("installing core {} …", spec.bin_name);
+    let client = reqwest::Client::builder()
+        .user_agent("px2proxy")
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+
+    // Resolve the latest release assets via the GitHub API.
+    let api = format!("https://api.github.com/repos/{}/releases/latest", spec.repo);
+    let release: serde_json::Value = client
+        .get(&api)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let assets = release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .context("release has no assets")?;
+    let asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| n.to_ascii_lowercase().contains(spec.asset_hint))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
+                    .unwrap_or(false)
+            })
+        })
+        .context("no matching Windows asset in latest release")?;
+    let url = asset
+        .get("browser_download_url")
+        .and_then(|u| u.as_str())
+        .context("asset has no download url")?;
+
+    let bytes = client.get(url).send().await?.error_for_status()?.bytes().await?;
+    extract_exe(&bytes, &spec.bin_name, &dest)?;
+    Ok(dest)
+}
+
+fn extract_exe(zip_bytes: &[u8], bin_name: &str, dest: &Path) -> Result<()> {
+    let reader = std::io::Cursor::new(zip_bytes);
+    let mut archive = zip::ZipArchive::new(reader)?;
+    // Find the target exe (case-insensitive), prefer top-level.
+    let mut found: Option<usize> = None;
+    for i in 0..archive.len() {
+        let file = archive.by_index(i)?;
+        let name = file.name().to_ascii_lowercase();
+        if name.ends_with(&bin_name.to_ascii_lowercase()) {
+            found = Some(i);
+            // Prefer a shallow path.
+            if name.matches('/').count() <= 1 {
+                break;
+            }
+        }
+    }
+    let idx = found.context("{bin_name} not found in archive")?;
+    let mut src = archive.by_index(idx)?;
+    let mut out = std::fs::File::create(dest)?;
+    std::io::copy(&mut src, &mut out)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+pub struct StartedCore {
+    pub child: Child,
+    pub engine: CoreEngine,
+    pub socks_port: u16,
+    pub http_port: u16,
+    pub config_path: PathBuf,
+    pub log_tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
+/// Spawn the core for `node` with a generated config.
+pub async fn start_core(
+    node: &ProxyNode,
+    settings: &ProxySettings,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<StartedCore> {
+    let engine = config::engine_for_node(node);
+    let spec = spec_for(engine).context("this protocol needs an external core not yet wired")?;
+
+    let bin = find_core(&spec, data_dir, resource_dir)
+        .context(format!(
+            "{} is not installed — install the {} core first",
+            spec.bin_name,
+            engine_label(engine)
+        ))?;
+
+    let tun = matches!(
+        settings.tun_mode,
+        crate::models::TunMode::Wintun | crate::models::TunMode::Windivert
+    ) && matches!(
+        settings.routing_mode,
+        crate::models::RoutingMode::Full | crate::models::RoutingMode::SystemProxy
+    );
+
+    let socks_port = settings.local_port;
+    let http_port = socks_port.saturating_add(1);
+    let cfg = config::generate(node, engine, settings, socks_port, tun)?;
+
+    let cfg_dir = data_dir.join("configs");
+    std::fs::create_dir_all(&cfg_dir)?;
+    let config_path = cfg_dir.join(format!("{}.json", node.id));
+    std::fs::write(&config_path, &cfg)?;
+
+    let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let tail = log_tail.clone();
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("run").arg("-c").arg(&config_path);
+    cmd.current_dir(&dest_parent(&bin));
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
+
+    // Drain stdout/stderr into the tail buffer + app log.
+    if let Some(stderr) = child.stderr.take() {
+        spawn_drain(stderr, tail.clone(), "stderr");
+    }
+    if let Some(stdout) = child.stdout.take() {
+        spawn_drain(stdout, tail.clone(), "stdout");
+    }
+
+    // Wait for the socks port to accept connections.
+    wait_for_port(socks_port, std::time::Duration::from_secs(20)).await?;
+
+    Ok(StartedCore {
+        child,
+        engine,
+        socks_port,
+        http_port,
+        config_path,
+        log_tail,
+    })
+}
+
+fn dest_parent(p: &Path) -> PathBuf {
+    p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+}
+
+fn spawn_drain<R>(reader: R, tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>, _tag: &'static str)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            log::debug!("core: {line}");
+            let mut t = tail.lock().await;
+            if t.len() >= 200 {
+                t.remove(0);
+            }
+            t.push(line);
+        }
+    });
+}
+
+/// Poll a TCP port until it accepts or the timeout elapses.
+pub async fn wait_for_port(port: u16, timeout: std::time::Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut attempt = 0u32;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            bail!("core did not open port {port} within {}s", timeout.as_secs());
+        }
+        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(_) => return Ok(()),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                let _ = attempt;
+            }
+        }
+    }
+}
+
+/// Terminate a core child (process tree on Windows).
+pub async fn stop_core(mut child: Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(pid) = child.id() {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .creation_flags(0x0800_0000)
+                .output()
+                .await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+pub fn engine_label(engine: CoreEngine) -> &'static str {
+    match engine {
+        CoreEngine::Xray => "Xray",
+        CoreEngine::SingBox => "sing-box",
+        CoreEngine::Hysteria2 => "sing-box (Hysteria2)",
+        CoreEngine::Wireguard => "sing-box (WireGuard)",
+        CoreEngine::Openvpn => "OpenVPN",
+    }
+}

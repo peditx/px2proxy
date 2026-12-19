@@ -1,0 +1,127 @@
+// Typed wrappers around the Tauri backend commands.
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  AppRuleState,
+  CustomRule,
+  LogEntry,
+  ProxyNode,
+  ProxySettings,
+  RoutingAction,
+  ServiceApp,
+  SubscriptionSource,
+} from './types/proxy';
+
+export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
+
+export interface ConnStatusPayload {
+  status: ConnStatus;
+  nodeId: string | null;
+  nodeName: string | null;
+  core: string | null;
+  startedAtMs: number | null;
+  error: string | null;
+  exitIp: string | null;
+  exitCountry: string | null;
+  localSocks: number | null;
+  localHttp: number | null;
+}
+
+export interface HealthSnapshot {
+  googleMs: number | null;
+  cloudflareMs: number | null;
+  custom: Array<[string, number | null]>;
+  checking: boolean;
+  exitIp: string | null;
+  exitCountry: string | null;
+  checkedAtMs: number | null;
+}
+
+export interface ProbeResult {
+  nodeId: string;
+  latencyMs: number;
+  lossPercent: number;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface DetectedApp {
+  id: string;
+  name: string;
+  executable: string;
+  path: string | null;
+  category: string;
+  running: boolean;
+  pid: number | null;
+  matchedServiceId: string | null;
+}
+
+export interface ImportResult {
+  nodes: ProxyNode[];
+  subscription: SubscriptionSource | null;
+  skipped: number;
+  warnings: string[];
+}
+
+export interface StoreShape {
+  nodes: ProxyNode[];
+  subscriptions: SubscriptionSource[];
+  customServices: ServiceApp[];
+  appRules: Record<string, AppRuleState>;
+  customRules: CustomRule[];
+  settings: ProxySettings;
+  activeNodeId: string;
+}
+
+export interface FullState {
+  store: StoreShape;
+  status: ConnStatusPayload;
+  health: HealthSnapshot;
+  proxyAddr: string | null;
+  logs: LogEntry[];
+  dataDir: string;
+}
+
+export const api = {
+  getState: () => invoke<FullState>('get_state'),
+  getLogs: () => invoke<LogEntry[]>('get_logs'),
+  clearLogs: () => invoke<void>('clear_logs'),
+
+  saveNode: (node: ProxyNode) => invoke<FullState>('save_node', { node }),
+  deleteNode: (id: string) => invoke<FullState>('delete_node', { id }),
+  setActiveNode: (id: string) => invoke<FullState>('set_active_node', { id }),
+
+  importText: (text: string) => invoke<ImportResult>('import_text', { text }),
+  importFile: (path: string) => invoke<ImportResult>('import_file', { path }),
+  addSubscription: (url: string, name: string | null, userAgent: string, intervalHours: number | null) =>
+    invoke<ImportResult>('add_subscription', { url, name, userAgent, intervalHours }),
+  syncSubscription: (subId: string) => invoke<ImportResult>('sync_subscription', { subId }),
+  deleteSubscription: (subId: string) => invoke<FullState>('delete_subscription', { subId }),
+
+  connect: (nodeId: string | null) => invoke<ConnStatusPayload>('connect', { nodeId }),
+  disconnect: () => invoke<ConnStatusPayload>('disconnect'),
+  healthCheck: () => invoke<HealthSnapshot>('health_check'),
+  probeAll: () => invoke<ProbeResult[]>('probe_all'),
+
+  setAppRule: (id: string, action: RoutingAction, udpBoost: boolean | null) =>
+    invoke<FullState>('set_app_rule', { id, action, udpBoost }),
+  bulkAppRule: (ids: string[], action: RoutingAction) =>
+    invoke<FullState>('bulk_app_rule', { ids, action }),
+  addCustomApp: (app: ServiceApp) => invoke<FullState>('add_custom_app', { app }),
+  deleteCustomApp: (id: string) => invoke<FullState>('delete_custom_app', { id }),
+  detectApps: (catalog: ServiceApp[]) => invoke<DetectedApp[]>('detect_apps', { catalog }),
+
+  addRule: (rule: CustomRule) => invoke<FullState>('add_rule', { rule }),
+  deleteRule: (id: string) => invoke<FullState>('delete_rule', { id }),
+
+  updateSettings: (patch: Record<string, unknown>) =>
+    invoke<FullState>('update_settings', { patch }),
+  exportBackup: (path: string) => invoke<void>('export_backup', { path }),
+  importBackup: (path: string) => invoke<FullState>('import_backup', { path }),
+  resetDefaults: () => invoke<FullState>('reset_defaults'),
+
+  installCore: (engine: string) => invoke<string>('install_core_cmd', { engine }),
+  coreStatus: () =>
+    invoke<Array<{ engine: string; bin: string; installed: boolean; path: string | null }>>(
+      'core_status',
+    ),
+};

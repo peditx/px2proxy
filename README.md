@@ -1,0 +1,73 @@
+<div align="center">
+
+# px2proxy
+
+**Modern Windows proxy client & tunnel manager** — per-app routing UI, subscription
+management, multi-protocol support and full UDP forwarding.
+
+Built with [Tauri 2](https://tauri.app) + React.
+
+</div>
+
+---
+
+## Features
+
+### Local mixed proxy
+- Single-port **SOCKS5 + HTTP** proxy (default `127.0.0.1:2080`) — point any app at it.
+- **Full UDP forwarding** via SOCKS5 UDP ASSOCIATE, chained to the upstream node
+  (games, Discord voice, QUIC/HTTP3 all work).
+
+### Protocols & engines
+- VLESS (incl. Reality), VMess, Trojan-GFW, Shadowsocks, Hysteria2, WireGuard, SOCKS5, HTTP.
+- Tunnel engines **sing-box** and **Xray-core** are managed as child processes — configs are
+  generated from your node automatically. Cores are downloaded on demand (one click in
+  Settings → Engines) or picked up from the app directory / PATH.
+
+### Subscriptions & import
+- Subscription URLs with User-Agent profiles (`sing-box` / `Xray` / `Clash Meta`),
+  profile-title & traffic-quota headers, scheduled sync with stable node reconciliation
+  (ids and measured latency survive updates).
+- Bulk share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `socks5://`, …),
+  config files (`.json`, `.ovpn`, `.conf`, `.txt`), raw-config paste, and a manual
+  per-protocol form.
+
+### Connectivity tools
+- Node latency probing (parallel, bounded), health checks through the tunnel
+  (Google / Cloudflare / custom targets), **exit IP + country** detection.
+
+### Routing & apps
+- Per-app catalog (games, Discord, launchers, AI, music, social) with proxy / direct / block
+  actions, UDP-boost toggle and custom app entries.
+- Auto-detect running & installed apps on your PC.
+- Custom routing rules: domain / geosite / CIDR / process lists (include, exclude, block).
+
+### App
+- Multilingual UI: English, فارسی, Русский, 中文 (RTL-aware).
+- System tray, minimize-to-tray, single instance, backup export / import, reset to defaults.
+- Windows 11-styled custom title bar, NSIS installer (per-user, no admin required for install).
+
+## Roadmap
+
+- WinDivert-based per-app split-tunnel enforcement (rules UI is ready; driver enforcement is landing next).
+- System-proxy mode and per-second traffic telemetry.
+
+## Build from source
+
+Requires **Windows**, Node.js 20+ and Rust stable.
+
+```bash
+npm install
+cargo tauri build        # or: npm run tauri build
+```
+
+The installer lands in `src-tauri/target/release/bundle/nsis/`.
+
+> TUN mode (system-wide tunnel) needs administrator rights and the Wintun driver, which the
+> sing-box core fetches automatically. The local mixed proxy works without admin.
+
+## Disclaimer
+
+px2proxy is a network tool for managing your own proxy connections. You are responsible
+for how you use it and for complying with the laws and terms of service applicable in your
+jurisdiction.

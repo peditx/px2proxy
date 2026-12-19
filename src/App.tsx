@@ -1,0 +1,742 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Gamepad2,
+  HelpCircle,
+  LayoutDashboard,
+  Minus,
+  Route,
+  ScanSearch,
+  ScrollText,
+  Server,
+  Settings,
+  Shield,
+  Square,
+  X,
+} from 'lucide-react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { save } from '@tauri-apps/plugin-dialog';
+import type {
+  AppRuleState,
+  CustomRule,
+  LogEntry,
+  ProxyNode,
+  ProxySettings,
+  RoutingAction,
+  RoutingMode,
+  ServiceApp,
+  ServiceCategory,
+  SubscriptionSource,
+  ViewTab,
+} from './types/proxy';
+import { DEFAULT_SERVICES } from './data/services';
+import { TRANSLATIONS } from './data/i18n';
+import { api, type ConnStatusPayload, type FullState } from './api';
+import { OverviewView } from './components/OverviewView';
+import { AppsCatalogView } from './components/AppsCatalogView';
+import { NodesView } from './components/NodesView';
+import { RoutingView } from './components/RoutingView';
+import { LogsView } from './components/LogsView';
+import { SettingsView } from './components/SettingsView';
+import { HelpView } from './components/HelpView';
+import { ImportProfileModal } from './components/ImportProfileModal';
+import { ScannerView } from './components/ScannerView';
+
+// Mirrors the backend defaults so the UI renders sanely before get_state() resolves.
+const DEFAULT_SETTINGS: ProxySettings = {
+  localHost: '127.0.0.1',
+  localPort: 2080,
+  coreEngine: 'sing-box',
+  tunMode: 'wintun',
+  tunMtu: 1400,
+  tunAddress: '172.19.0.1/30',
+  routingMode: 'split',
+  autoResetListener: true,
+  dnsMode: 'split-dns',
+  remoteDns: 'https://1.1.1.1/dns-query',
+  udpQuicForward: true,
+  lanBypass: true,
+  ipv6Protection: true,
+  killSwitch: false,
+  stripDefaultRouteInSplit: true,
+  healthCheckEnabled: true,
+  healthCheckHost: 'cloudflare.com:443',
+  healthCheckIntervalSec: 30,
+  autoReconnect: true,
+  language: 'en',
+  startWithWindows: false,
+  minimizeToTray: true,
+  trayNotifications: true,
+  runAsAdmin: true,
+  autoCheckUpdates: true,
+  sanitizeLogs: true,
+};
+
+const IDLE_STATUS: ConnStatusPayload = {
+  status: 'idle',
+  nodeId: null,
+  nodeName: null,
+  core: null,
+  startedAtMs: null,
+  error: null,
+  exitIp: null,
+  exitCountry: null,
+  localSocks: null,
+  localHttp: null,
+};
+
+// Display-only node shown until the user imports their first profile.
+const PLACEHOLDER_NODE: ProxyNode = {
+  id: '',
+  name: 'No profile yet',
+  country: '—',
+  city: '—',
+  region: 'Europe',
+  protocol: 'VLESS',
+  core: 'sing-box',
+  host: '',
+  port: 0,
+  latencyMs: 0,
+  lossPercent: 0,
+  loadPercent: 0,
+  gamingReady: false,
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ViewTab>('home');
+  const [customServices, setCustomServices] = useState<ServiceApp[]>([]);
+  const [appRules, setAppRules] = useState<Record<string, AppRuleState>>({});
+  const [nodes, setNodes] = useState<ProxyNode[]>([]);
+  const [subscriptions, setSubscriptions] = useState<SubscriptionSource[]>([]);
+  const [activeNodeId, setActiveNodeId] = useState<string>('');
+  const [customRules, setCustomRules] = useState<CustomRule[]>([]);
+  const [settings, setSettings] = useState<ProxySettings>(DEFAULT_SETTINGS);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [globalImportOpen, setGlobalImportOpen] = useState(false);
+
+  const [status, setStatus] = useState<ConnStatusPayload>(IDLE_STATUS);
+  const [busy, setBusy] = useState(false);
+  const [sessionSeconds, setSessionSeconds] = useState(0);
+  // ponytail: real per-second throughput needs engine-level stats (phase 2); chart stays flat until then.
+  const [throughputHistory] = useState<Array<{ down: number; up: number }>>(
+    Array.from({ length: 28 }, () => ({ down: 0, up: 0 })),
+  );
+  const [healthStatus, setHealthStatus] = useState<{
+    googleMs: number | null;
+    cloudflareMs: number | null;
+    checking: boolean;
+  }>({ googleMs: null, cloudflareMs: null, checking: false });
+  const [isProbing, setIsProbing] = useState(false);
+  const [windowNotice, setWindowNotice] = useState<string | null>(null);
+
+  const showWindowHint = useCallback((msg: string) => {
+    setWindowNotice(msg);
+    window.setTimeout(() => setWindowNotice(null), 2600);
+  }, []);
+
+  const applyFull = useCallback((fs: FullState) => {
+    setCustomServices(fs.store.customServices);
+    setAppRules(fs.store.appRules);
+    setNodes(fs.store.nodes);
+    setSubscriptions(fs.store.subscriptions);
+    setActiveNodeId(fs.store.activeNodeId);
+    setCustomRules(fs.store.customRules);
+    setSettings(fs.store.settings);
+    setStatus(fs.status);
+    setLogs(fs.logs);
+  }, []);
+
+  const reload = useCallback(async () => {
+    try {
+      applyFull(await api.getState());
+    } catch (e) {
+      showWindowHint(String(e));
+    }
+  }, [applyFull, showWindowHint]);
+
+  // Initial load + log polling (backend is the single source of truth).
+  useEffect(() => {
+    void reload();
+    const t = window.setInterval(() => {
+      void api.getLogs().then(setLogs).catch(() => undefined);
+    }, 2500);
+    return () => window.clearInterval(t);
+  }, [reload]);
+
+  const allServices = useMemo(
+    () => [...customServices, ...DEFAULT_SERVICES],
+    [customServices],
+  );
+
+  const activeNode = useMemo(
+    () => nodes.find((n) => n.id === activeNodeId) ?? nodes[0] ?? PLACEHOLDER_NODE,
+    [nodes, activeNodeId],
+  );
+
+  const routedCount = useMemo(
+    () => allServices.filter((s) => appRules[s.id]?.action === 'proxy').length,
+    [allServices, appRules],
+  );
+
+  const t = TRANSLATIONS[settings.language];
+  const isConnected = status.status === 'connected';
+  const isConnecting = status.status === 'connecting' || busy;
+
+  useEffect(() => {
+    document.documentElement.dir = settings.language === 'fa' ? 'rtl' : 'ltr';
+    document.documentElement.lang = settings.language;
+  }, [settings.language]);
+
+  // Session timer counts from the backend-provided start time.
+  useEffect(() => {
+    if (!isConnected || !status.startedAtMs) {
+      setSessionSeconds(0);
+      return;
+    }
+    const start = status.startedAtMs;
+    const tick = () =>
+      setSessionSeconds(Math.max(0, Math.floor((Date.now() - start) / 1000)));
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [isConnected, status.startedAtMs]);
+
+  const handleRunHealthCheck = useCallback(async () => {
+    setHealthStatus((s) => ({ ...s, checking: true }));
+    try {
+      const h = await api.healthCheck();
+      setHealthStatus({
+        googleMs: h.googleMs !== null ? Math.round(h.googleMs) : null,
+        cloudflareMs: h.cloudflareMs !== null ? Math.round(h.cloudflareMs) : null,
+        checking: false,
+      });
+    } catch {
+      setHealthStatus((s) => ({ ...s, checking: false }));
+    }
+  }, []);
+
+  const handleToggleConnection = useCallback(async () => {
+    if (busy || status.status === 'connecting') return;
+    setBusy(true);
+    try {
+      if (status.status === 'connected') {
+        setStatus(await api.disconnect());
+        setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false });
+      } else {
+        setStatus(await api.connect(activeNode.id || null));
+        if (settings.healthCheckEnabled) void handleRunHealthCheck();
+      }
+    } catch (e) {
+      showWindowHint(String(e));
+      void reload();
+    } finally {
+      setBusy(false);
+    }
+  }, [
+    activeNode.id,
+    busy,
+    handleRunHealthCheck,
+    reload,
+    settings.healthCheckEnabled,
+    showWindowHint,
+    status.status,
+  ]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        void handleToggleConnection();
+      } else if (e.ctrlKey) {
+        if (e.key === '1') setActiveTab('home');
+        if (e.key === '2') setActiveTab('apps');
+        if (e.key === '3') setActiveTab('scanner');
+        if (e.key === '4') setActiveTab('profiles');
+        if (e.key === '5') setActiveTab('routes');
+        if (e.key === '6') setActiveTab('logs');
+        if (e.key === ',') {
+          e.preventDefault();
+          setActiveTab('settings');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleConnection]);
+
+  // Import modal signals "done"; the backend already persisted everything.
+  const handleImported = useCallback(() => {
+    void reload();
+  }, [reload]);
+
+  const handleSyncSubscription = useCallback(
+    async (subId: string) => {
+      try {
+        const res = await api.syncSubscription(subId);
+        if (res.warnings.length > 0) showWindowHint(res.warnings.join(' · '));
+        await reload();
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [reload, showWindowHint],
+  );
+
+  const handleDeleteSubscription = useCallback(
+    async (subId: string) => {
+      try {
+        applyFull(await api.deleteSubscription(subId));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleSetAppAction = useCallback(
+    async (id: string, action: RoutingAction) => {
+      try {
+        applyFull(await api.setAppRule(id, action, null));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleToggleAppQuick = useCallback(
+    async (id: string) => {
+      const current = appRules[id]?.action ?? 'direct';
+      void handleSetAppAction(id, current === 'proxy' ? 'direct' : 'proxy');
+    },
+    [appRules, handleSetAppAction],
+  );
+
+  const handleToggleUdp = useCallback(
+    async (id: string) => {
+      const cur = appRules[id];
+      try {
+        applyFull(
+          await api.setAppRule(id, cur?.action ?? 'direct', !(cur?.udpBoost ?? false)),
+        );
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [appRules, applyFull, showWindowHint],
+  );
+
+  const handleBulkAction = useCallback(
+    async (ids: string[], action: RoutingAction) => {
+      try {
+        applyFull(await api.bulkAppRule(ids, action));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleToggleCategoryPreset = useCallback(
+    (category: ServiceCategory, enable: boolean) => {
+      const ids = allServices.filter((s) => s.category === category).map((s) => s.id);
+      void handleBulkAction(ids, enable ? 'proxy' : 'direct');
+    },
+    [allServices, handleBulkAction],
+  );
+
+  const handleAddCustomApp = useCallback(
+    async (app: ServiceApp) => {
+      try {
+        applyFull(await api.addCustomApp(app));
+        applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended)));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleDeleteCustomApp = useCallback(
+    async (id: string) => {
+      try {
+        applyFull(await api.deleteCustomApp(id));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleRouteDetected = useCallback(
+    async (existingIds: string[], newApps: ServiceApp[]) => {
+      try {
+        for (const app of newApps) {
+          applyFull(await api.addCustomApp(app));
+        }
+        const ids = [...existingIds, ...newApps.map((a) => a.id)];
+        if (ids.length > 0) applyFull(await api.bulkAppRule(ids, 'proxy'));
+        for (const app of newApps) {
+          applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended)));
+        }
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleProbeNodes = useCallback(async () => {
+    setIsProbing(true);
+    try {
+      const results = await api.probeAll();
+      setNodes((prev) =>
+        prev.map((node) => {
+          const r = results.find((x) => x.nodeId === node.id);
+          return r && r.ok
+            ? { ...node, latencyMs: Math.round(r.latencyMs), lossPercent: r.lossPercent }
+            : node;
+        }),
+      );
+    } catch (e) {
+      showWindowHint(String(e));
+    } finally {
+      setIsProbing(false);
+    }
+  }, [showWindowHint]);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<ProxySettings>) => {
+      try {
+        applyFull(await api.updateSettings(patch as Record<string, unknown>));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleExportBackup = useCallback(async () => {
+    try {
+      const path = await save({
+        defaultPath: 'px2proxy-backup.json',
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      });
+      if (!path) return;
+      await api.exportBackup(path);
+      showWindowHint('Backup exported');
+    } catch (e) {
+      showWindowHint(String(e));
+    }
+  }, [showWindowHint]);
+
+  const handleResetDefaults = useCallback(async () => {
+    try {
+      applyFull(await api.resetDefaults());
+      showWindowHint('Reset to defaults');
+    } catch (e) {
+      showWindowHint(String(e));
+    }
+  }, [applyFull, showWindowHint]);
+
+  const handleSelectNode = useCallback(
+    async (id: string) => {
+      try {
+        applyFull(await api.setActiveNode(id));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleDeleteNode = useCallback(
+    async (id: string) => {
+      try {
+        applyFull(await api.deleteNode(id));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleAddRule = useCallback(
+    async (rule: CustomRule) => {
+      try {
+        applyFull(await api.addRule(rule));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleDeleteRule = useCallback(
+    async (id: string) => {
+      try {
+        applyFull(await api.deleteRule(id));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  const handleClearLogs = useCallback(() => {
+    void api.clearLogs().then(() => setLogs([])).catch(() => undefined);
+  }, []);
+
+  const win = getCurrentWindow();
+  const handleMinimize = () => void win.minimize();
+  const handleMaximize = () => void win.toggleMaximize();
+  const handleClose = () => void (settings.minimizeToTray ? win.hide() : win.close());
+
+  const navItems: Array<{ id: ViewTab; icon: React.FC<{ className?: string }> }> = [
+    { id: 'home', icon: LayoutDashboard },
+    { id: 'apps', icon: Gamepad2 },
+    { id: 'scanner', icon: ScanSearch },
+    { id: 'profiles', icon: Server },
+    { id: 'routes', icon: Route },
+    { id: 'logs', icon: ScrollText },
+    { id: 'settings', icon: Settings },
+    { id: 'help', icon: HelpCircle },
+  ];
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
+      {/* Windows 11 Gaming Title Bar */}
+      <header
+        className="flex h-9 shrink-0 select-none items-center justify-between border-b border-[#1C2432] bg-[#0B0E14] ps-3.5"
+        data-tauri-drag-region
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <svg
+            viewBox="0 0 24 24"
+            className="h-4 w-4 shrink-0 text-[#A3E635]"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+        >
+            <path d="M5 6l6 6-6 6" />
+            <path d="M13 6l6 6-6 6" />
+          </svg>
+          <span className="font-display text-sm font-bold tracking-wider uppercase text-[#F1F5F9]">
+            px2<span className="text-[#A3E635]">proxy</span>
+          </span>
+          <span className="hidden sm:inline font-mono text-[10px] text-[#6C7787]">
+            {settings.coreEngine} · {settings.tunMode}
+          </span>
+          {settings.runAsAdmin && (
+            <span className="hidden md:inline-flex items-center gap-1 font-mono text-[10px] text-[#A3E635]/90">
+              <Shield className="h-3 w-3" />
+              ADMIN
+            </span>
+          )}
+        </div>
+
+        <div className="flex h-full items-center">
+          {windowNotice && (
+            <span className="me-3 font-mono text-[10px] text-[#A3E635]">{windowNotice}</span>
+          )}
+          <button
+            onClick={handleMinimize}
+            aria-label="Minimize window"
+            className="flex h-full w-11 items-center justify-center text-[#8B97AA] hover:bg-[#18202D] hover:text-[#F1F5F9]"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            onClick={handleMaximize}
+            aria-label="Maximize window"
+            className="flex h-full w-11 items-center justify-center text-[#8B97AA] hover:bg-[#18202D] hover:text-[#F1F5F9]"
+          >
+            <Square className="h-3 w-3" />
+          </button>
+          <button
+            onClick={handleClose}
+            aria-label="Close window"
+            className="flex h-full w-11 items-center justify-center text-[#8B97AA] hover:bg-[#E81123] hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Window Body */}
+      <div className="flex flex-1 overflow-hidden">
+        {/* Left Navigation Rail */}
+        <aside className="hidden md:flex w-52 shrink-0 flex-col justify-between border-e border-[#1C2432] bg-[#0B0E14] p-2.5">
+          <nav className="space-y-1">
+            {navItems.map(({ id, icon: Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  onClick={() => setActiveTab(id)}
+                  className={`flex w-full items-center gap-2.5 px-3 py-2.5 text-start font-display text-xs font-semibold uppercase tracking-wide transition-colors ${
+                    active
+                      ? 'chamfer-sm bg-[#A3E635] text-[#07090D]'
+                      : 'rounded-md text-[#8B97AA] hover:bg-[#141B26] hover:text-[#F1F5F9]'
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{t.nav[id]}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Compact Tray Status Card */}
+          <div className="chamfer-sm border border-[#1E2736] bg-[#07090D] p-3 space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] font-mono uppercase">
+              <span className="text-[#6C7787]">State</span>
+              <span className={isConnected ? 'font-bold text-[#A3E635]' : 'text-[#8B97AA]'}>
+                {isConnecting ? 'SYNC' : isConnected ? 'ACTIVE' : 'IDLE'}
+              </span>
+            </div>
+            <div className="truncate font-display text-xs font-semibold text-[#F1F5F9]">
+              {activeNode.name}
+            </div>
+            <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#6C7787]">
+              <span>{activeNode.protocol}</span>
+              <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
+            </div>
+          </div>
+        </aside>
+
+        {/* Scrollable Content Viewport */}
+        <main className="gaming-grid-bg flex-1 overflow-y-auto bg-[#07090D] p-4 sm:p-5">
+          <div className="mx-auto max-w-6xl">
+            {activeTab === 'home' && (
+              <OverviewView
+                t={t}
+                isConnected={isConnected}
+                isConnecting={isConnecting}
+                sessionSeconds={sessionSeconds}
+                throughputHistory={throughputHistory}
+                activeNode={activeNode}
+                settings={settings}
+                services={allServices}
+                appRules={appRules}
+                healthStatus={healthStatus}
+                onToggleConnection={handleToggleConnection}
+                onChangeMode={(mode: RoutingMode) => void handleUpdateSettings({ routingMode: mode })}
+                onRunHealthCheck={handleRunHealthCheck}
+                onToggleCategoryPreset={handleToggleCategoryPreset}
+                onToggleAppQuick={handleToggleAppQuick}
+                onNavigate={setActiveTab}
+                onOpenImport={() => setGlobalImportOpen(true)}
+              />
+            )}
+
+            {activeTab === 'apps' && (
+              <AppsCatalogView
+                t={t}
+                services={allServices}
+                appRules={appRules}
+                onSetAction={handleSetAppAction}
+                onToggleUdp={handleToggleUdp}
+                onBulkAction={handleBulkAction}
+                onAddCustomApp={handleAddCustomApp}
+                onDeleteCustomApp={handleDeleteCustomApp}
+              />
+            )}
+
+            {activeTab === 'scanner' && (
+              <ScannerView
+                services={allServices}
+                appRules={appRules}
+                onRouteDetected={handleRouteDetected}
+              />
+            )}
+
+            {activeTab === 'profiles' && (
+              <NodesView
+                t={t}
+                nodes={nodes}
+                subscriptions={subscriptions}
+                activeNodeId={activeNode.id}
+                onSelectNode={handleSelectNode}
+                onImportNodes={handleImported}
+                onDeleteNode={handleDeleteNode}
+                onSyncSubscription={handleSyncSubscription}
+                onDeleteSubscription={handleDeleteSubscription}
+                onProbeAll={handleProbeNodes}
+                isProbing={isProbing}
+              />
+            )}
+
+            {activeTab === 'routes' && (
+              <RoutingView
+                t={t}
+                settings={settings}
+                activeNode={activeNode}
+                services={allServices}
+                appRules={appRules}
+                customRules={customRules}
+                onAddRule={handleAddRule}
+                onDeleteRule={handleDeleteRule}
+              />
+            )}
+
+            {activeTab === 'logs' && (
+              <LogsView
+                t={t}
+                logs={logs}
+                sanitizeEnabled={settings.sanitizeLogs}
+                services={allServices}
+                appRules={appRules}
+                onClearLogs={handleClearLogs}
+              />
+            )}
+
+            {activeTab === 'settings' && (
+              <SettingsView
+                t={t}
+                settings={settings}
+                onUpdateSettings={handleUpdateSettings}
+                onExportBackup={handleExportBackup}
+                onResetDefaults={handleResetDefaults}
+              />
+            )}
+
+            {activeTab === 'help' && (
+              <HelpView
+                t={t}
+                settings={settings}
+                activeNode={activeNode}
+                routedCount={routedCount}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Mobile Bottom Nav */}
+      <nav className="flex md:hidden h-12 shrink-0 items-center justify-around border-t border-[#1C2432] bg-[#0B0E14] px-1">
+        {navItems.slice(0, 6).map(({ id, icon: Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              onClick={() => setActiveTab(id)}
+              className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1 text-[10px] ${
+                active ? 'text-[#A3E635]' : 'text-[#6C7787]'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span className="truncate max-w-[54px]">{t.nav[id]}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {globalImportOpen && (
+        <ImportProfileModal onClose={() => setGlobalImportOpen(false)} onImportNodes={handleImported} />
+      )}
+    </div>
+  );
+}

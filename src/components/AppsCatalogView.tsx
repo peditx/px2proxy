@@ -1,0 +1,717 @@
+import React, { useMemo, useState } from 'react';
+import { LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
+import type {
+  AppRuleState,
+  RoutingAction,
+  ServiceApp,
+  ServiceCategory,
+} from '../types/proxy';
+import type { TranslationDict } from '../data/i18n';
+import { ServiceLogo, guessDomainFromName, resolveAutoIconCandidates } from './ServiceLogo';
+
+const QUICK_CUSTOM_PRESETS: Array<{
+  name: string;
+  exe: string;
+  domain: string;
+  iconSlug?: string;
+  steamAppId?: number;
+  category: ServiceCategory;
+}> = [
+  { name: 'OBS Studio', exe: 'obs64.exe', domain: 'obsproject.com', iconSlug: 'obsstudio', category: 'social' },
+  { name: 'Streamlabs', exe: 'Streamlabs Desktop.exe', domain: 'streamlabs.com', category: 'social' },
+  { name: 'Google Chrome', exe: 'chrome.exe', domain: 'google.com', iconSlug: 'googlechrome', category: 'social' },
+  { name: 'Brave Browser', exe: 'brave.exe', domain: 'brave.com', iconSlug: 'brave', category: 'social' },
+  { name: 'Firefox', exe: 'firefox.exe', domain: 'mozilla.org', iconSlug: 'firefoxbrowser', category: 'social' },
+  { name: 'VS Code', exe: 'Code.exe', domain: 'code.visualstudio.com', category: 'ai' },
+  { name: 'Notion', exe: 'Notion.exe', domain: 'notion.so', iconSlug: 'notion', category: 'ai' },
+  { name: 'Slack', exe: 'slack.exe', domain: 'slack.com', iconSlug: 'slack', category: 'social' },
+  { name: 'Zoom', exe: 'Zoom.exe', domain: 'zoom.us', iconSlug: 'zoom', category: 'social' },
+  { name: 'qBittorrent', exe: 'qbittorrent.exe', domain: 'qbittorrent.org', iconSlug: 'qbittorrent', category: 'launchers' },
+  { name: 'NVIDIA App', exe: 'NVIDIA App.exe', domain: 'nvidia.com', iconSlug: 'nvidia', category: 'launchers' },
+  { name: 'GeForce NOW', exe: 'GeForceNOW.exe', domain: 'nvidia.com', iconSlug: 'nvidia', category: 'launchers' },
+  { name: 'ExitLag', exe: 'ExitLag.exe', domain: 'exitlag.com', category: 'launchers' },
+  { name: 'Medal.tv', exe: 'Medal.exe', domain: 'medal.tv', category: 'social' },
+];
+
+interface AppsCatalogViewProps {
+  t: TranslationDict;
+  services: ServiceApp[];
+  appRules: Record<string, AppRuleState>;
+  onSetAction: (id: string, action: RoutingAction) => void;
+  onToggleUdp: (id: string) => void;
+  onBulkAction: (ids: string[], action: RoutingAction) => void;
+  onAddCustomApp: (app: ServiceApp) => void;
+  onDeleteCustomApp: (id: string) => void;
+}
+
+const CATEGORY_ORDER: Array<'all' | ServiceCategory> = [
+  'all',
+  'games',
+  'discord',
+  'launchers',
+  'ai',
+  'music',
+  'social',
+];
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(0)} MB`;
+}
+
+export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
+  t,
+  services,
+  appRules,
+  onSetAction,
+  onToggleUdp,
+  onBulkAction,
+  onAddCustomApp,
+  onDeleteCustomApp,
+}) => {
+  const [selectedCategory, setSelectedCategory] = useState<'all' | ServiceCategory>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [onlyRouted, setOnlyRouted] = useState(false);
+  const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
+  const [isModalOpen, setIsModalOpen] = useState(false);
+
+  const [newName, setNewName] = useState('');
+  const [newExe, setNewExe] = useState('');
+  const [newDomain, setNewDomain] = useState('');
+  const [newSteamAppId, setNewSteamAppId] = useState('');
+  const [newIconUrl, setNewIconUrl] = useState('');
+  const [newIconSlug, setNewIconSlug] = useState('');
+  const [newCategory, setNewCategory] = useState<ServiceCategory>('games');
+
+  const inferredDomain = useMemo(
+    () => newDomain.trim() || guessDomainFromName(newName),
+    [newDomain, newName],
+  );
+
+  const parsedSteamId = useMemo(() => {
+    const n = Number(newSteamAppId.trim());
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+  }, [newSteamAppId]);
+
+  const iconCandidates = useMemo(
+    () =>
+      resolveAutoIconCandidates({
+        name: newName,
+        domain: inferredDomain,
+        iconUrl: newIconUrl,
+        iconSlug: newIconSlug,
+        steamAppId: parsedSteamId,
+      }),
+    [newName, inferredDomain, newIconUrl, newIconSlug, parsedSteamId],
+  );
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<'all' | ServiceCategory, number> = {
+      all: services.length,
+      games: 0,
+      discord: 0,
+      launchers: 0,
+      ai: 0,
+      music: 0,
+      social: 0,
+    };
+    for (const s of services) counts[s.category] += 1;
+    return counts;
+  }, [services]);
+
+  const filteredServices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return services.filter((app) => {
+      if (selectedCategory !== 'all' && app.category !== selectedCategory) return false;
+      if (onlyRouted && appRules[app.id]?.action !== 'proxy') return false;
+      if (!q) return true;
+      return (
+        app.name.toLowerCase().includes(q) ||
+        app.executables.some((exe) => exe.toLowerCase().includes(q)) ||
+        app.domains.some((d) => d.toLowerCase().includes(q))
+      );
+    });
+  }, [services, appRules, selectedCategory, searchQuery, onlyRouted]);
+
+  const handleSubmitCustom = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim()) return;
+    const exeList = newExe
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const domainList = newDomain
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const finalDomains =
+      domainList.length > 0 ? domainList : inferredDomain ? [inferredDomain] : [];
+
+    onAddCustomApp({
+      id: `custom-${Date.now()}`,
+      name: newName.trim(),
+      category: newCategory,
+      logoKey: newIconSlug.trim() || newName.trim().toLowerCase().replace(/[^a-z0-9]/g, ''),
+      brandColor: '#A3E635',
+      executables: exeList.length ? exeList : [`${newName.trim().replace(/\s+/g, '')}.exe`],
+      domains: finalDomains,
+      steamAppId: parsedSteamId,
+      iconUrl: newIconUrl.trim() || undefined,
+      iconSlug: newIconSlug.trim() || undefined,
+      udpRecommended: newCategory === 'games' || newCategory === 'discord',
+      isCustom: true,
+    });
+    setNewName('');
+    setNewExe('');
+    setNewDomain('');
+    setNewSteamAppId('');
+    setNewIconUrl('');
+    setNewIconSlug('');
+    setIsModalOpen(false);
+  };
+
+  const applyPreset = (preset: (typeof QUICK_CUSTOM_PRESETS)[number]) => {
+    setNewName(preset.name);
+    setNewExe(preset.exe);
+    setNewDomain(preset.domain);
+    setNewIconSlug(preset.iconSlug || '');
+    setNewSteamAppId(preset.steamAppId ? String(preset.steamAppId) : '');
+    setNewIconUrl('');
+    setNewCategory(preset.category);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Compact Desktop Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-xl font-bold text-[#F1F5F9]">{t.apps.title}</h1>
+          <p className="text-xs text-[#9BA6B6]">{t.apps.subtitle}</p>
+        </div>
+        <button
+          onClick={() => setIsModalOpen(true)}
+          className="inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-[#A3E635] px-3.5 text-xs font-semibold text-[#0B0D10] hover:bg-[#BEF264]"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>{t.apps.addCustom}</span>
+        </button>
+      </div>
+
+      {/* Category Filter Tabs */}
+      <div className="flex items-center gap-1 overflow-x-auto border-b border-[#232B36]">
+        {CATEGORY_ORDER.map((cat) => {
+          const active = selectedCategory === cat;
+          return (
+            <button
+              key={cat}
+              onClick={() => setSelectedCategory(cat)}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+                active
+                  ? 'border-[#A3E635] text-[#F1F5F9]'
+                  : 'border-transparent text-[#9BA6B6] hover:text-[#F1F5F9]'
+              }`}
+            >
+              <span>{t.categories[cat]}</span>
+              <span className="font-mono text-[10px] tnum text-[#6C7787]">
+                {categoryCounts[cat]}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Search & Bulk Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="relative flex-1 min-w-[220px] max-w-sm">
+          <Search className="pointer-events-none absolute start-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6C7787]" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder={t.apps.searchPlaceholder}
+            className="h-8.5 w-full rounded-lg border border-[#232B36] bg-[#11151B] ps-8 pe-8 text-xs text-[#F1F5F9] placeholder-[#6C7787] focus:border-[#A3E635] focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear search"
+              className="absolute end-2 top-1/2 -translate-y-1/2 text-[#6C7787] hover:text-[#F1F5F9]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            onClick={() => setOnlyRouted((v) => !v)}
+            className={`h-8 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+              onlyRouted
+                ? 'border-[#A3E635] bg-[#A3E635]/10 text-[#A3E635]'
+                : 'border-[#232B36] bg-[#11151B] text-[#9BA6B6] hover:text-[#F1F5F9]'
+            }`}
+          >
+            {t.apps.selectedOnly}
+          </button>
+          <button
+            onClick={() =>
+              onBulkAction(
+                filteredServices.map((s) => s.id),
+                'proxy',
+              )
+            }
+            className="h-8 rounded-md border border-[#232B36] bg-[#11151B] px-2.5 text-[11px] font-medium text-[#9BA6B6] hover:text-[#F1F5F9]"
+          >
+            {t.apps.routeAll}
+          </button>
+          <button
+            onClick={() =>
+              onBulkAction(
+                filteredServices.map((s) => s.id),
+                'direct',
+              )
+            }
+            className="h-8 rounded-md border border-[#232B36] bg-[#11151B] px-2.5 text-[11px] font-medium text-[#9BA6B6] hover:text-[#F1F5F9]"
+          >
+            {t.apps.bypassAll}
+          </button>
+          <div className="inline-flex h-8 items-center rounded-md border border-[#232B36] bg-[#11151B] p-0.5">
+            <button
+              onClick={() => setViewMode('grid')}
+              title={t.apps.gridView}
+              className={`inline-flex h-6.5 w-7 items-center justify-center rounded ${
+                viewMode === 'grid' ? 'bg-[#1F2732] text-[#F1F5F9]' : 'text-[#6C7787]'
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => setViewMode('table')}
+              title={t.apps.tableView}
+              className={`inline-flex h-6.5 w-7 items-center justify-center rounded ${
+                viewMode === 'table' ? 'bg-[#1F2732] text-[#F1F5F9]' : 'text-[#6C7787]'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Empty State */}
+      {filteredServices.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-xl border border-[#232B36] bg-[#11151B] px-6 py-12 text-center">
+          <p className="font-display text-sm font-semibold text-[#F1F5F9]">{t.apps.emptyTitle}</p>
+          <p className="mt-1 text-xs text-[#9BA6B6]">{t.apps.emptyDesc}</p>
+          <button
+            onClick={() => {
+              setSelectedCategory('all');
+              setSearchQuery('');
+              setOnlyRouted(false);
+            }}
+            className="mt-4 rounded-md border border-[#313C4B] px-3 py-1.5 text-xs font-medium text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
+          >
+            {t.apps.resetFilter}
+          </button>
+        </div>
+      ) : viewMode === 'grid' ? (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          {filteredServices.map((app) => {
+            const rule = appRules[app.id] ?? {
+              action: 'direct',
+              udpBoost: false,
+              bytesDown: 0,
+              bytesUp: 0,
+            };
+            const isProxied = rule.action === 'proxy';
+            const isBlocked = rule.action === 'block';
+            return (
+              <div
+                key={app.id}
+                className={`flex flex-col justify-between gap-3 rounded-xl border p-3 transition-colors ${
+                  isProxied
+                    ? 'border-[#A3E635]/45 bg-[#141A15]'
+                    : isBlocked
+                      ? 'border-[#EF4444]/40 bg-[#1A1315]'
+                      : 'border-[#232B36] bg-[#11151B] hover:border-[#313C4B]'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <ServiceLogo
+                    logoKey={app.logoKey}
+                    brandColor={app.brandColor}
+                    name={app.name}
+                    domain={app.domains[0]}
+                    iconUrl={app.iconUrl}
+                    iconSlug={app.iconSlug}
+                    steamAppId={app.steamAppId}
+                    size="lg"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-xs font-semibold text-[#F1F5F9]">
+                        {app.name}
+                      </span>
+                      {app.isCustom && (
+                        <button
+                          onClick={() => onDeleteCustomApp(app.id)}
+                          className="text-[#6C7787] hover:text-[#EF4444]"
+                          aria-label="Remove custom app"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-[#6C7787]">
+                      {app.executables[0] || app.domains[0] || '—'}
+                    </div>
+                    <div className="mt-1 font-mono text-[10px] tnum text-[#9BA6B6]">
+                      ↓ {formatBytes(rule.bytesDown)} · ↑ {formatBytes(rule.bytesUp)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-1.5 border-t border-[#232B36]/80 pt-2">
+                  <div className="inline-flex rounded border border-[#232B36] bg-[#0B0D10] p-0.5">
+                    {(['proxy', 'direct', 'block'] as RoutingAction[]).map((action) => {
+                      const active = rule.action === action;
+                      return (
+                        <button
+                          key={action}
+                          onClick={() => onSetAction(app.id, action)}
+                          className={`rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                            active
+                              ? action === 'proxy'
+                                ? 'bg-[#A3E635] text-[#0B0D10]'
+                                : action === 'block'
+                                  ? 'bg-[#EF4444] text-white'
+                                  : 'bg-[#1F2732] text-[#F1F5F9]'
+                              : 'text-[#6C7787] hover:text-[#F1F5F9]'
+                          }`}
+                        >
+                          {t.apps[action]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <button
+                    onClick={() => onToggleUdp(app.id)}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium transition-colors ${
+                      rule.udpBoost
+                        ? 'border-[#A3E635]/50 bg-[#A3E635]/10 text-[#A3E635]'
+                        : 'border-[#232B36] text-[#6C7787] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {t.apps.udp}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-xl border border-[#232B36] bg-[#11151B]">
+          <table className="w-full min-w-[700px] border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-[#232B36] text-[11px] font-medium text-[#9BA6B6]">
+                <th className="px-3.5 py-2.5 text-start">{t.apps.colApp}</th>
+                <th className="px-3.5 py-2.5 text-start">{t.apps.colCategory}</th>
+                <th className="px-3.5 py-2.5 text-start">{t.apps.colProcess}</th>
+                <th className="px-3.5 py-2.5 text-end">{t.apps.colTraffic}</th>
+                <th className="px-3.5 py-2.5 text-start">{t.apps.colAction}</th>
+                <th className="px-3.5 py-2.5 text-end">{t.apps.colUdp}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#232B36]">
+              {filteredServices.map((app) => {
+                const rule = appRules[app.id] ?? {
+                  action: 'direct',
+                  udpBoost: false,
+                  bytesDown: 0,
+                  bytesUp: 0,
+                };
+                return (
+                  <tr key={app.id} className="hover:bg-[#161B22]">
+                    <td className="px-3.5 py-2">
+                      <div className="flex items-center gap-2.5">
+                        <ServiceLogo
+                          logoKey={app.logoKey}
+                          brandColor={app.brandColor}
+                          name={app.name}
+                          domain={app.domains[0]}
+                          iconUrl={app.iconUrl}
+                          iconSlug={app.iconSlug}
+                          steamAppId={app.steamAppId}
+                          size="sm"
+                        />
+                        <span className="font-medium text-[#F1F5F9] whitespace-nowrap">
+                          {app.name}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3.5 py-2 text-[#9BA6B6]">{t.categories[app.category]}</td>
+                    <td className="px-3.5 py-2 font-mono text-[11px] text-[#6C7787] max-w-[220px] truncate">
+                      {app.executables[0] || app.domains[0] || '—'}
+                    </td>
+                    <td className="px-3.5 py-2 text-end font-mono text-[11px] tnum text-[#9BA6B6]">
+                      {formatBytes(rule.bytesDown + rule.bytesUp)}
+                    </td>
+                    <td className="px-3.5 py-2">
+                      <div className="inline-flex rounded border border-[#232B36] bg-[#0B0D10] p-0.5">
+                        {(['proxy', 'direct', 'block'] as RoutingAction[]).map((action) => {
+                          const active = rule.action === action;
+                          return (
+                            <button
+                              key={action}
+                              onClick={() => onSetAction(app.id, action)}
+                              className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                                active
+                                  ? action === 'proxy'
+                                    ? 'bg-[#A3E635] text-[#0B0D10]'
+                                    : action === 'block'
+                                      ? 'bg-[#EF4444] text-white'
+                                      : 'bg-[#1F2732] text-[#F1F5F9]'
+                                  : 'text-[#6C7787] hover:text-[#F1F5F9]'
+                              }`}
+                            >
+                              {t.apps[action]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </td>
+                    <td className="px-3.5 py-2 text-end">
+                      <button
+                        onClick={() => onToggleUdp(app.id)}
+                        className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                          rule.udpBoost
+                            ? 'border-[#A3E635]/50 bg-[#A3E635]/10 text-[#A3E635]'
+                            : 'border-[#232B36] text-[#6C7787]'
+                        }`}
+                      >
+                        {rule.udpBoost ? 'ON' : 'OFF'}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Add Custom App Modal with Live Trusted Icon Bank Lookup */}
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-[#283347] bg-[#0F141C] p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#232B36] pb-3">
+              <div>
+                <h3 className="font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
+                  {t.apps.customModalTitle}
+                </h3>
+                <p className="text-[11px] text-[#8B97AA]">
+                  Icons load automatically from Steam CDN, SimpleIcons & Google Favicon bank.
+                </p>
+              </div>
+              <button
+                onClick={() => setIsModalOpen(false)}
+                className="text-[#6C7787] hover:text-[#F1F5F9]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Live Auto-Icon Preview Header */}
+            <div className="mt-4 flex items-center gap-3 rounded-lg border border-[#242E3F] bg-[#07090D] p-3">
+              <ServiceLogo
+                logoKey={newIconSlug.trim() || newName.trim().toLowerCase().replace(/[^a-z0-9]/g, '')}
+                brandColor="#A3E635"
+                name={newName || 'App'}
+                domain={inferredDomain}
+                iconUrl={newIconUrl || undefined}
+                iconSlug={newIconSlug || undefined}
+                steamAppId={parsedSteamId}
+                size="lg"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-display text-sm font-bold text-[#F1F5F9]">
+                  {newName.trim() || 'Live Icon Preview'}
+                </div>
+                <div className="truncate font-mono text-[10px] text-[#A3E635]">
+                  {parsedSteamId
+                    ? `Steam CDN #${parsedSteamId}`
+                    : newIconUrl.trim()
+                      ? 'Custom Direct URL'
+                      : newIconSlug.trim()
+                        ? `cdn.simpleicons.org/${newIconSlug.trim()}`
+                        : inferredDomain
+                          ? `Auto domain: ${inferredDomain}`
+                          : 'Type a name, domain, or Steam App ID'}
+                </div>
+              </div>
+            </div>
+
+            {/* Selectable Icon Bank Candidates */}
+            {iconCandidates.length > 1 && (
+              <div className="mt-3">
+                <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-[#6C7787]">
+                  Detected Icon Sources (click to lock)
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {iconCandidates.slice(0, 5).map((url) => {
+                    const selected = newIconUrl === url;
+                    const label = url.includes('steamstatic')
+                      ? 'Steam'
+                      : url.includes('simpleicons')
+                        ? 'SimpleIcons'
+                        : url.includes('google.com')
+                          ? 'Google'
+                          : url.includes('icon.horse')
+                            ? 'IconHorse'
+                            : 'Direct';
+                    return (
+                      <button
+                        key={url}
+                        type="button"
+                        onClick={() => setNewIconUrl(selected ? '' : url)}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] transition-colors ${
+                          selected
+                            ? 'border-[#A3E635] bg-[#A3E635]/15 text-[#A3E635]'
+                            : 'border-[#242E3F] bg-[#0B0D10] text-[#9BA6B6] hover:border-[#3B485E]'
+                        }`}
+                      >
+                        <img
+                          src={url}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="h-4 w-4 rounded-xs object-contain"
+                        />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* One-Click Popular App Suggestions */}
+            <div className="mt-3">
+              <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-[#6C7787]">
+                Quick Add Popular Apps
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {QUICK_CUSTOM_PRESETS.map((preset) => (
+                  <button
+                    key={preset.name}
+                    type="button"
+                    onClick={() => applyPreset(preset)}
+                    className="rounded border border-[#242E3F] bg-[#141B26] px-2 py-0.5 text-[10px] font-medium text-[#CBD5E1] hover:border-[#A3E635]/60 hover:text-[#A3E635]"
+                  >
+                    {preset.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <form onSubmit={handleSubmitCustom} className="mt-4 space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs text-[#9BA6B6]">{t.apps.appNameLabel}</label>
+                  <input
+                    type="text"
+                    required
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Deadlock / OBS Studio"
+                    className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#9BA6B6]">{t.apps.categoryLabel}</label>
+                  <select
+                    value={newCategory}
+                    onChange={(e) => setNewCategory(e.target.value as ServiceCategory)}
+                    className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+                  >
+                    {(['games', 'discord', 'launchers', 'ai', 'music', 'social'] as ServiceCategory[]).map(
+                      (cat) => (
+                        <option key={cat} value={cat}>
+                          {t.categories[cat]}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs text-[#9BA6B6]">{t.apps.exeLabel}</label>
+                  <input
+                    type="text"
+                    value={newExe}
+                    onChange={(e) => setNewExe(e.target.value)}
+                    placeholder="game.exe, launcher.exe"
+                    className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#9BA6B6]">{t.apps.domainLabel}</label>
+                  <input
+                    type="text"
+                    value={newDomain}
+                    onChange={(e) => setNewDomain(e.target.value)}
+                    placeholder={inferredDomain || 'ea.com'}
+                    className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs text-[#9BA6B6]">Steam App ID (optional)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={newSteamAppId}
+                    onChange={(e) => setNewSteamAppId(e.target.value)}
+                    placeholder="e.g. 1422450"
+                    className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[#9BA6B6]">Direct Icon URL (optional)</label>
+                  <input
+                    type="url"
+                    value={newIconUrl}
+                    onChange={(e) => setNewIconUrl(e.target.value)}
+                    placeholder="https://..."
+                    className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsModalOpen(false)}
+                  className="h-8.5 rounded-lg border border-[#232B36] px-3.5 text-xs text-[#9BA6B6] hover:text-[#F1F5F9]"
+                >
+                  {t.apps.cancel}
+                </button>
+                <button
+                  type="submit"
+                  className="chamfer-sm h-8.5 bg-[#A3E635] px-4 font-display text-xs font-bold uppercase tracking-wide text-[#0B0D10] hover:bg-[#BEF264]"
+                >
+                  {t.apps.saveApp}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

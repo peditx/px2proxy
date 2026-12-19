@@ -1,0 +1,893 @@
+import type { Language, ServiceCategory, ViewTab } from '../types/proxy';
+
+export interface TranslationDict {
+  nav: Record<ViewTab, string>;
+  connect: string;
+  disconnect: string;
+  connecting: string;
+  connected: string;
+  disconnected: string;
+  protected: string;
+  unprotected: string;
+  home: {
+    clickToConnect: string;
+    clickToDisconnect: string;
+    modeSplit: string;
+    modeFull: string;
+    modeSystemProxy: string;
+    modeDirect: string;
+    activeProfile: string;
+    change: string;
+    healthCheck: string;
+    checkNow: string;
+    download: string;
+    upload: string;
+    localProxy: string;
+    session: string;
+    routedApps: string;
+    quickGroups: string;
+    activeAppsTitle: string;
+    manageAll: string;
+  };
+  categories: Record<'all' | ServiceCategory, string>;
+  apps: {
+    title: string;
+    subtitle: string;
+    searchPlaceholder: string;
+    routeAll: string;
+    bypassAll: string;
+    selectedOnly: string;
+    gridView: string;
+    tableView: string;
+    addCustom: string;
+    proxy: string;
+    direct: string;
+    block: string;
+    udp: string;
+    emptyTitle: string;
+    emptyDesc: string;
+    resetFilter: string;
+    customModalTitle: string;
+    appNameLabel: string;
+    exeLabel: string;
+    domainLabel: string;
+    categoryLabel: string;
+    saveApp: string;
+    cancel: string;
+    colApp: string;
+    colCategory: string;
+    colProcess: string;
+    colTraffic: string;
+    colAction: string;
+    colUdp: string;
+  };
+  profiles: {
+    title: string;
+    subtitle: string;
+    allRegions: string;
+    importUri: string;
+    probeLatency: string;
+    probing: string;
+    select: string;
+    selected: string;
+    gamingReady: string;
+    importTitle: string;
+    importDesc: string;
+    importPlaceholder: string;
+    importBtn: string;
+    importError: string;
+  };
+  routes: {
+    title: string;
+    subtitle: string;
+    includeTab: string;
+    excludeTab: string;
+    blockTab: string;
+    addRule: string;
+    patternPlaceholder: string;
+    notePlaceholder: string;
+    configPreview: string;
+    copyJson: string;
+    downloadJson: string;
+    copied: string;
+    diagnostics: string;
+    stripDefault: string;
+  };
+  logs: {
+    title: string;
+    subtitle: string;
+    clearLogs: string;
+    copyError: string;
+    copyAll: string;
+    sanitizeNotice: string;
+    perAppTraffic: string;
+    emptyLogs: string;
+    copied: string;
+  };
+  settings: {
+    title: string;
+    subtitle: string;
+    secGeneral: string;
+    secTunnel: string;
+    secDnsProtection: string;
+    secHealth: string;
+    secSystem: string;
+    secBackup: string;
+    language: string;
+    languageDesc: string;
+    coreEngine: string;
+    tunMode: string;
+    tunAddress: string;
+    tunMtu: string;
+    localHost: string;
+    localPort: string;
+    autoReset: string;
+    autoResetDesc: string;
+    dnsMode: string;
+    remoteDns: string;
+    udpQuic: string;
+    udpQuicDesc: string;
+    lanBypass: string;
+    lanBypassDesc: string;
+    ipv6Block: string;
+    ipv6BlockDesc: string;
+    killSwitch: string;
+    killSwitchDesc: string;
+    stripDefaultRoute: string;
+    stripDefaultRouteDesc: string;
+    healthEnabled: string;
+    healthHost: string;
+    healthInterval: string;
+    autoReconnect: string;
+    startWithWindows: string;
+    minimizeToTray: string;
+    trayNotifications: string;
+    runAsAdmin: string;
+    autoCheckUpdates: string;
+    sanitizeLogs: string;
+    exportBackup: string;
+    resetDefaults: string;
+    resetDone: string;
+  };
+  help: {
+    title: string;
+    subtitle: string;
+    versionTitle: string;
+    checkUpdates: string;
+    upToDate: string;
+    checking: string;
+    shortcutsTitle: string;
+    licenseTitle: string;
+    licenseDesc: string;
+    repoLink: string;
+    copySanitizedDiag: string;
+    copied: string;
+  };
+}
+
+export const TRANSLATIONS: Record<Language, TranslationDict> = {
+  en: {
+    nav: {
+      home: 'Dashboard',
+      apps: 'Apps & Games',
+      scanner: 'PC Scanner',
+      profiles: 'Profiles',
+      routes: 'Split Routes',
+      logs: 'Logs & Traffic',
+      settings: 'Settings',
+      help: 'Help',
+    },
+    connect: 'Connect',
+    disconnect: 'Disconnect',
+    connecting: 'Connecting...',
+    connected: 'Connected',
+    disconnected: 'Disconnected',
+    protected: 'Tunnel Active',
+    unprotected: 'Not Connected',
+    home: {
+      clickToConnect: 'Click to connect',
+      clickToDisconnect: 'Click to disconnect',
+      modeSplit: 'Split Tunnel',
+      modeFull: 'Full Route',
+      modeSystemProxy: 'System Proxy',
+      modeDirect: 'Direct',
+      activeProfile: 'Active Profile',
+      change: 'Change',
+      healthCheck: 'TCP Health Check',
+      checkNow: 'Probe',
+      download: 'Download',
+      upload: 'Upload',
+      localProxy: 'Mixed Proxy',
+      session: 'Session',
+      routedApps: 'Routed Apps',
+      quickGroups: 'Quick App Groups',
+      activeAppsTitle: 'Active in Split Tunnel',
+      manageAll: 'Open all logos',
+    },
+    categories: {
+      all: 'All',
+      games: 'Games',
+      discord: 'Discord',
+      launchers: 'Launchers',
+      ai: 'AI',
+      music: 'Music',
+      social: 'Social',
+    },
+    apps: {
+      title: 'Apps, Games & Services',
+      subtitle: 'Per-process Windows split tunneling with official brand icons and UDP forwarding.',
+      searchPlaceholder: 'Search games, Discord, AI, .exe or domain...',
+      routeAll: 'Route visible',
+      bypassAll: 'Bypass visible',
+      selectedOnly: 'Routed only',
+      gridView: 'Grid',
+      tableView: 'Table',
+      addCustom: 'Add .exe',
+      proxy: 'Proxy',
+      direct: 'Direct',
+      block: 'Block',
+      udp: 'UDP',
+      emptyTitle: 'No matching applications',
+      emptyDesc: 'Clear your search query or select another category.',
+      resetFilter: 'Reset filters',
+      customModalTitle: 'Add Custom Windows App',
+      appNameLabel: 'Application Name',
+      exeLabel: 'Process Executable (.exe)',
+      domainLabel: 'Domains (comma separated)',
+      categoryLabel: 'Category',
+      saveApp: 'Save Rule',
+      cancel: 'Cancel',
+      colApp: 'Application',
+      colCategory: 'Category',
+      colProcess: 'Process / Domain',
+      colTraffic: 'Traffic',
+      colAction: 'Route',
+      colUdp: 'UDP',
+    },
+    profiles: {
+      title: 'Profiles & Configs',
+      subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, OpenVPN, L2TP/IPsec, SOCKS5 & HTTP.',
+      allRegions: 'All Regions',
+      importUri: 'Import URI',
+      probeLatency: 'Ping all',
+      probing: 'Testing...',
+      select: 'Use',
+      selected: 'Active',
+      gamingReady: 'Low-jitter UDP',
+      importTitle: 'Import Profile URI',
+      importDesc: 'Paste a vless://, vmess://, hysteria2://, hy2://, trojan://, ss://, socks5://, http://, wg://, or ovpn:// URI.',
+      importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
+      importBtn: 'Import Profile',
+      importError: 'Invalid URI scheme. Supported: vless, vmess, hysteria2, hy2, trojan, ss, socks5, http, wg, ovpn.',
+    },
+    routes: {
+      title: 'Split Routes & Config',
+      subtitle: 'Manage INCLUDE, EXCLUDE, and BLOCK destinations and export sing-box / Xray JSON.',
+      includeTab: 'INCLUDE',
+      excludeTab: 'EXCLUDE',
+      blockTab: 'BLOCK',
+      addRule: 'Add rule',
+      patternPlaceholder: 'geosite:discord, domain or 192.168.0.0/16',
+      notePlaceholder: 'Label',
+      configPreview: 'Generated Core Config',
+      copyJson: 'Copy JSON',
+      downloadJson: 'Download JSON',
+      copied: 'Copied',
+      diagnostics: 'Default route stripping active in Split mode (0.0.0.0/0 excluded)',
+      stripDefault: 'Split mode isolates selected processes without hijacking unselected apps.',
+    },
+    logs: {
+      title: 'Logs & Traffic History',
+      subtitle: 'Live engine logs, sanitized diagnostics, and per-app byte counters.',
+      clearLogs: 'Clear logs',
+      copyError: 'Copy latest error',
+      copyAll: 'Copy all logs',
+      sanitizeNotice: 'Auto-sanitization strips UUIDs, passwords, and tokens when copying.',
+      perAppTraffic: 'Per-App Traffic Counters',
+      emptyLogs: 'Log buffer is empty.',
+      copied: 'Copied',
+    },
+    settings: {
+      title: 'Settings',
+      subtitle: 'All core tunnel, WinDivert/Wintun, DNS, IPv6, health check, tray, and localization controls.',
+      secGeneral: 'Language & Interface',
+      secTunnel: 'Core & Virtual Adapter (TUN)',
+      secDnsProtection: 'DNS, IPv6 & Protection',
+      secHealth: 'Connectivity Health Check',
+      secSystem: 'Windows System & Tray',
+      secBackup: 'Data & Backup',
+      language: 'Display Language',
+      languageDesc: 'Auto-switches RTL/LTR layout direction immediately.',
+      coreEngine: 'Tunnel Core Engine',
+      tunMode: 'Packet Capture Mode',
+      tunAddress: 'Wintun IPv4 Subnet',
+      tunMtu: 'TUN MTU Size',
+      localHost: 'Local Proxy Host',
+      localPort: 'Mixed Proxy Port',
+      autoReset: 'Auto-reset stale listener',
+      autoResetDesc: 'Cleanly restarts 127.0.0.1 listener when switching profiles or waking from sleep.',
+      dnsMode: 'DNS Routing Mode',
+      remoteDns: 'Remote DoH / DNS Server',
+      udpQuic: 'UDP / QUIC Forwarding',
+      udpQuicDesc: 'Enable SOCKS5 UDP associate and QUIC routing for Discord voice and games.',
+      lanBypass: 'Bypass Local LAN',
+      lanBypassDesc: 'Exclude 192.168.0.0/16, 10.0.0.0/8, printers, and local devices.',
+      ipv6Block: 'IPv6 Leak Protection',
+      ipv6BlockDesc: 'Block unmanaged IPv6 fallback routes outside the active tunnel.',
+      killSwitch: 'Kill Switch',
+      killSwitchDesc: 'Drop selected app traffic if the tunnel drops unexpectedly.',
+      stripDefaultRoute: 'Strip 0.0.0.0/0 in Split Mode',
+      stripDefaultRouteDesc: 'Prevents VPN adapters from overriding direct routes for unselected Windows apps.',
+      healthEnabled: 'Enable TCP Health Check',
+      healthHost: 'Probe Endpoint',
+      healthInterval: 'Check Interval (sec)',
+      autoReconnect: 'Auto-reconnect on drop',
+      startWithWindows: 'Start with Windows',
+      minimizeToTray: 'Minimize to system tray',
+      trayNotifications: 'Tray notifications (connect / error)',
+      runAsAdmin: 'Administrator mode (WinDivert / Route)',
+      autoCheckUpdates: 'Auto-check GitHub releases',
+      sanitizeLogs: 'Sanitize secrets in copied logs',
+      exportBackup: 'Export Backup JSON',
+      resetDefaults: 'Reset Defaults',
+      resetDone: 'Defaults restored',
+    },
+    help: {
+      title: 'Help & About px2proxy',
+      subtitle: 'Windows split-tunneling client with per-app routing and UDP forwarding.',
+      versionTitle: 'Build & Release Check',
+      checkUpdates: 'Check for updates',
+      upToDate: 'You are on the latest release.',
+      checking: 'Checking GitHub...',
+      shortcutsTitle: 'Keyboard Shortcuts',
+      licenseTitle: 'Open-Source Foundation',
+      licenseDesc: 'Built with sing-box, Xray-core, Wintun, WinDivert, OpenVPN, and WireGuard.',
+      repoLink: 'px2proxy on GitHub',
+      copySanitizedDiag: 'Copy sanitized diagnostics',
+      copied: 'Copied',
+    },
+  },
+  fa: {
+    nav: {
+      home: 'داشبورد',
+      apps: 'بازی‌ها و اپ‌ها',
+      scanner: 'اسکن سیستم',
+      profiles: 'پروفایل‌ها',
+      routes: 'مسیرهای اسپلیت',
+      logs: 'لاگ و ترافیک',
+      settings: 'تنظیمات',
+      help: 'راهنما',
+    },
+    connect: 'اتصال',
+    disconnect: 'قطع اتصال',
+    connecting: 'در حال اتصال...',
+    connected: 'متصل',
+    disconnected: 'قطع',
+    protected: 'تونل فعال است',
+    unprotected: 'متصل نیستید',
+    home: {
+      clickToConnect: 'برای اتصال کلیک کنید',
+      clickToDisconnect: 'برای قطع اتصال کلیک کنید',
+      modeSplit: 'اسپلیت تونل',
+      modeFull: 'فول روت',
+      modeSystemProxy: 'پروکسی سیستم',
+      modeDirect: 'مستقیم',
+      activeProfile: 'پروفایل فعال',
+      change: 'تعویض',
+      healthCheck: 'تست سلامت TCP',
+      checkNow: 'تست',
+      download: 'دانلود',
+      upload: 'آپلود',
+      localProxy: 'پروکسی محلی',
+      session: 'مدت اتصال',
+      routedApps: 'اپ‌های فعال',
+      quickGroups: 'گروه‌های سریع',
+      activeAppsTitle: 'در حال عبور از تونل',
+      manageAll: 'همه لوگوها',
+    },
+    categories: {
+      all: 'همه',
+      games: 'بازی‌ها',
+      discord: 'دیسکورد',
+      launchers: 'لانچرها',
+      ai: 'هوش مصنوعی',
+      music: 'موزیک',
+      social: 'اجتماعی',
+    },
+    apps: {
+      title: 'بازی‌ها، دیسکورد و سرویس‌ها',
+      subtitle: 'اسپلیت‌تونل ویندوز به ازای هر فایل اجرایی با لوگوهای اصلی و فوروارد UDP.',
+      searchPlaceholder: 'جستجوی بازی، دیسکورد، هوش مصنوعی، .exe یا دامنه...',
+      routeAll: 'فعال همه',
+      bypassAll: 'بای‌پس همه',
+      selectedOnly: 'فقط فعال‌ها',
+      gridView: 'شبکه',
+      tableView: 'جدول',
+      addCustom: 'افزودن .exe',
+      proxy: 'پروکسی',
+      direct: 'مستقیم',
+      block: 'مسدود',
+      udp: 'UDP',
+      emptyTitle: 'برنامه‌ای یافت نشد',
+      emptyDesc: 'عبارت جستجو را پاک کنید یا دسته‌بندی دیگری را انتخاب کنید.',
+      resetFilter: 'ریست فیلتر',
+      customModalTitle: 'افزودن برنامه ویندوزی جدید',
+      appNameLabel: 'نام برنامه',
+      exeLabel: 'فایل اجرایی (.exe)',
+      domainLabel: 'دامنه‌ها (با کاما)',
+      categoryLabel: 'دسته‌بندی',
+      saveApp: 'ذخیره',
+      cancel: 'انصراف',
+      colApp: 'برنامه',
+      colCategory: 'دسته',
+      colProcess: 'فایل / دامنه',
+      colTraffic: 'حجم',
+      colAction: 'مسیر',
+      colUdp: 'UDP',
+    },
+    profiles: {
+      title: 'پروفایل‌ها و سرورها',
+      subtitle: 'VLESS، VMess، Hysteria 2، Trojan، WireGuard، OpenVPN، L2TP/IPsec، SOCKS5 و HTTP.',
+      allRegions: 'همه مناطق',
+      importUri: 'افزودن لینک',
+      probeLatency: 'تست پینگ',
+      probing: 'در حال تست...',
+      select: 'انتخاب',
+      selected: 'فعال',
+      gamingReady: 'UDP گیمینگ',
+      importTitle: 'وارد کردن لینک پروفایل',
+      importDesc: 'لینک vless://، vmess://، hysteria2://، hy2://، trojan://، ss://، socks5://، http://، wg:// یا ovpn:// را وارد کنید.',
+      importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
+      importBtn: 'افزودن',
+      importError: 'لینک نامعتبر است.',
+    },
+    routes: {
+      title: 'مسیرهای اسپلیت و خروجی JSON',
+      subtitle: 'مدیریت لیست‌های INCLUDE، EXCLUDE و BLOCK و دریافت کانفیگ sing-box / Xray.',
+      includeTab: 'INCLUDE',
+      excludeTab: 'EXCLUDE',
+      blockTab: 'BLOCK',
+      addRule: 'افزودن',
+      patternPlaceholder: 'geosite:discord یا 192.168.0.0/16',
+      notePlaceholder: 'برچسب',
+      configPreview: 'خروجی کانفیگ هسته',
+      copyJson: 'کپی JSON',
+      downloadJson: 'دانلود JSON',
+      copied: 'کپی شد',
+      diagnostics: 'حذف مسیر پیش‌فرض 0.0.0.0/0 در حالت اسپلیت فعال است',
+      stripDefault: 'برنامه‌های انتخاب‌نشده مستقیم و بدون اختلال کار می‌کنند.',
+    },
+    logs: {
+      title: 'لاگ‌ها و تاریخچه ترافیک',
+      subtitle: 'رویدادهای زنده هسته، پاک‌سازی خودکار اطلاعات حساس و مصرف هر برنامه.',
+      clearLogs: 'پاک کردن لاگ',
+      copyError: 'کپی آخرین خطا',
+      copyAll: 'کپی همه لاگ‌ها',
+      sanitizeNotice: 'هنگام کپی، UUID و رمزها به صورت خودکار سانسور می‌شوند.',
+      perAppTraffic: 'مصرف ترافیک به تفکیک برنامه',
+      emptyLogs: 'لیست لاگ‌ها خالی است.',
+      copied: 'کپی شد',
+    },
+    settings: {
+      title: 'تنظیمات',
+      subtitle: 'تمام تنظیمات هسته، Wintun/WinDivert، DNS، IPv6، سیستم تری و زبان.',
+      secGeneral: 'زبان و رابط کاربری',
+      secTunnel: 'هسته و آداپتور مجازی (TUN)',
+      secDnsProtection: 'DNS، IPv6 و محافظت‌ها',
+      secHealth: 'تست سلامت اتصال',
+      secSystem: 'سیستم ویندوز و تری',
+      secBackup: 'پشتیبان‌گیری و داده',
+      language: 'زبان برنامه',
+      languageDesc: 'تغییر فوری جهت چیدمان راست‌به‌چپ / چپ‌به‌راست.',
+      coreEngine: 'موتور تونل',
+      tunMode: 'حالت دریافت بسته',
+      tunAddress: 'آدرس Wintun',
+      tunMtu: 'اندازه MTU',
+      localHost: 'هاست پروکسی محلی',
+      localPort: 'پورت پروکسی ترکیبی',
+      autoReset: 'ریست خودکار شنونده قدیمی',
+      autoResetDesc: 'راه‌اندازی مجدد تمیز 127.0.0.1 هنگام تعویض سرور.',
+      dnsMode: 'حالت مسیریابی DNS',
+      remoteDns: 'سرور DNS / DoH',
+      udpQuic: 'فوروارد UDP / QUIC',
+      udpQuicDesc: 'لازم برای ویس دیسکورد و بازی‌های آنلاین.',
+      lanBypass: 'بای‌پس شبکه محلی LAN',
+      lanBypassDesc: 'مستثنا کردن 192.168.0.0/16 و دستگاه‌های شبکه داخلی.',
+      ipv6Block: 'مسدودسازی نشت IPv6',
+      ipv6BlockDesc: 'جلوگیری از خروج ترافیک IPv6 خارج از تونل.',
+      killSwitch: 'کیل سوئیچ',
+      killSwitchDesc: 'قطع ترافیک برنامه‌های منتخب در صورت قطعی ناگهانی تونل.',
+      stripDefaultRoute: 'حذف مسیر 0.0.0.0/0 در حالت اسپلیت',
+      stripDefaultRouteDesc: 'جلوگیری از تسخیر کل سیستم توسط آداپتور VPN.',
+      healthEnabled: 'تست سلامت TCP فعال باشد',
+      healthHost: 'آدرس تست',
+      healthInterval: 'بازه بررسی (ثانیه)',
+      autoReconnect: 'اتصال مجدد خودکار',
+      startWithWindows: 'اجرا همراه با ویندوز',
+      minimizeToTray: 'کوچک کردن در System Tray',
+      trayNotifications: 'اعلان‌های تری (اتصال / خطا)',
+      runAsAdmin: 'اجرا با دسترسی ادمین',
+      autoCheckUpdates: 'بررسی خودکار آپدیت گیت‌هاب',
+      sanitizeLogs: 'حذف کلیدها هنگام کپی لاگ',
+      exportBackup: 'خروجی بکاپ JSON',
+      resetDefaults: 'بازنشانی پیش‌فرض',
+      resetDone: 'بازنشانی انجام شد',
+    },
+    help: {
+      title: 'راهنما و درباره px2proxy',
+      subtitle: 'کلاینت اسپلیت‌تونل ویندوز با مسیریابی per-app و فوروارد UDP.',
+      versionTitle: 'بررسی نسخه جدید',
+      checkUpdates: 'بررسی آپدیت',
+      upToDate: 'آخرین نسخه نصب است.',
+      checking: 'در حال بررسی گیت‌هاب...',
+      shortcutsTitle: 'میانبرهای کیبورد',
+      licenseTitle: 'معماری متن‌باز',
+      licenseDesc: 'ساخته‌شده با sing-box، Xray، Wintun، WinDivert، OpenVPN و WireGuard.',
+      repoLink: 'مشاهده px2proxy در GitHub',
+      copySanitizedDiag: 'کپی گزارش تشخیصی امن',
+      copied: 'کپی شد',
+    },
+  },
+  ru: {
+    nav: {
+      home: 'Главная',
+      apps: 'Игры и аппы',
+      scanner: 'Скан ПК',
+      profiles: 'Профили',
+      routes: 'Маршруты',
+      logs: 'Логи и трафик',
+      settings: 'Настройки',
+      help: 'Справка',
+    },
+    connect: 'Подключить',
+    disconnect: 'Отключить',
+    connecting: 'Подключение...',
+    connected: 'Подключено',
+    disconnected: 'Отключено',
+    protected: 'Туннель активен',
+    unprotected: 'Нет подключения',
+    home: {
+      clickToConnect: 'Нажмите для подключения',
+      clickToDisconnect: 'Нажмите для отключения',
+      modeSplit: 'Split Tunnel',
+      modeFull: 'Полный маршрут',
+      modeSystemProxy: 'Системный прокси',
+      modeDirect: 'Напрямую',
+      activeProfile: 'Активный профиль',
+      change: 'Сменить',
+      healthCheck: 'TCP Проверка',
+      checkNow: 'Тест',
+      download: 'Загрузка',
+      upload: 'Отдача',
+      localProxy: 'Mixed прокси',
+      session: 'Сессия',
+      routedApps: 'В туннеле',
+      quickGroups: 'Быстрые группы',
+      activeAppsTitle: 'Активные в Split Tunnel',
+      manageAll: 'Все логотипы',
+    },
+    categories: {
+      all: 'Все',
+      games: 'Игры',
+      discord: 'Discord',
+      launchers: 'Лаунчеры',
+      ai: 'ИИ',
+      music: 'Музыка',
+      social: 'Соцсети',
+    },
+    apps: {
+      title: 'Игры, Discord и сервисы',
+      subtitle: 'Раздельное туннелирование Windows по процессам с официальными логотипами и UDP.',
+      searchPlaceholder: 'Поиск игр, Discord, ИИ, .exe или домена...',
+      routeAll: 'В туннель все',
+      bypassAll: 'Напрямую все',
+      selectedOnly: 'Активные',
+      gridView: 'Сетка',
+      tableView: 'Таблица',
+      addCustom: 'Добавить .exe',
+      proxy: 'Прокси',
+      direct: 'Прямо',
+      block: 'Блок',
+      udp: 'UDP',
+      emptyTitle: 'Ничего не найдено',
+      emptyDesc: 'Сбросьте поиск или выберите другую категорию.',
+      resetFilter: 'Сбросить',
+      customModalTitle: 'Добавить приложение Windows',
+      appNameLabel: 'Название',
+      exeLabel: 'Процесс (.exe)',
+      domainLabel: 'Домены (через запятую)',
+      categoryLabel: 'Категория',
+      saveApp: 'Сохранить',
+      cancel: 'Отмена',
+      colApp: 'Приложение',
+      colCategory: 'Категория',
+      colProcess: 'Процесс / Домен',
+      colTraffic: 'Трафик',
+      colAction: 'Маршрут',
+      colUdp: 'UDP',
+    },
+    profiles: {
+      title: 'Профили и серверы',
+      subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, OpenVPN, L2TP/IPsec, SOCKS5 и HTTP.',
+      allRegions: 'Все регионы',
+      importUri: 'Импорт URI',
+      probeLatency: 'Пинг всех',
+      probing: 'Проверка...',
+      select: 'Выбрать',
+      selected: 'Активен',
+      gamingReady: 'UDP для игр',
+      importTitle: 'Импорт URI профиля',
+      importDesc: 'Поддержка vless://, vmess://, hysteria2://, hy2://, trojan://, ss://, socks5://, http://, wg://, ovpn://.',
+      importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
+      importBtn: 'Импорт',
+      importError: 'Неверный формат URI.',
+    },
+    routes: {
+      title: 'Маршруты и экспорт JSON',
+      subtitle: 'Управление списками INCLUDE, EXCLUDE и BLOCK, экспорт sing-box / Xray.',
+      includeTab: 'INCLUDE',
+      excludeTab: 'EXCLUDE',
+      blockTab: 'BLOCK',
+      addRule: 'Добавить',
+      patternPlaceholder: 'geosite:discord или 192.168.0.0/16',
+      notePlaceholder: 'Метка',
+      configPreview: 'Конфигурация ядра',
+      copyJson: 'Копировать JSON',
+      downloadJson: 'Скачать JSON',
+      copied: 'Скопировано',
+      diagnostics: 'Удаление 0.0.0.0/0 активно в режиме Split',
+      stripDefault: 'Остальные приложения работают напрямую.',
+    },
+    logs: {
+      title: 'Логи и история трафика',
+      subtitle: 'Журнал работы ядра, очистка секретов и счётчики трафика по приложениям.',
+      clearLogs: 'Очистить логи',
+      copyError: 'Копировать ошибку',
+      copyAll: 'Копировать все',
+      sanitizeNotice: 'UUID, пароли и ключи автоматически скрываются при копировании.',
+      perAppTraffic: 'Трафик по приложениям',
+      emptyLogs: 'Журнал пуст.',
+      copied: 'Скопировано',
+    },
+    settings: {
+      title: 'Настройки',
+      subtitle: 'Полные настройки ядра, Wintun/WinDivert, DNS, IPv6, трея и языка.',
+      secGeneral: 'Язык и интерфейс',
+      secTunnel: 'Ядро и виртуальный адаптер (TUN)',
+      secDnsProtection: 'DNS, IPv6 и защита',
+      secHealth: 'Проверка доступности',
+      secSystem: 'Система Windows и трей',
+      secBackup: 'Резервное копирование',
+      language: 'Язык интерфейса',
+      languageDesc: 'Автоматическое переключение RTL/LTR.',
+      coreEngine: 'Ядро туннеля',
+      tunMode: 'Режим перехвата',
+      tunAddress: 'Подсеть Wintun',
+      tunMtu: 'MTU интерфейса',
+      localHost: 'Локальный хост',
+      localPort: 'Порт mixed прокси',
+      autoReset: 'Автосброс слушателя',
+      autoResetDesc: 'Перезапуск 127.0.0.1 при смене профиля.',
+      dnsMode: 'Режим DNS',
+      remoteDns: 'Удалённый DNS / DoH',
+      udpQuic: 'Проброс UDP / QUIC',
+      udpQuicDesc: 'Необходимо для голоса Discord и игр.',
+      lanBypass: 'Обход локальной сети LAN',
+      lanBypassDesc: 'Исключить 192.168.0.0/16 и 10.0.0.0/8.',
+      ipv6Block: 'Блокировка утечек IPv6',
+      ipv6BlockDesc: 'Запрет неуправляемого IPv6 вне туннеля.',
+      killSwitch: 'Kill Switch',
+      killSwitchDesc: 'Блокировать трафик при обрыве туннеля.',
+      stripDefaultRoute: 'Срезать 0.0.0.0/0 в Split режиме',
+      stripDefaultRouteDesc: 'Предотвращает перехват всего системного трафика.',
+      healthEnabled: 'Включить TCP проверку',
+      healthHost: 'Адрес проверки',
+      healthInterval: 'Интервал (сек)',
+      autoReconnect: 'Автопереподключение',
+      startWithWindows: 'Запуск с Windows',
+      minimizeToTray: 'Сворачивать в трей',
+      trayNotifications: 'Уведомления в трее',
+      runAsAdmin: 'Права администратора',
+      autoCheckUpdates: 'Проверка обновлений GitHub',
+      sanitizeLogs: 'Скрывать ключи в логах',
+      exportBackup: 'Экспорт JSON',
+      resetDefaults: 'Сброс',
+      resetDone: 'Сброшено',
+    },
+    help: {
+      title: 'Справка о px2proxy',
+      subtitle: 'Windows split-tunnel клиент с per-app маршрутизацией и пробросом UDP.',
+      versionTitle: 'Проверка обновлений',
+      checkUpdates: 'Проверить',
+      upToDate: 'Установлена последняя версия.',
+      checking: 'Проверка...',
+      shortcutsTitle: 'Горячие клавиши',
+      licenseTitle: 'Открытый код',
+      licenseDesc: 'Построено на sing-box, Xray-core, Wintun, WinDivert, OpenVPN и WireGuard.',
+      repoLink: 'px2proxy на GitHub',
+      copySanitizedDiag: 'Копировать диагностику',
+      copied: 'Скопировано',
+    },
+  },
+  zh: {
+    nav: {
+      home: '仪表盘',
+      apps: '游戏与应用',
+      scanner: '扫描电脑',
+      profiles: '节点配置',
+      routes: '分流规则',
+      logs: '日志与流量',
+      settings: '设置',
+      help: '帮助',
+    },
+    connect: '连接',
+    disconnect: '断开',
+    connecting: '连接中...',
+    connected: '已连接',
+    disconnected: '未连接',
+    protected: '隧道已激活',
+    unprotected: '未受保护',
+    home: {
+      clickToConnect: '点击连接',
+      clickToDisconnect: '点击断开',
+      modeSplit: '分流模式',
+      modeFull: '全局路由',
+      modeSystemProxy: '系统代理',
+      modeDirect: '直连',
+      activeProfile: '当前节点',
+      change: '切换',
+      healthCheck: 'TCP 健康检查',
+      checkNow: '检测',
+      download: '下行',
+      upload: '上行',
+      localProxy: '本地混合代理',
+      session: '会话时长',
+      routedApps: '已分流应用',
+      quickGroups: '快捷应用组',
+      activeAppsTitle: '当前走隧道的应用',
+      manageAll: '查看全部图标',
+    },
+    categories: {
+      all: '全部',
+      games: '游戏',
+      discord: 'Discord',
+      launchers: '启动器',
+      ai: 'AI 服务',
+      music: '音乐',
+      social: '社交',
+    },
+    apps: {
+      title: '游戏、Discord 与应用',
+      subtitle: '基于 Windows 进程的分流控制，内置真实品牌图标与 UDP/QUIC 转发。',
+      searchPlaceholder: '搜索游戏、Discord、AI、.exe 或域名...',
+      routeAll: '全部代理',
+      bypassAll: '全部直连',
+      selectedOnly: '仅已代理',
+      gridView: '图标',
+      tableView: '列表',
+      addCustom: '添加 .exe',
+      proxy: '代理',
+      direct: '直连',
+      block: '拦截',
+      udp: 'UDP',
+      emptyTitle: '未找到匹配应用',
+      emptyDesc: '请清空搜索或切换分类。',
+      resetFilter: '重置筛选',
+      customModalTitle: '添加自定义 Windows 应用',
+      appNameLabel: '应用名称',
+      exeLabel: '可执行文件 (.exe)',
+      domainLabel: '域名（逗号分隔）',
+      categoryLabel: '分类',
+      saveApp: '保存',
+      cancel: '取消',
+      colApp: '应用',
+      colCategory: '分类',
+      colProcess: '进程 / 域名',
+      colTraffic: '流量',
+      colAction: '路由',
+      colUdp: 'UDP',
+    },
+    profiles: {
+      title: '节点配置',
+      subtitle: '支持 VLESS、VMess、Hysteria 2、Trojan、WireGuard、OpenVPN、L2TP/IPsec、SOCKS5 与 HTTP。',
+      allRegions: '全部地区',
+      importUri: '导入链接',
+      probeLatency: '全部测速',
+      probing: '测试中...',
+      select: '使用',
+      selected: '当前',
+      gamingReady: '低抖动 UDP',
+      importTitle: '导入代理 URI',
+      importDesc: '支持 vless://、vmess://、hysteria2://、hy2://、trojan://、ss://、socks5://、http://、wg://、ovpn://。',
+      importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
+      importBtn: '导入',
+      importError: 'URI 格式无效。',
+    },
+    routes: {
+      title: '分流规则与 JSON 导出',
+      subtitle: '管理 INCLUDE、EXCLUDE 与 BLOCK 列表，导出 sing-box / Xray 配置。',
+      includeTab: 'INCLUDE',
+      excludeTab: 'EXCLUDE',
+      blockTab: 'BLOCK',
+      addRule: '添加',
+      patternPlaceholder: 'geosite:discord 或 192.168.0.0/16',
+      notePlaceholder: '备注',
+      configPreview: '生成的内核配置',
+      copyJson: '复制 JSON',
+      downloadJson: '下载 JSON',
+      copied: '已复制',
+      diagnostics: '分流模式已自动剥离 0.0.0.0/0 默认路由',
+      stripDefault: '未选择的应用保持直连不受影响。',
+    },
+    logs: {
+      title: '日志与流量历史',
+      subtitle: '实时内核日志、敏感信息脱敏与应用流量统计。',
+      clearLogs: '清空日志',
+      copyError: '复制最新错误',
+      copyAll: '复制全部日志',
+      sanitizeNotice: '复制时自动隐藏 UUID、密码和密钥。',
+      perAppTraffic: '按应用统计流量',
+      emptyLogs: '日志为空。',
+      copied: '已复制',
+    },
+    settings: {
+      title: '设置',
+      subtitle: '完整同步内核、Wintun/WinDivert、DNS、IPv6 与托盘设置。',
+      secGeneral: '语言与界面',
+      secTunnel: '内核与虚拟网卡 (TUN)',
+      secDnsProtection: 'DNS、IPv6 与防护',
+      secHealth: '连通性健康检查',
+      secSystem: 'Windows 系统与托盘',
+      secBackup: '数据与备份',
+      language: '界面语言',
+      languageDesc: '即时切换中/英/俄/波斯语及 RTL/LTR 方向。',
+      coreEngine: '隧道内核',
+      tunMode: '数据包捕获模式',
+      tunAddress: 'Wintun 网段',
+      tunMtu: 'MTU 大小',
+      localHost: '本地监听地址',
+      localPort: '混合代理端口',
+      autoReset: '自动重置陈旧监听',
+      autoResetDesc: '切换节点或唤醒时干净重启 127.0.0.1。',
+      dnsMode: 'DNS 路由模式',
+      remoteDns: '远程 DNS / DoH',
+      udpQuic: 'UDP / QUIC 转发',
+      udpQuicDesc: 'Discord 语音与在线游戏必需。',
+      lanBypass: '绕过局域网 LAN',
+      lanBypassDesc: '排除 192.168.0.0/16 与 10.0.0.0/8。',
+      ipv6Block: 'IPv6 泄漏防护',
+      ipv6BlockDesc: '阻止未受管的 IPv6 流量绕过隧道。',
+      killSwitch: '断流保护 (Kill Switch)',
+      killSwitchDesc: '隧道意外断开时阻断所选应用流量。',
+      stripDefaultRoute: '分流模式剥离 0.0.0.0/0',
+      stripDefaultRouteDesc: '防止 VPN 适配器接管未选中的应用。',
+      healthEnabled: '启用 TCP 健康检查',
+      healthHost: '探测目标',
+      healthInterval: '检查间隔（秒）',
+      autoReconnect: '断线自动重连',
+      startWithWindows: '开机自启动',
+      minimizeToTray: '最小化到系统托盘',
+      trayNotifications: '托盘通知',
+      runAsAdmin: '管理员模式 (WinDivert)',
+      autoCheckUpdates: '自动检查 GitHub 更新',
+      sanitizeLogs: '复制日志时自动脱敏',
+      exportBackup: '导出备份 JSON',
+      resetDefaults: '恢复默认',
+      resetDone: '已恢复默认设置',
+    },
+    help: {
+      title: '帮助与关于 px2proxy',
+      subtitle: 'Windows 分流客户端，支持按应用路由与 UDP 转发。',
+      versionTitle: '版本更新检查',
+      checkUpdates: '检查更新',
+      upToDate: '已是最新版本。',
+      checking: '正在检查...',
+      shortcutsTitle: '快捷键',
+      licenseTitle: '开源基础',
+      licenseDesc: '基于 sing-box、Xray、Wintun、WinDivert、OpenVPN 与 WireGuard 构建。',
+      repoLink: '访问 px2proxy GitHub',
+      copySanitizedDiag: '复制脱敏诊断报告',
+      copied: '已复制',
+    },
+  },
+};

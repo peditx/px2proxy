@@ -1,0 +1,119 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Chakra Petch", "Vazirmatn", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "Vazirmatn", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian: #07090D;
+  --color-graphite: #0D1118;
+  --color-surface: #121721;
+  --color-elevated: #181F2C;
+  --color-hairline: #212A39;
+  --color-hairline-strong: #2F3C50;
+  --color-volt: #A3E635;
+  --color-volt-hover: #BEF264;
+  --color-ice: #38BDF8;
+}
+
+@layer base {
+  html {
+    background-color: #07090D;
+    color: #F1F5F9;
+    font-family: var(--font-sans);
+  }
+
+  html[dir="rtl"] {
+    font-family: "Vazirmatn", "Plus Jakarta Sans", system-ui, sans-serif;
+  }
+
+  body {
+    background-color: #07090D;
+    color: #F1F5F9;
+    overflow: hidden;
+  }
+}
+
+/* Tactile gaming chassis micro-grid */
+.gaming-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* Angled esports bevel corner clip */
+.chamfer-card {
+  clip-path: polygon(
+    0 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% 100%,
+    14px 100%,
+    0 calc(100% - 14px)
+  );
+}
+
+.chamfer-sm {
+  clip-path: polygon(
+    0 0,
+    calc(100% - 8px) 0,
+    100% 8px,
+    100% 100%,
+    8px 100%,
+    0 calc(100% - 8px)
+  );
+}
+
+/* Subtle top specular ridge on hardware panels */
+.panel-ridge {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+@keyframes reactor-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-reactor-slow {
+  animation: reactor-spin 22s linear infinite;
+}
+
+.animate-reactor-fast {
+  animation: reactor-spin 4s linear infinite;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: #07090D;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #242E3F;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #36455D;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reactor-slow,
+  .animate-reactor-fast {
+    animation: none;
+  }
+}

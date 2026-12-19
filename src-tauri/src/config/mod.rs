@@ -1,0 +1,42 @@
+//! Core config generation (sing-box & xray) from a `ProxyNode`.
+pub mod singbox;
+pub mod xray;
+
+use crate::models::{CoreEngine, ProxyNode, ProxySettings};
+use anyhow::Result;
+
+/// Decide which core engine a node needs.
+/// - hysteria2 / wireguard → sing-box (xray cannot run them)
+/// - vmess over ws, vless over ws or reality → xray (per field experience)
+/// - everything else → the user's chosen engine, defaulting to sing-box
+pub fn engine_for_node(node: &ProxyNode) -> CoreEngine {
+    let f = node.manual_fields.as_ref();
+    let transport_ws = matches!(
+        f.and_then(|f| f.transport),
+        Some(crate::models::TransportKind::Ws)
+    );
+    let reality = matches!(f.and_then(|f| f.tls), Some(crate::models::TlsKind::Reality));
+    match node.protocol {
+        crate::models::ProtocolType::Hysteria2 | crate::models::ProtocolType::WireGuard => {
+            CoreEngine::SingBox
+        }
+        crate::models::ProtocolType::Vmess if transport_ws => CoreEngine::Xray,
+        crate::models::ProtocolType::Vless if transport_ws || reality => CoreEngine::Xray,
+        _ => node.core,
+    }
+}
+
+/// Generate the full config JSON for the engine that fits `node`.
+pub fn generate(
+    node: &ProxyNode,
+    engine: CoreEngine,
+    settings: &ProxySettings,
+    mixed_port: u16,
+    tun: bool,
+) -> Result<String> {
+    let value = match engine {
+        CoreEngine::Xray => xray::config(node, settings, mixed_port)?,
+        _ => singbox::config(node, settings, mixed_port, tun)?,
+    };
+    Ok(serde_json::to_string_pretty(&value)?)
+}
