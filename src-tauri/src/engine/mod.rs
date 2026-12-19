@@ -10,7 +10,12 @@ use tokio::process::{Child, Command};
 #[derive(Debug, Clone, Copy)]
 pub struct CoreSpec {
     pub engine: CoreEngine,
+    /// File name stored in `{data_dir}/cores` (also used for the PATH lookup).
     pub bin_name: &'static str,
+    /// File name inside the downloaded release archive. Differs from
+    /// `bin_name` for PattN, whose archive ships `xray.exe` but is stored
+    /// under a distinct name so it never collides with stock Xray.
+    pub archive_name: &'static str,
     pub repo: &'static str,
     /// Substring that identifies the Windows x64 asset in the release.
     pub asset_hint: &'static str,
@@ -19,6 +24,7 @@ pub struct CoreSpec {
 pub const XRAY: CoreSpec = CoreSpec {
     engine: CoreEngine::Xray,
     bin_name: "xray.exe",
+    archive_name: "xray.exe",
     repo: "XTLS/Xray-core",
     asset_hint: "windows-64.zip",
 };
@@ -26,16 +32,39 @@ pub const XRAY: CoreSpec = CoreSpec {
 pub const SINGBOX: CoreSpec = CoreSpec {
     engine: CoreEngine::SingBox,
     bin_name: "sing-box.exe",
+    archive_name: "sing-box.exe",
     // The canonical repo is SagerNet/sing-box (Sing-Box/sing-box 404s).
     repo: "SagerNet/sing-box",
     asset_hint: "windows-amd64.zip",
+};
+
+/// Aether — userspace Cloudflare WARP client (MASQUE over HTTP/3). Serves a
+/// local SOCKS5 proxy; registers its own identity, needs no server config.
+pub const AETHER: CoreSpec = CoreSpec {
+    engine: CoreEngine::Aether,
+    bin_name: "aether.exe",
+    archive_name: "aether.exe",
+    repo: "CluvexStudio/Aether",
+    asset_hint: "windows-x86_64.zip",
+};
+
+/// PattN — patterniha's patched Xray-core fork (unencrypted VLESS/Trojan for
+/// public addresses, cipherSuites). Same config as Xray; stored under its own
+/// binary name so installing it never overwrites a stock Xray install.
+pub const PATTN: CoreSpec = CoreSpec {
+    engine: CoreEngine::PattN,
+    bin_name: "xray-pattn.exe",
+    archive_name: "xray.exe",
+    repo: "patterniha/Xray-core",
+    asset_hint: "windows-64.zip",
 };
 
 pub fn spec_for(engine: CoreEngine) -> Option<CoreSpec> {
     match engine {
         CoreEngine::Xray => Some(XRAY),
         CoreEngine::SingBox | CoreEngine::Hysteria2 | CoreEngine::Wireguard => Some(SINGBOX),
-        CoreEngine::Openvpn => None,
+        CoreEngine::Aether => Some(AETHER),
+        CoreEngine::PattN => Some(PATTN),
     }
 }
 
@@ -122,7 +151,7 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
         .context("asset has no download url")?;
 
     let bytes = client.get(url).send().await?.error_for_status()?.bytes().await?;
-    extract_exe(&bytes, &spec.bin_name, &dest)?;
+    extract_exe(&bytes, spec.archive_name, &dest)?;
     Ok(dest)
 }
 
@@ -180,31 +209,59 @@ pub async fn start_core(
             engine_label(engine)
         ))?;
 
-    let tun = matches!(
-        settings.tun_mode,
-        crate::models::TunMode::Wintun | crate::models::TunMode::Windivert
-    ) && matches!(
-        settings.routing_mode,
-        crate::models::RoutingMode::Full | crate::models::RoutingMode::SystemProxy
-    );
-
     // The app's mixed proxy already owns `settings.local_port`; the core gets
     // its own internal port so the two listeners never collide. (They used to
     // share one port — the core died on bind and the tunnel never came up.)
     let socks_port = settings.local_port.saturating_add(100);
     let http_port = socks_port.saturating_add(1);
-    let cfg = config::generate(node, engine, settings, socks_port, tun)?;
 
     let cfg_dir = data_dir.join("configs");
     std::fs::create_dir_all(&cfg_dir)?;
-    let config_path = cfg_dir.join(format!("{}.json", node.id));
-    std::fs::write(&config_path, &cfg)?;
+
+    // Aether is a standalone WARP client: no JSON config to generate — it
+    // registers its own identity and serves SOCKS5 on `--bind`. First run also
+    // registers with Cloudflare, so it gets a longer wait.
+    let (config_path, cmd_args, wait_secs): (PathBuf, Vec<String>, u64) =
+        if engine == CoreEngine::Aether {
+            let identity = cfg_dir.join("aether.toml");
+            (
+                identity.clone(),
+                vec![
+                    "--bind".into(),
+                    format!("127.0.0.1:{socks_port}"),
+                    "--http-proxy".into(),
+                    format!("127.0.0.1:{http_port}"),
+                    "--config".into(),
+                    identity.to_string_lossy().to_string(),
+                ],
+                60,
+            )
+        } else {
+            // WinDivert mode does the interception itself; the core is a plain
+            // upstream proxy there. Only Wintun mode gives the core a TUN.
+            let tun = matches!(
+                settings.tun_mode,
+                crate::models::TunMode::Wintun
+            ) && matches!(
+                settings.routing_mode,
+                crate::models::RoutingMode::Full | crate::models::RoutingMode::SystemProxy
+            );
+            let cfg = config::generate(node, engine, settings, socks_port, tun)?;
+            let config_path = cfg_dir.join(format!("{}.json", node.id));
+            std::fs::write(&config_path, &cfg)?;
+            let path_str = config_path.to_string_lossy().to_string();
+            (
+                config_path,
+                vec!["run".into(), "-c".into(), path_str],
+                20,
+            )
+        };
 
     let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let tail = log_tail.clone();
 
     let mut cmd = Command::new(&bin);
-    cmd.arg("run").arg("-c").arg(&config_path);
+    cmd.args(cmd_args);
     cmd.current_dir(&dest_parent(&bin));
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
@@ -224,8 +281,14 @@ pub async fn start_core(
     }
 
     // Wait for the socks port to accept connections. Fail fast (with the
-    // core's last log lines) if the child dies instead of hanging 20s.
-    wait_for_port(socks_port, std::time::Duration::from_secs(20), &mut child, &log_tail).await?;
+    // core's last log lines) if the child dies instead of hanging.
+    wait_for_port(
+        socks_port,
+        std::time::Duration::from_secs(wait_secs),
+        &mut child,
+        &log_tail,
+    )
+    .await?;
 
     Ok(StartedCore {
         child,
@@ -316,6 +379,7 @@ pub fn engine_label(engine: CoreEngine) -> &'static str {
         CoreEngine::SingBox => "sing-box",
         CoreEngine::Hysteria2 => "sing-box (Hysteria2)",
         CoreEngine::Wireguard => "sing-box (WireGuard)",
-        CoreEngine::Openvpn => "OpenVPN",
+        CoreEngine::Aether => "Aether (WARP)",
+        CoreEngine::PattN => "PattN (Xray)",
     }
 }

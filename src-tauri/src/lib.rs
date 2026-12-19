@@ -9,6 +9,8 @@ mod proxy;
 mod scanner;
 mod state;
 mod store;
+#[cfg(windows)]
+mod windivert;
 
 use state::AppState;
 use tauri::Manager;
@@ -86,6 +88,11 @@ pub fn run() {
             commands::core_status,
             commands::load_icon_cache,
             commands::cache_icons,
+            commands::set_catalog,
+            commands::get_engine_stats,
+            commands::is_admin,
+            commands::restart_as_admin,
+            commands::check_updates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

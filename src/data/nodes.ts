@@ -23,7 +23,28 @@ export const DEFAULT_SUBSCRIPTIONS: SubscriptionSource[] = [
   },
 ];
 
+// Aether is a standalone WARP client: no server to fill in — connecting
+// registers an identity with Cloudflare and serves SOCKS5 locally. Seeded
+// into an empty store on first run so the app works out of the box.
+export const AETHER_NODE: ProxyNode = {
+  id: 'aether-warp',
+  name: 'Cloudflare WARP (Aether)',
+  country: 'Cloudflare',
+  city: 'WARP',
+  region: 'Other',
+  protocol: 'VLESS',
+  core: 'aether',
+  host: 'warp.cloudflare.com',
+  port: 2408,
+  latencyMs: 0,
+  lossPercent: 0,
+  loadPercent: 0,
+  gamingReady: true,
+  source: 'preset',
+};
+
 export const DEFAULT_NODES: ProxyNode[] = [
+  AETHER_NODE,
   {
     id: 'fra-hy2',
     name: 'Frankfurt Game-01',
@@ -91,22 +112,6 @@ export const DEFAULT_NODES: ProxyNode[] = [
     source: 'manual',
   },
   {
-    id: 'hel-ovpn',
-    name: 'Helsinki OpenVPN',
-    country: 'Finland',
-    city: 'Helsinki',
-    region: 'Europe',
-    protocol: 'OpenVPN',
-    core: 'openvpn',
-    host: 'fi-hel1.px2proxy.net',
-    port: 1194,
-    latencyMs: 52,
-    lossPercent: 0.0,
-    loadPercent: 18,
-    gamingReady: false,
-    source: 'file',
-  },
-  {
     id: 'sgp-hy2',
     name: 'Singapore APAC',
     country: 'Singapore',
@@ -124,19 +129,19 @@ export const DEFAULT_NODES: ProxyNode[] = [
     subscriptionId: 'sub-eu-gaming',
   },
   {
-    id: 'nyc-l2tp',
-    name: 'New York L2TP/IPsec',
+    id: 'nyc-ss',
+    name: 'New York Shadowsocks',
     country: 'United States',
     city: 'New York',
     region: 'North America',
-    protocol: 'L2TP/IPsec',
-    core: 'xray',
+    protocol: 'Shadowsocks',
+    core: 'sing-box',
     host: 'us-nyc1.px2proxy.net',
-    port: 1701,
+    port: 8388,
     latencyMs: 118,
     lossPercent: 0.1,
     loadPercent: 28,
-    gamingReady: false,
+    gamingReady: true,
     source: 'manual',
   },
 ];
@@ -146,12 +151,9 @@ export function protocolToCore(protocol: ProtocolType): CoreEngine {
     case 'VLESS':
     case 'VMess':
     case 'Trojan':
-    case 'L2TP/IPsec':
       return 'xray';
     case 'WireGuard':
       return 'wireguard';
-    case 'OpenVPN':
-      return 'openvpn';
     case 'Hysteria 2':
     case 'Shadowsocks':
     case 'SOCKS5':
@@ -164,7 +166,7 @@ export function protocolToCore(protocol: ProtocolType): CoreEngine {
 export function parseProxyUri(raw: string, subscriptionId?: string): ProxyNode | null {
   const trimmed = raw.trim();
   const schemeMatch = trimmed.match(
-    /^(vless|vmess|hysteria2|hy2|hysteria|trojan|ss|socks5|http|wg|ovpn):\/\//i,
+    /^(vless|vmess|hysteria2|hy2|hysteria|trojan|ss|socks5|http|wg):\/\//i,
   );
   if (!schemeMatch) return null;
 
@@ -180,7 +182,6 @@ export function parseProxyUri(raw: string, subscriptionId?: string): ProxyNode |
     socks5: 'SOCKS5',
     http: 'HTTP',
     wg: 'WireGuard',
-    ovpn: 'OpenVPN',
   };
 
   const protocol = protocolMap[scheme];
@@ -204,7 +205,7 @@ export function parseProxyUri(raw: string, subscriptionId?: string): ProxyNode |
 
   try {
     const normalized = trimmed.replace(
-      /^(vless|vmess|hysteria2|hy2|hysteria|trojan|ss|socks5|http|wg|ovpn):\/\//i,
+      /^(vless|vmess|hysteria2|hy2|hysteria|trojan|ss|socks5|http|wg):\/\//i,
       'https://',
     );
     const url = new URL(normalized);
@@ -275,7 +276,7 @@ export function parseRawOrFileConfig(
   rawContent: string,
 ): { nodes: ProxyNode[]; detectedFormat: string } {
   const text = rawContent.trim();
-  const cleanName = nameHint.replace(/\.(json|ovpn|conf|yaml|yml|txt)$/i, '').trim() || 'Imported Config';
+  const cleanName = nameHint.replace(/\.(json|conf|yaml|yml|txt)$/i, '').trim() || 'Imported Config';
 
   // 1. Check JSON (sing-box / Xray-core)
   if (text.startsWith('{') || text.startsWith('[')) {
@@ -391,41 +392,7 @@ export function parseRawOrFileConfig(
     };
   }
 
-  // 3. Check OpenVPN .ovpn
-  if (/\bremote\s+[^\s]+/i.test(text) && (/\bclient\b/i.test(text) || /<ca>/i.test(text) || /\bdev\s+tun\b/i.test(text))) {
-    const remoteMatch = text.match(/\bremote\s+([^\s]+)(?:\s+(\d+))?/i);
-    const protoMatch = text.match(/\bproto\s+(udp|tcp)/i);
-    const host = remoteMatch?.[1] || 'ovpn.endpoint.local';
-    const port = Number(remoteMatch?.[2]) || 1194;
-    return {
-      detectedFormat: `OpenVPN (.ovpn · ${(protoMatch?.[1] || 'udp').toUpperCase()})`,
-      nodes: [
-        {
-          id: `ovpn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: cleanName.slice(0, 34),
-          country: 'OpenVPN',
-          city: host.slice(0, 22),
-          region: 'Europe',
-          protocol: 'OpenVPN',
-          core: 'openvpn',
-          host,
-          port,
-          latencyMs: 49,
-          lossPercent: 0.0,
-          loadPercent: 18,
-          gamingReady: (protoMatch?.[1] || 'udp').toLowerCase() === 'udp',
-          source: 'file',
-          rawConfig: text,
-          manualFields: {
-            transport: (protoMatch?.[1] || 'udp').toLowerCase() === 'tcp' ? 'tcp' : 'udp',
-          },
-          isCustom: true,
-        },
-      ],
-    };
-  }
-
-  // 4. Fallback to bulk URI / base64
+  // 3. Fallback to bulk URI / base64
   const uriNodes = parseBulkUris(text);
   if (uriNodes.length > 0) {
     return {

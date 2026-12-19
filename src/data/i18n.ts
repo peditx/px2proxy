@@ -152,6 +152,10 @@ export interface TranslationDict {
     exportBackup: string;
     resetDefaults: string;
     resetDone: string;
+    adminStatus: string;
+    adminRunning: string;
+    adminNotRunning: string;
+    restartAsAdmin: string;
   };
   help: {
     title: string;
@@ -160,6 +164,9 @@ export interface TranslationDict {
     checkUpdates: string;
     upToDate: string;
     checking: string;
+    updateAvailable: string;
+    download: string;
+    updateError: string;
     shortcutsTitle: string;
     licenseTitle: string;
     licenseDesc: string;
@@ -256,7 +263,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     profiles: {
       title: 'Profiles & Configs',
-      subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, OpenVPN, L2TP/IPsec, SOCKS5 & HTTP.',
+      subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, SOCKS5 & HTTP.',
       allRegions: 'All Regions',
       importUri: 'Import URI',
       probeLatency: 'Ping all',
@@ -265,10 +272,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       selected: 'Active',
       gamingReady: 'Low-jitter UDP',
       importTitle: 'Import Profile URI',
-      importDesc: 'Paste a vless://, vmess://, hysteria2://, hy2://, trojan://, ss://, socks5://, http://, wg://, or ovpn:// URI.',
+      importDesc: 'Paste a vless://, vmess://, hysteria2://, hy2://, trojan://, ss://, socks5://, http://, or wg:// URI.',
       importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
       importBtn: 'Import Profile',
-      importError: 'Invalid URI scheme. Supported: vless, vmess, hysteria2, hy2, trojan, ss, socks5, http, wg, ovpn.',
+      importError: 'Invalid URI scheme. Supported: vless, vmess, hysteria2, hy2, trojan, ss, socks5, http, wg.',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -341,6 +348,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       exportBackup: 'Export Backup JSON',
       resetDefaults: 'Reset Defaults',
       resetDone: 'Defaults restored',
+      adminStatus: 'Administrator status',
+      adminRunning: 'Running elevated — WinDivert per-app routing is available.',
+      adminNotRunning: 'Not elevated — per-app routing (WinDivert) needs Administrator. Restart elevated to enable it.',
+      restartAsAdmin: 'Restart as Admin',
     },
     help: {
       title: 'Help & About px2proxy',
@@ -349,9 +360,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       checkUpdates: 'Check for updates',
       upToDate: 'You are on the latest release.',
       checking: 'Checking GitHub...',
+      updateAvailable: 'New version available:',
+      download: 'Download',
+      updateError: 'Update check failed — check your connection.',
       shortcutsTitle: 'Keyboard Shortcuts',
       licenseTitle: 'Open-Source Foundation',
-      licenseDesc: 'Built with sing-box, Xray-core, Wintun, WinDivert, OpenVPN, and WireGuard.',
+      licenseDesc: 'Built with sing-box, Xray-core, Wintun, WinDivert, and WireGuard.',
       repoLink: 'px2proxy on GitHub',
       designedBy: 'Designed by PeDitX',
       copySanitizedDiag: 'Copy sanitized diagnostics',
@@ -443,7 +457,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     profiles: {
       title: 'پروفایل‌ها و سرورها',
-      subtitle: 'VLESS، VMess، Hysteria 2، Trojan، WireGuard، OpenVPN، L2TP/IPsec، SOCKS5 و HTTP.',
+      subtitle: 'VLESS، VMess، Hysteria 2، Trojan، WireGuard، SOCKS5 و HTTP.',
       allRegions: 'همه مناطق',
       importUri: 'افزودن لینک',
       probeLatency: 'تست پینگ',
@@ -452,7 +466,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       selected: 'فعال',
       gamingReady: 'UDP گیمینگ',
       importTitle: 'وارد کردن لینک پروفایل',
-      importDesc: 'لینک vless://، vmess://، hysteria2://، hy2://، trojan://، ss://، socks5://، http://، wg:// یا ovpn:// را وارد کنید.',
+      importDesc: 'لینک vless://، vmess://، hysteria2://، hy2://، trojan://، ss://، socks5://، http:// یا wg:// را وارد کنید.',
       importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
       importBtn: 'افزودن',
       importError: 'لینک نامعتبر است.',
@@ -528,6 +542,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       exportBackup: 'خروجی بکاپ JSON',
       resetDefaults: 'بازنشانی پیش‌فرض',
       resetDone: 'بازنشانی انجام شد',
+      adminStatus: 'وضعیت دسترسی ادمین',
+      adminRunning: 'در حال اجرا با دسترسی ادمین — مسیریابی WinDivert فعال است.',
+      adminNotRunning: 'بدون دسترسی ادمین — مسیریابی هر-برنامه‌ای (WinDivert) به ادمین نیاز دارد. با دسترسی دوباره اجرا کنید.',
+      restartAsAdmin: 'اجرا با دسترسی ادمین',
     },
     help: {
       title: 'راهنما و درباره px2proxy',
@@ -536,9 +554,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       checkUpdates: 'بررسی آپدیت',
       upToDate: 'آخرین نسخه نصب است.',
       checking: 'در حال بررسی گیت‌هاب...',
+      updateAvailable: 'نسخه جدید موجود است:',
+      download: 'دانلود',
+      updateError: 'بررسی به‌روزرسانی ناموفق بود — اتصال را بررسی کنید.',
       shortcutsTitle: 'میانبرهای کیبورد',
       licenseTitle: 'معماری متن‌باز',
-      licenseDesc: 'ساخته‌شده با sing-box، Xray، Wintun، WinDivert، OpenVPN و WireGuard.',
+      licenseDesc: 'ساخته‌شده با sing-box، Xray، Wintun، WinDivert و WireGuard.',
       repoLink: 'مشاهده px2proxy در GitHub',
       designedBy: 'طراحی‌شده توسط PeDitX',
       copySanitizedDiag: 'کپی گزارش تشخیصی امن',
@@ -630,7 +651,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     profiles: {
       title: 'Профили и серверы',
-      subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, OpenVPN, L2TP/IPsec, SOCKS5 и HTTP.',
+      subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, SOCKS5 и HTTP.',
       allRegions: 'Все регионы',
       importUri: 'Импорт URI',
       probeLatency: 'Пинг всех',
@@ -639,7 +660,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       selected: 'Активен',
       gamingReady: 'UDP для игр',
       importTitle: 'Импорт URI профиля',
-      importDesc: 'Поддержка vless://, vmess://, hysteria2://, hy2://, trojan://, ss://, socks5://, http://, wg://, ovpn://.',
+      importDesc: 'Поддержка vless://, vmess://, hysteria2://, hy2://, trojan://, ss://, socks5://, http://, wg://.',
       importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
       importBtn: 'Импорт',
       importError: 'Неверный формат URI.',
@@ -715,6 +736,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       exportBackup: 'Экспорт JSON',
       resetDefaults: 'Сброс',
       resetDone: 'Сброшено',
+      adminStatus: 'Статус администратора',
+      adminRunning: 'Запущено с правами администратора — маршрутизация WinDivert по приложениям доступна.',
+      adminNotRunning: 'Без повышения прав — для маршрутизации по приложениям (WinDivert) нужен администратор. Перезапустите от администратора.',
+      restartAsAdmin: 'Перезапуск от админа',
     },
     help: {
       title: 'Справка о px2proxy',
@@ -723,9 +748,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       checkUpdates: 'Проверить',
       upToDate: 'Установлена последняя версия.',
       checking: 'Проверка...',
+      updateAvailable: 'Доступна новая версия:',
+      download: 'Скачать',
+      updateError: 'Не удалось проверить обновления — проверьте соединение.',
       shortcutsTitle: 'Горячие клавиши',
       licenseTitle: 'Открытый код',
-      licenseDesc: 'Построено на sing-box, Xray-core, Wintun, WinDivert, OpenVPN и WireGuard.',
+      licenseDesc: 'Построено на sing-box, Xray-core, Wintun, WinDivert и WireGuard.',
       repoLink: 'px2proxy на GitHub',
       designedBy: 'Дизайн: PeDitX',
       copySanitizedDiag: 'Копировать диагностику',
@@ -817,7 +845,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     profiles: {
       title: '节点配置',
-      subtitle: '支持 VLESS、VMess、Hysteria 2、Trojan、WireGuard、OpenVPN、L2TP/IPsec、SOCKS5 与 HTTP。',
+      subtitle: '支持 VLESS、VMess、Hysteria 2、Trojan、WireGuard、SOCKS5 与 HTTP。',
       allRegions: '全部地区',
       importUri: '导入链接',
       probeLatency: '全部测速',
@@ -826,7 +854,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       selected: '当前',
       gamingReady: '低抖动 UDP',
       importTitle: '导入代理 URI',
-      importDesc: '支持 vless://、vmess://、hysteria2://、hy2://、trojan://、ss://、socks5://、http://、wg://、ovpn://。',
+      importDesc: '支持 vless://、vmess://、hysteria2://、hy2://、trojan://、ss://、socks5://、http://、wg://。',
       importPlaceholder: 'hysteria2://user@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2',
       importBtn: '导入',
       importError: 'URI 格式无效。',
@@ -902,6 +930,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       exportBackup: '导出备份 JSON',
       resetDefaults: '恢复默认',
       resetDone: '已恢复默认设置',
+      adminStatus: '管理员状态',
+      adminRunning: '已提权运行 — WinDivert 按应用路由可用。',
+      adminNotRunning: '未提权 — 按应用路由 (WinDivert) 需要管理员。请以管理员身份重新启动。',
+      restartAsAdmin: '以管理员重启',
     },
     help: {
       title: '帮助与关于 px2proxy',
@@ -910,9 +942,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       checkUpdates: '检查更新',
       upToDate: '已是最新版本。',
       checking: '正在检查...',
+      updateAvailable: '有新版本：',
+      download: '下载',
+      updateError: '检查更新失败——请检查网络。',
       shortcutsTitle: '快捷键',
       licenseTitle: '开源基础',
-      licenseDesc: '基于 sing-box、Xray、Wintun、WinDivert、OpenVPN 与 WireGuard 构建。',
+      licenseDesc: '基于 sing-box、Xray、Wintun、WinDivert 与 WireGuard 构建。',
       repoLink: '访问 px2proxy GitHub',
       designedBy: 'Designed by PeDitX',
       copySanitizedDiag: '复制脱敏诊断报告',

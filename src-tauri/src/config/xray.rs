@@ -136,8 +136,6 @@ fn other_label(p: ProtocolType) -> &'static str {
     match p {
         ProtocolType::Hysteria2 => "Hysteria 2",
         ProtocolType::WireGuard => "WireGuard",
-        ProtocolType::OpenVpn => "OpenVPN",
-        ProtocolType::L2tp => "L2TP/IPsec",
         ProtocolType::Socks5 => "SOCKS5",
         ProtocolType::Http => "HTTP",
         _ => "protocol",

@@ -29,8 +29,9 @@ import type {
   ViewTab,
 } from './types/proxy';
 import { DEFAULT_SERVICES } from './data/services';
+import { AETHER_NODE } from './data/nodes';
 import { TRANSLATIONS } from './data/i18n';
-import { api, type ConnStatusPayload, type FullState } from './api';
+import { api, type ConnStatusPayload, type FullState, type WdStats } from './api';
 import { OverviewView } from './components/OverviewView';
 import { AppsCatalogView } from './components/AppsCatalogView';
 import { NodesView } from './components/NodesView';
@@ -121,11 +122,17 @@ export default function App() {
 
   const [status, setStatus] = useState<ConnStatusPayload>(IDLE_STATUS);
   const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const seededNode = useRef(false);
   const [sessionSeconds, setSessionSeconds] = useState(0);
-  // ponytail: real per-second throughput needs engine-level stats (phase 2); chart stays flat until then.
-  const [throughputHistory] = useState<Array<{ down: number; up: number }>>(
+  // Real throughput: engine stats polled every second while connected,
+  // converted to Mbps deltas (the chart's unit).
+  const [throughputHistory, setThroughputHistory] = useState<Array<{ down: number; up: number }>>(
     Array.from({ length: 28 }, () => ({ down: 0, up: 0 })),
   );
+  const [engineStats, setEngineStats] = useState<WdStats | null>(null);
+  const [admin, setAdmin] = useState(false);
+  const prevStats = useRef<{ up: number; down: number; at: number } | null>(null);
   const [healthStatus, setHealthStatus] = useState<{
     googleMs: number | null;
     cloudflareMs: number | null;
@@ -150,6 +157,7 @@ export default function App() {
     setFavorites(fs.store.favorites ?? []);
     setStatus(fs.status);
     setLogs(fs.logs);
+    setLoaded(true);
   }, []);
 
   const reload = useCallback(async () => {
@@ -206,6 +214,39 @@ export default function App() {
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [isConnected, status.startedAtMs]);
+
+  // Real elevation state (the WinDivert driver needs Administrator).
+  useEffect(() => {
+    void api.isAdmin().then(setAdmin).catch(() => undefined);
+  }, []);
+
+  // Live throughput from the per-app engine (real bytes, not a fake chart).
+  useEffect(() => {
+    if (!isConnected) {
+      prevStats.current = null;
+      setThroughputHistory(Array.from({ length: 28 }, () => ({ down: 0, up: 0 })));
+      return;
+    }
+    const t = window.setInterval(() => {
+      void api
+        .getEngineStats()
+        .then((s) => {
+          setEngineStats(s ?? null);
+          if (!s) return;
+          const now = Date.now();
+          const prev = prevStats.current;
+          if (prev) {
+            const dt = Math.max(0.25, (now - prev.at) / 1000);
+            const down = Math.max(0, ((s.proxiedDown - prev.down) * 8) / dt / 1e6);
+            const up = Math.max(0, ((s.proxiedUp - prev.up) * 8) / dt / 1e6);
+            setThroughputHistory((h) => [...h.slice(1), { down, up }]);
+          }
+          prevStats.current = { up: s.proxiedUp, down: s.proxiedDown, at: now };
+        })
+        .catch(() => undefined);
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, [isConnected]);
 
   const handleRunHealthCheck = useCallback(async () => {
     setHealthStatus((s) => ({ ...s, checking: true }));
@@ -474,6 +515,10 @@ export default function App() {
     },
     [applyFull, showWindowHint],
   );
+
+  const handleRestartAdmin = useCallback(() => {
+    void api.restartAsAdmin().catch((e) => showWindowHint(String(e)));
+  }, [showWindowHint]);
 
   const handleExportBackup = useCallback(async () => {
     try {
@@ -778,6 +823,8 @@ export default function App() {
               <SettingsView
                 t={t}
                 settings={settings}
+                admin={admin}
+                onRestartAdmin={handleRestartAdmin}
                 onUpdateSettings={handleUpdateSettings}
                 onExportBackup={handleExportBackup}
                 onResetDefaults={handleResetDefaults}

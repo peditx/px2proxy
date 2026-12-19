@@ -33,8 +33,6 @@ const PROTOCOLS: ProtocolType[] = [
   'Trojan',
   'Shadowsocks',
   'WireGuard',
-  'OpenVPN',
-  'L2TP/IPsec',
   'SOCKS5',
   'HTTP',
 ];
@@ -46,8 +44,6 @@ const DEFAULT_PORT: Record<ProtocolType, number> = {
   Trojan: 443,
   Shadowsocks: 8388,
   WireGuard: 51820,
-  OpenVPN: 1194,
-  'L2TP/IPsec': 1701,
   SOCKS5: 1080,
   HTTP: 8080,
 };
@@ -116,13 +112,9 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
     setProtocol(next);
     setManualPort(DEFAULT_PORT[next]);
     setManualCore('');
-    setFields((prev) => ({
-      ...prev,
-      transport: next === 'OpenVPN' ? 'udp' : prev.transport === 'udp' ? 'tcp' : prev.transport,
-    }));
   };
 
-  // Manual tab → OpenVPN/WireGuard: load a standard config file (.ovpn/.conf)
+  // Manual tab → WireGuard: load a standard config file (.conf)
   // and import it through the backend parser (same path as the File tab).
   const handleLoadConfigFile = async (exts: string[]) => {
     setError('');
@@ -159,7 +151,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
         multiple: false,
         directory: false,
         filters: [
-          { name: 'Config files', extensions: ['json', 'ovpn', 'conf', 'yaml', 'yml', 'txt'] },
+          { name: 'Config files', extensions: ['json', 'conf', 'yaml', 'yml', 'txt'] },
           { name: 'All files', extensions: ['*'] },
         ],
       });
@@ -318,7 +310,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
               Import Profile / Config
             </h2>
             <p className="text-[11px] text-[#8B97AA]">
-              Subscription URL · Bulk URI · Manual per-protocol · File (.json/.ovpn/.conf) · Raw
+              Subscription URL · Bulk URI · Manual per-protocol · File (.json/.conf) · Raw
             </p>
           </div>
           <button
@@ -593,6 +585,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                     <option value="">Auto — {protocolToCore(protocol)} (recommended)</option>
                     <option value="sing-box">sing-box</option>
                     <option value="xray">xray</option>
+                    <option value="pattn">pattn (patched xray)</option>
                   </select>
                   <p className="mt-1 text-[10px] text-[#6C7787]">
                     Which engine runs this profile. “Auto” follows the protocol default.
@@ -877,103 +870,6 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                 </div>
               )}
 
-              {protocol === 'OpenVPN' && (
-                <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5 sm:grid-cols-2">
-                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#242E3F] bg-[#07090D] px-3 py-2">
-                    <span className="text-[11px] text-[#9BA6B6]">
-                      Have a standard OpenVPN <span className="font-mono text-[#E2E8F0]">.ovpn</span> file?
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleLoadConfigFile(['ovpn'])}
-                      disabled={busy}
-                      className="h-7 rounded border border-[#242E3F] px-2.5 text-[11px] font-medium text-[#A3E635] hover:border-[#A3E635] disabled:opacity-50"
-                    >
-                      Choose file…
-                    </button>
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#9BA6B6]">Username</label>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={fields.username || ''}
-                      onChange={(e) => setFields({ ...fields, username: e.target.value })}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#9BA6B6]">Password</label>
-                    <input
-                      type="password"
-                      dir="ltr"
-                      value={fields.password || ''}
-                      onChange={(e) => setFields({ ...fields, password: e.target.value })}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#9BA6B6]">Protocol</label>
-                    <select
-                      value={fields.transport || 'udp'}
-                      onChange={(e) =>
-                        setFields({ ...fields, transport: e.target.value as ManualProtocolFields['transport'] })
-                      }
-                      className={inputCls}
-                    >
-                      <option value="udp">UDP (Recommended)</option>
-                      <option value="tcp">TCP</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#9BA6B6]">Cipher</label>
-                    <select
-                      value={fields.cipher || 'AES-256-GCM'}
-                      onChange={(e) => setFields({ ...fields, cipher: e.target.value })}
-                      className={monoInputCls}
-                    >
-                      <option value="AES-256-GCM">AES-256-GCM</option>
-                      <option value="CHACHA20-POLY1305">CHACHA20-POLY1305</option>
-                    </select>
-                  </div>
-                </div>
-              )}
-
-              {protocol === 'L2TP/IPsec' && (
-                <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5 sm:grid-cols-2">
-                  <div>
-                    <label className="text-[11px] text-[#9BA6B6]">Username</label>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={fields.username || ''}
-                      onChange={(e) => setFields({ ...fields, username: e.target.value })}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[11px] text-[#9BA6B6]">Password</label>
-                    <input
-                      type="password"
-                      dir="ltr"
-                      value={fields.password || ''}
-                      onChange={(e) => setFields({ ...fields, password: e.target.value })}
-                      className={inputCls}
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="text-[11px] text-[#9BA6B6]">IPsec Pre-Shared Key (PSK)</label>
-                    <input
-                      type="password"
-                      dir="ltr"
-                      value={fields.ipsecPsk || ''}
-                      onChange={(e) => setFields({ ...fields, ipsecPsk: e.target.value })}
-                      className={monoInputCls}
-                    />
-                  </div>
-                </div>
-              )}
-
               {(protocol === 'SOCKS5' || protocol === 'HTTP') && (
                 <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5 sm:grid-cols-2">
                   <div>
@@ -1042,7 +938,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                   {fileName || (busy ? 'Importing…' : 'Click to choose config file')}
                 </div>
                 <p className="mt-1 text-xs text-[#8B97AA]">
-                  Supports .json (sing-box / Xray), .ovpn (OpenVPN), .conf (WireGuard), .txt (URI list)
+                  Supports .json (sing-box / Xray), .conf (WireGuard), .txt (URI list)
                 </p>
               </button>
 
@@ -1072,14 +968,14 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                   type="text"
                   value={rawName}
                   onChange={(e) => setRawName(e.target.value)}
-                  placeholder="Custom WireGuard / OpenVPN / JSON"
+                  placeholder="Custom WireGuard / JSON"
                   className={inputCls}
                 />
               </div>
               <div>
                 <div className="flex items-center justify-between">
                   <label className="text-[11px] text-[#9BA6B6]">
-                    Paste sing-box JSON, Xray JSON, WireGuard .conf, or OpenVPN .ovpn
+                    Paste sing-box JSON, Xray JSON, or WireGuard .conf
                   </label>
                   {rawPreview && (
                     <span className="font-mono text-[11px] text-[#A3E635]">

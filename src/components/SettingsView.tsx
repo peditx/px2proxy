@@ -8,11 +8,15 @@ import { api } from '../api';
 const CORE_ROWS = [
   { id: 'sing-box', label: 'sing-box', match: 'singbox', needs: 'Hysteria2, WireGuard, TUN mode' },
   { id: 'xray', label: 'Xray-core', match: 'xray', needs: 'VLESS, VMess, Trojan' },
+  { id: 'aether', label: 'Aether (WARP)', match: 'aether', needs: 'Cloudflare WARP — no server needed' },
+  { id: 'pattn', label: 'PattN (Xray)', match: 'pattn', needs: 'Unencrypted VLESS/Trojan + cipherSuites' },
 ];
 
 interface SettingsViewProps {
   t: TranslationDict;
   settings: ProxySettings;
+  admin: boolean;
+  onRestartAdmin: () => void;
   onUpdateSettings: (patch: Partial<ProxySettings>) => void;
   onExportBackup: () => void;
   onResetDefaults: () => void;
@@ -60,6 +64,8 @@ function ToggleRow({
 export const SettingsView: React.FC<SettingsViewProps> = ({
   t,
   settings,
+  admin,
+  onRestartAdmin,
   onUpdateSettings,
   onExportBackup,
   onResetDefaults,
@@ -152,7 +158,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <option value="xray">Xray-core</option>
                 <option value="hysteria2">Hysteria 2</option>
                 <option value="wireguard">WireGuard</option>
-                <option value="openvpn">OpenVPN</option>
+                <option value="aether">Aether (WARP)</option>
+                <option value="pattn">PattN (Xray)</option>
               </select>
             </div>
             <div>
@@ -411,6 +418,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               checked={settings.runAsAdmin}
               onChange={() => onUpdateSettings({ runAsAdmin: !settings.runAsAdmin })}
             />
+            <div className="flex items-center justify-between gap-4 border-b border-[#232B36]/80 py-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#F1F5F9]">{t.settings.adminStatus}</div>
+                <p className="mt-0.5 text-[11px] text-[#9BA6B6]">
+                  {admin ? t.settings.adminRunning : t.settings.adminNotRunning}
+                </p>
+              </div>
+              {!admin && (
+                <button
+                  onClick={onRestartAdmin}
+                  className="chamfer-sm inline-flex h-8 shrink-0 items-center gap-1.5 border border-[#A3E635]/50 bg-[#121A13] px-3 font-display text-[10px] font-bold uppercase tracking-wide text-[#A3E635] hover:bg-[#182214]"
+                >
+                  {t.settings.restartAsAdmin}
+                </button>
+              )}
+            </div>
             <ToggleRow
               title={t.settings.autoCheckUpdates}
               checked={settings.autoCheckUpdates}

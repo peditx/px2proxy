@@ -2,7 +2,7 @@
 //!
 //! Supported: vless://, vmess://, trojan://, ss://, hysteria2://, hy2://,
 //! hysteria://, socks5://, socks://, http(s)://, wireguard:// (base64 INI),
-//! and raw WireGuard INI / OpenVPN .ovpn text detection.
+//! and raw WireGuard INI text detection.
 use crate::models::{
     CoreEngine, ImportSource, ManualProtocolFields, ProtocolType, ProxyNode, Region,
     TransportKind, TlsKind,
@@ -128,8 +128,6 @@ pub fn parse_uri(uri: &str) -> Result<Option<ProxyNode>> {
         parse_wireguard_uri(&base, &name)?
     } else if uri.contains("[Interface]") {
         parse_wireguard_ini(uri, &name)?
-    } else if is_openvpn_text(uri) {
-        parse_openvpn_text(uri, &name)?
     } else {
         return Ok(None);
     };
@@ -511,64 +509,6 @@ fn parse_wireguard_ini(ini: &str, name: &str) -> Result<ProxyNode> {
         None,
     );
     node.raw_config = Some(ini.to_string());
-    Ok(node)
-}
-
-fn is_openvpn_text(text: &str) -> bool {
-    let t = text.to_lowercase();
-    t.lines().any(|l| {
-        let l = l.trim();
-        l.starts_with("client")
-            || l.starts_with("remote ")
-            || l.starts_with("dev tun")
-            || l.starts_with("dev tap")
-    }) && (t.contains("cipher ") || t.contains("proto ") || t.contains("<ca>") || t.contains("remote "))
-}
-
-fn parse_openvpn_text(text: &str, name: &str) -> Result<ProxyNode> {
-    // Extract the first `remote host port` for display; the .ovpn itself is kept raw.
-    let mut host = String::new();
-    let mut port: u16 = 1194;
-    let mut proto = "udp".to_string();
-    for line in text.lines() {
-        let l = line.trim();
-        if let Some(rest) = l.strip_prefix("remote ") {
-            let mut it = rest.split_whitespace();
-            if let Some(h) = it.next() {
-                host = h.to_string();
-            }
-            if let Some(p) = it.next() {
-                port = p.parse().unwrap_or(1194);
-            }
-        }
-        if let Some(rest) = l.strip_prefix("proto ") {
-            proto = rest.split_whitespace().next().unwrap_or("udp").to_string();
-        }
-        if !host.is_empty() {
-            break;
-        }
-    }
-    let mut node = make_node(
-        if name.is_empty() {
-            format!("ovpn-{}", if host.is_empty() { "server" } else { &host })
-        } else {
-            name.to_string()
-        },
-        ProtocolType::OpenVpn,
-        CoreEngine::Openvpn,
-        host,
-        port,
-        ManualProtocolFields {
-            transport: Some(if proto == "tcp" {
-                TransportKind::Tcp
-            } else {
-                TransportKind::Udp
-            }),
-            ..Default::default()
-        },
-        None,
-    );
-    node.raw_config = Some(text.to_string());
     Ok(node)
 }
 

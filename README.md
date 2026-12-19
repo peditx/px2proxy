@@ -33,7 +33,7 @@ Designed by [PeDitX](https://peditx.ir)
   profile-title & traffic-quota headers, scheduled sync with stable node reconciliation
   (ids and measured latency survive updates).
 - Bulk share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `socks5://`, …),
-  config files (`.json`, `.ovpn`, `.conf`, `.txt`), raw-config paste, and a manual
+  config files (`.json`, `.conf`, `.txt`), raw-config paste, and a manual
   per-protocol form.
 
 ### Connectivity tools

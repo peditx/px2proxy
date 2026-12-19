@@ -6,7 +6,7 @@ import { ImportProfileModal } from './ImportProfileModal';
 import { parseProxyUri } from '../data/nodes';
 import { api } from '../api';
 
-const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'openvpn', 'hysteria2'];
+const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'hysteria2'];
 
 const WORLD_MAP_SRC = '/src/assets/images/px2proxy_world_map_1797655410832.jpg';
 

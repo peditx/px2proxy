@@ -87,6 +87,31 @@ export interface IconCacheEntry {
   urls: string[];
 }
 
+// Live stats of the WinDivert per-app engine (backend `get_engine_stats`).
+export interface WdStats {
+  active: boolean;
+  mode: string;
+  proxiedUp: number;
+  proxiedDown: number;
+  directPackets: number;
+  blockedPackets: number;
+  injectedPackets: number;
+  injectErrors: number;
+  queueDrops: number;
+  tcpRedirected: number;
+  tcpConnections: number;
+  udpFlows: number;
+  perProcess: Array<{ exe: string; bytesUp: number; bytesDown: number }>;
+}
+
+// Result of a GitHub releases check (backend `check_updates`).
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  available: boolean;
+  downloadUrl: string | null;
+}
+
 export const api = {
   getState: () => invoke<FullState>('get_state'),
   getLogs: () => invoke<LogEntry[]>('get_logs'),
@@ -138,4 +163,10 @@ export const api = {
   loadIconCache: () => invoke<Record<string, string>>('load_icon_cache'),
   cacheIcons: (entries: IconCacheEntry[], force: boolean) =>
     invoke<Record<string, string>>('cache_icons', { entries, force }),
+
+  setCatalog: (services: ServiceApp[]) => invoke<void>('set_catalog', { services }),
+  getEngineStats: () => invoke<WdStats | null>('get_engine_stats'),
+  isAdmin: () => invoke<boolean>('is_admin'),
+  restartAsAdmin: () => invoke<void>('restart_as_admin'),
+  checkUpdates: () => invoke<UpdateInfo>('check_updates'),
 };

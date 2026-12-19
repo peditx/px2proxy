@@ -101,9 +101,6 @@ fn outbound(node: &ProxyNode, tag: &str) -> Result<Value> {
         ProtocolType::WireGuard => wireguard_outbound(&f, server, port, tag),
         ProtocolType::Socks5 => socks_outbound(&f, server, port, tag, false),
         ProtocolType::Http => socks_outbound(&f, server, port, tag, true),
-        ProtocolType::OpenVpn | ProtocolType::L2tp => {
-            anyhow::bail!("{} requires the OpenVPN/L2TP engine, not sing-box", node.protocol_name())
-        }
     };
     Ok(base?)
 }
@@ -300,8 +297,6 @@ impl ProxyNode {
             ProtocolType::Hysteria2 => "Hysteria 2",
             ProtocolType::Trojan => "Trojan",
             ProtocolType::WireGuard => "WireGuard",
-            ProtocolType::OpenVpn => "OpenVPN",
-            ProtocolType::L2tp => "L2TP/IPsec",
             ProtocolType::Socks5 => "SOCKS5",
             ProtocolType::Http => "HTTP",
             ProtocolType::Shadowsocks => "Shadowsocks",

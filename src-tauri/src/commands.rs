@@ -97,6 +97,349 @@ pub async fn clear_logs() {
 }
 
 // ---------------------------------------------------------------------------
+// Per-app enforcement engine (WinDivert, Windows)
+// ---------------------------------------------------------------------------
+
+/// Stops the WinDivert engine if one is running. No-op elsewhere.
+#[cfg(windows)]
+async fn stop_wd_engine(state: &State<'_, AppState>) {
+    if let Some(mut session) = state.engine.lock().await.take() {
+        session.flush_task.abort();
+        session.engine.stop();
+        logs::record(LogLevel::Info, "engine", "per-app engine stopped");
+    }
+}
+
+#[cfg(not(windows))]
+async fn stop_wd_engine(_state: &State<'_, AppState>) {}
+
+/// Starts the WinDivert per-app engine when the settings ask for it, wires
+/// the traffic-flush task and stores the session. No-op elsewhere.
+#[cfg(windows)]
+async fn maybe_start_wd_engine(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    settings: &ProxySettings,
+    core_pid: Option<u32>,
+) -> Result<(), anyhow::Error> {
+    use crate::windivert::capture;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+
+    if settings.tun_mode != TunMode::Windivert {
+        return Ok(());
+    }
+
+    let (rules, exe_to_service, baseline) = {
+        let store = state.store.read().await;
+        let catalog = state.catalog.read().await;
+        let rules = capture::build_rule_set(&store, &catalog);
+        let mut exe_to_service = HashMap::new();
+        for svc in catalog.iter() {
+            for exe in &svc.executables {
+                exe_to_service.insert(exe.to_lowercase(), svc.id.clone());
+            }
+        }
+        let baseline = store
+            .app_rules
+            .iter()
+            .map(|(id, r)| (id.clone(), (r.bytes_up, r.bytes_down)))
+            .collect();
+        (rules, exe_to_service, baseline)
+    };
+
+    // The engine always talks to the mixed proxy on loopback, whatever the
+    // listener binds to.
+    let socks_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, settings.local_port).into();
+
+    // WinDivert.dll + WinDivert64.sys: bundled resources first, then next to
+    // the exe (portable installs / manual driver placement).
+    let mut dll_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dll_dirs.push(dir.join("windivert"));
+            dll_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(rd) = resource_dir(app) {
+        dll_dirs.push(rd.join("windivert"));
+        dll_dirs.push(rd);
+    }
+
+    let engine = capture::start(capture::StartConfig {
+        rules,
+        socks_addr,
+        dll_dirs,
+        exclude_pids: core_pid.into_iter().collect(),
+    })
+    .await?;
+
+    // Flush engine traffic into the store every 2s so the UI shows real
+    // per-app numbers. Lock order is always engine → store (see
+    // refresh_engine_rules); disk persistence happens at the normal saves.
+    let handle = app.clone();
+    let flush_task = tokio::spawn(async move {
+        let state = handle.state::<AppState>();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let Some(session) = state.engine.lock().await.as_ref() else {
+                break; // engine gone: disconnected
+            };
+            let stats = session.engine.stats();
+            let mut by_service: HashMap<String, (u64, u64)> = HashMap::new();
+            for pt in &stats.per_process {
+                if let Some(sid) = session.exe_to_service.get(&pt.exe) {
+                    let e = by_service.entry(sid.clone()).or_default();
+                    e.0 += pt.bytes_up;
+                    e.1 += pt.bytes_down;
+                }
+            }
+            let baseline = &session.baseline;
+            let mut store = state.store.write().await;
+            for (sid, (up, down)) in by_service {
+                let (bu, bd) = baseline.get(&sid).copied().unwrap_or((0, 0));
+                match store.app_rules.get_mut(&sid) {
+                    Some(rule) => {
+                        rule.bytes_up = bu + up;
+                        rule.bytes_down = bd + down;
+                    }
+                    None => {
+                        store.app_rules.insert(
+                            sid,
+                            AppRuleState {
+                                action: RoutingAction::Direct,
+                                udp_boost: false,
+                                bytes_up: bu + up,
+                                bytes_down: bd + down,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    *state.engine.lock().await = Some(crate::state::EngineSession {
+        engine,
+        exe_to_service,
+        baseline,
+        flush_task,
+    });
+    logs::record(
+        LogLevel::Info,
+        "engine",
+        format!("per-app engine active (mode: {})", if settings.routing_mode == RoutingMode::Full { "full" } else { "split" }),
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn maybe_start_wd_engine(
+    _app: &tauri::AppHandle,
+    _state: &State<'_, AppState>,
+    _settings: &ProxySettings,
+    _core_pid: Option<u32>,
+) -> Result<(), anyhow::Error> {
+    Ok(())
+}
+
+/// Rebuilds the engine's rule set from the current store + catalog. Call
+/// after every command that changes what the engine enforces. The store
+/// guard must NOT be held by the caller: the lock order everywhere is
+/// engine → store (the flush task relies on it).
+#[cfg(windows)]
+async fn refresh_engine_rules(state: &State<'_, AppState>) {
+    use crate::windivert::capture;
+    let Some(session) = state.engine.lock().await.as_ref() else {
+        return;
+    };
+    let rules = {
+        let store = state.store.read().await;
+        let catalog = state.catalog.read().await;
+        capture::build_rule_set(&store, &catalog)
+    };
+    session.engine.update_rules(rules);
+}
+
+#[cfg(not(windows))]
+async fn refresh_engine_rules(_state: &State<'_, AppState>) {}
+
+/// The UI pushes its catalog (built-in + custom services) so the engine can
+/// map exe names back to service ids for rules and traffic counters.
+#[tauri::command]
+pub async fn set_catalog(
+    state: State<'_, AppState>,
+    services: Vec<ServiceApp>,
+) -> Result<(), String> {
+    *state.catalog.write().await = services;
+    refresh_engine_rules(&state).await;
+    Ok(())
+}
+
+/// Live stats of the per-app engine, for honest telemetry. None when it is
+/// not running (other platforms, or WinDivert mode off).
+#[cfg(windows)]
+async fn engine_stats_inner(state: &State<'_, AppState>) -> Option<WdStats> {
+    let g = state.engine.lock().await;
+    g.as_ref().map(|s| s.engine.stats())
+}
+
+#[cfg(not(windows))]
+async fn engine_stats_inner(_state: &State<'_, AppState>) -> Option<WdStats> {
+    None
+}
+
+#[tauri::command]
+pub async fn get_engine_stats(state: State<'_, AppState>) -> Result<Option<WdStats>, String> {
+    Ok(engine_stats_inner(&state).await)
+}
+
+/// Whether this process runs elevated (the WinDivert driver needs it).
+#[cfg(windows)]
+fn admin_flag() -> bool {
+    use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
+    // SAFETY: plain Win32 query, no inputs.
+    let admin = unsafe { IsUserAnAdmin() };
+    admin != 0
+}
+
+#[cfg(not(windows))]
+fn admin_flag() -> bool {
+    false
+}
+
+#[tauri::command]
+pub fn is_admin() -> bool {
+    admin_flag()
+}
+
+/// Relaunches the app elevated (UAC prompt) and leaves this instance.
+#[cfg(windows)]
+async fn restart_as_admin_inner() -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let exe = std::env::current_exe().map_err(|e| err(e))?;
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let file: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: NUL-terminated UTF-16 strings, null params/handle; a plain
+    // Win32 launch call. >32 means the shell accepted the request.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if (rc as isize) <= 32 {
+        return Err("elevation was declined or failed".to_string());
+    }
+    // Give the elevated instance a head start past this process's
+    // single-instance registration, then leave.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        std::process::exit(0);
+    });
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn restart_as_admin_inner() -> Result<(), String> {
+    Err("not supported on this platform".to_string())
+}
+
+#[tauri::command]
+pub async fn restart_as_admin() -> Result<(), String> {
+    restart_as_admin_inner().await
+}
+
+/// One release check result.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current: String,
+    pub latest: Option<String>,
+    pub available: bool,
+    pub download_url: Option<String>,
+}
+
+/// `a > b` for dotted numeric versions ("0.3.0" > "0.2.9").
+/// ponytail: prerelease tags compare as equal; add semver if they ever ship.
+fn version_gt(a: &str, b: &str) -> bool {
+    let pa: Vec<u32> = a.split('.').filter_map(|s| s.parse().ok()).collect();
+    let pb: Vec<u32> = b.split('.').filter_map(|s| s.parse().ok()).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// Checks the project's GitHub releases for a newer version.
+#[tauri::command]
+pub async fn check_updates() -> Result<UpdateInfo, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .user_agent("px2proxy")
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(err)?;
+    let release: serde_json::Value = client
+        .get("https://api.github.com/repos/peditx/px2proxy/releases/latest")
+        .send()
+        .await
+        .map_err(err)?
+        .error_for_status()
+        .map_err(err)?
+        .json()
+        .await
+        .map_err(err)?;
+    let latest = release
+        .get("tag_name")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim_start_matches('v')
+        .to_string();
+    let available = !latest.is_empty() && version_gt(&latest, &current);
+    let download_url = release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                if name.ends_with(".exe") {
+                    a.get("browser_download_url")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        });
+    Ok(UpdateInfo {
+        current,
+        latest: if latest.is_empty() {
+            None
+        } else {
+            Some(latest)
+        },
+        available,
+        download_url,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Nodes / profiles
 // ---------------------------------------------------------------------------
 
@@ -174,8 +517,8 @@ pub async fn import_file(
 ) -> Result<ImportResult, String> {
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let lower = path.to_lowercase();
-    // WireGuard .conf / OpenVPN .ovpn are whole-file configs.
-    if lower.ends_with(".conf") || lower.ends_with(".ovpn") {
+    // WireGuard .conf is a whole-file config.
+    if lower.ends_with(".conf") {
         let node = import::import_single(&text)
             .map_err(err)?
             .ok_or_else(|| "unrecognized config file".to_string())?;
@@ -346,6 +689,7 @@ pub async fn connect(
             engine::stop_core(child).await;
         }
     }
+    stop_wd_engine(&state).await;
 
     let (node, settings) = {
         let store = state.store.read().await;
@@ -395,21 +739,6 @@ pub async fn connect(
                 password: f.password,
             };
         }
-        ProtocolType::OpenVpn | ProtocolType::L2tp => {
-            *state.status.write().await = ConnStatusPayload {
-                status: ConnStatus::Error,
-                node_id: Some(node.id.clone()),
-                node_name: Some(node.name.clone()),
-                core: None,
-                started_at_ms: None,
-                error: Some(format!("{} requires manual setup (coming soon)", node.protocol)),
-                exit_ip: None,
-                exit_country: None,
-                local_socks: None,
-                local_http: None,
-            };
-            return Err(format!("{} is not wired yet", node.protocol));
-        }
         _ => {
             let rdir = resource_dir(&app);
             match engine::start_core(&node, &settings, &state.data_dir, rdir.as_deref()).await {
@@ -449,6 +778,36 @@ pub async fn connect(
         }
     }
 
+    // WinDivert per-app enforcement starts once the upstream is in place.
+    // Failure is honest and fatal: the app's promise is enforcement, so a
+    // tunnel without it is an error, not a silent downgrade.
+    let core_pid = session
+        .as_ref()
+        .and_then(|s| s.child.as_ref())
+        .and_then(|c| c.id());
+    if let Err(e) = maybe_start_wd_engine(&app, &state, &settings, core_pid).await {
+        if let Some(s) = session.take() {
+            if let Some(child) = s.child {
+                engine::stop_core(child).await;
+            }
+        }
+        let msg = err(e);
+        *state.status.write().await = ConnStatusPayload {
+            status: ConnStatus::Error,
+            node_id: Some(node.id.clone()),
+            node_name: Some(node.name.clone()),
+            core: None,
+            started_at_ms: None,
+            error: Some(msg.clone()),
+            exit_ip: None,
+            exit_country: None,
+            local_socks: None,
+            local_http: None,
+        };
+        logs::record(LogLevel::Error, "engine", format!("per-app engine failed: {msg}"));
+        return Err(msg);
+    }
+
     *tunnel = session;
 
     let status = ConnStatusPayload {
@@ -479,6 +838,7 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload,
             engine::stop_core(child).await;
         }
     }
+    stop_wd_engine(&state).await;
     *state.upstream.write().await = Upstream::Direct;
     let status = ConnStatusPayload {
         status: ConnStatus::Idle,
@@ -558,6 +918,7 @@ pub async fn set_app_rule(
         );
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -582,6 +943,7 @@ pub async fn bulk_app_rule(state: State<'_, AppState>, ids: Vec<String>, action:
         }
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -593,6 +955,7 @@ pub async fn add_custom_app(state: State<'_, AppState>, app: ServiceApp) -> Resu
         store.custom_services.push(app);
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -604,6 +967,7 @@ pub async fn delete_custom_app(state: State<'_, AppState>, id: String) -> Result
         store.app_rules.remove(&id);
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -651,6 +1015,7 @@ pub async fn add_rule(state: State<'_, AppState>, rule: CustomRule) -> Result<Fu
         store.custom_rules.insert(0, rule);
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -661,6 +1026,7 @@ pub async fn delete_rule(state: State<'_, AppState>, id: String) -> Result<FullS
         store.custom_rules.retain(|r| r.id != id);
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -670,6 +1036,10 @@ pub async fn delete_rule(state: State<'_, AppState>, id: String) -> Result<FullS
 
 #[tauri::command]
 pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Value) -> Result<FullState, String> {
+    let (old_port, old_tun) = {
+        let s = state.store.read().await;
+        (s.settings.local_port, s.settings.tun_mode)
+    };
     {
         let mut store = state.store.write().await;
         // Merge patch into settings via JSON round-trip.
@@ -683,6 +1053,30 @@ pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Valu
         store.settings = serde_json::from_value(val).map_err(err)?;
     }
     state.save_store().await.map_err(err)?;
+    // Keep the engine in sync: listener port or tunnel mode changes need a
+    // full engine restart (next connect); everything else hot-swaps.
+    let (new_port, new_tun) = {
+        let s = state.store.read().await;
+        (s.settings.local_port, s.settings.tun_mode)
+    };
+    if old_tun == TunMode::Windivert {
+        if new_tun == TunMode::Windivert && new_port == old_port {
+            refresh_engine_rules(&state).await;
+        } else {
+            stop_wd_engine(&state).await;
+            logs::record(
+                LogLevel::Info,
+                "engine",
+                "settings changed — reconnect to (re)start the per-app engine",
+            );
+        }
+    } else if new_tun == TunMode::Windivert {
+        logs::record(
+            LogLevel::Info,
+            "engine",
+            "per-app engine enabled — connect (or reconnect) to activate it",
+        );
+    }
     full_state(&state).await
 }
 
@@ -705,6 +1099,7 @@ pub async fn import_backup(state: State<'_, AppState>, path: String) -> Result<F
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "backup", "imported backup");
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -715,6 +1110,7 @@ pub async fn reset_defaults(state: State<'_, AppState>) -> Result<FullState, Str
         *store = Store::default();
     }
     state.save_store().await.map_err(err)?;
+    refresh_engine_rules(&state).await;
     full_state(&state).await
 }
 
@@ -733,7 +1129,7 @@ pub async fn install_core_cmd(state: State<'_, AppState>, engine: CoreEngine) ->
 #[tauri::command]
 pub async fn core_status(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::new();
-    for spec in [engine::XRAY, engine::SINGBOX] {
+    for spec in [engine::XRAY, engine::SINGBOX, engine::AETHER, engine::PATTN] {
         let found = engine::find_core(&spec, &state.data_dir, None);
         out.push(serde_json::json!({
             "engine": format!("{:?}", spec.engine),

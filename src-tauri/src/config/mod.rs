@@ -35,7 +35,8 @@ pub fn generate(
     tun: bool,
 ) -> Result<String> {
     let value = match engine {
-        CoreEngine::Xray => xray::config(node, settings, mixed_port)?,
+        // PattN is a patched Xray-core — same config format as Xray.
+        CoreEngine::Xray | CoreEngine::PattN => xray::config(node, settings, mixed_port)?,
         _ => singbox::config(node, settings, mixed_port, tun)?,
     };
     Ok(serde_json::to_string_pretty(&value)?)

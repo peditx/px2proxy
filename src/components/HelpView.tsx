@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import type { ProxyNode, ProxySettings } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
+import { api, type UpdateInfo } from '../api';
 
 interface HelpViewProps {
   t: TranslationDict;
@@ -16,13 +17,27 @@ export const HelpView: React.FC<HelpViewProps> = ({
   activeNode,
   routedCount,
 }) => {
-  const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'done'>('idle');
+  const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'done' | 'error'>('idle');
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [copiedDiag, setCopiedDiag] = useState(false);
 
-  const handleCheckUpdates = () => {
+  const handleCheckUpdates = async () => {
     setUpdateState('checking');
-    window.setTimeout(() => setUpdateState('done'), 650);
+    try {
+      setUpdateInfo(await api.checkUpdates());
+      setUpdateState('done');
+    } catch {
+      setUpdateState('error');
+    }
   };
+
+  // Auto-check once on open when the user asked for it.
+  useEffect(() => {
+    if (settings.autoCheckUpdates && updateState === 'idle') {
+      void handleCheckUpdates();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.autoCheckUpdates]);
 
   const handleCopyDiag = async () => {
     const diag = [
@@ -70,6 +85,7 @@ export const HelpView: React.FC<HelpViewProps> = ({
           </h2>
           <div className="font-mono text-xs text-[#9BA6B6]">
             px2proxy Desktop · GPL-3.0 · {settings.coreEngine}
+            {updateInfo ? ` · v${updateInfo.current}` : ''}
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <button
@@ -96,8 +112,30 @@ export const HelpView: React.FC<HelpViewProps> = ({
               <span>{copiedDiag ? t.help.copied : t.help.copySanitizedDiag}</span>
             </button>
           </div>
-          {updateState === 'done' && (
+          {updateState === 'done' && updateInfo && !updateInfo.available && (
             <p className="text-xs text-[#A3E635]">{t.help.upToDate}</p>
+          )}
+          {updateState === 'done' && updateInfo?.available && (
+            <p className="text-xs text-[#FBBF24]">
+              {t.help.updateAvailable} v{updateInfo.latest}
+              {updateInfo.downloadUrl && (
+                <>
+                  {' · '}
+                  <a
+                    href={updateInfo.downloadUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-[#A3E635] hover:underline"
+                  >
+                    {t.help.download}
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </>
+              )}
+            </p>
+          )}
+          {updateState === 'error' && (
+            <p className="text-xs text-[#F87171]">{t.help.updateError}</p>
           )}
         </section>
 

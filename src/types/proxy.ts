@@ -22,7 +22,7 @@ export type ViewTab =
   | 'settings'
   | 'help';
 
-export type CoreEngine = 'sing-box' | 'xray' | 'openvpn' | 'wireguard' | 'hysteria2';
+export type CoreEngine = 'sing-box' | 'xray' | 'wireguard' | 'hysteria2' | 'aether' | 'pattn';
 
 export type ProtocolType =
   | 'VLESS'
@@ -30,8 +30,6 @@ export type ProtocolType =
   | 'Hysteria 2'
   | 'Trojan'
   | 'WireGuard'
-  | 'OpenVPN'
-  | 'L2TP/IPsec'
   | 'SOCKS5'
   | 'HTTP'
   | 'Shadowsocks';
@@ -83,7 +81,6 @@ export interface ManualProtocolFields {
   localAddress?: string;
   allowedIps?: string;
   mtu?: number;
-  ipsecPsk?: string;
   allowInsecure?: boolean;
   udpAssociate?: boolean;
 }
@@ -93,7 +90,7 @@ export interface ProxyNode {
   name: string;
   country: string;
   city: string;
-  region: 'Europe' | 'Middle East' | 'Asia' | 'North America';
+  region: 'Europe' | 'Middle East' | 'Asia' | 'North America' | 'Other';
   protocol: ProtocolType;
   core: CoreEngine;
   host: string;

@@ -44,9 +44,13 @@ pub enum Language {
 pub enum CoreEngine {
     SingBox,
     Xray,
-    Openvpn,
     Wireguard,
     Hysteria2,
+    /// Aether — userspace Cloudflare WARP client (MASQUE/HTTP3), serves SOCKS5.
+    Aether,
+    /// PattN — patterniha's patched Xray-core (unencrypted VLESS/Trojan + cipherSuites).
+    #[serde(rename = "pattn")]
+    PattN,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,10 +65,6 @@ pub enum ProtocolType {
     Trojan,
     #[serde(rename = "WireGuard")]
     WireGuard,
-    #[serde(rename = "OpenVPN")]
-    OpenVpn,
-    #[serde(rename = "L2TP/IPsec")]
-    L2tp,
     #[serde(rename = "SOCKS5")]
     Socks5,
     #[serde(rename = "HTTP")]
@@ -91,8 +91,6 @@ impl std::fmt::Display for ProtocolType {
             ProtocolType::Hysteria2 => "Hysteria 2",
             ProtocolType::Trojan => "Trojan",
             ProtocolType::WireGuard => "WireGuard",
-            ProtocolType::OpenVpn => "OpenVPN",
-            ProtocolType::L2tp => "L2TP/IPsec",
             ProtocolType::Socks5 => "SOCKS5",
             ProtocolType::Http => "HTTP",
             ProtocolType::Shadowsocks => "Shadowsocks",
@@ -347,7 +345,9 @@ impl Default for ProxySettings {
             local_host: "127.0.0.1".into(),
             local_port: 2080,
             core_engine: CoreEngine::SingBox,
-            tun_mode: TunMode::Wintun,
+            // WinDivert per-app enforcement is the app's core promise; Wintun is
+            // the global-only fallback for cores that ship their own TUN.
+            tun_mode: TunMode::Windivert,
             tun_mtu: 1400,
             tun_address: "172.19.0.1/30".into(),
             routing_mode: RoutingMode::Split,
@@ -464,6 +464,34 @@ pub struct DetectedApp {
     pub pid: Option<u32>,
     /// Catalog service id this executable matched, if any.
     pub matched_service_id: Option<String>,
+}
+
+/// Per-process tunnel traffic (exe name as the engine sees it).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessTraffic {
+    pub exe: String,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+/// Live stats of the WinDivert per-app engine, for the UI.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WdStats {
+    pub active: bool,
+    pub mode: String,
+    pub proxied_up: u64,
+    pub proxied_down: u64,
+    pub direct_packets: u64,
+    pub blocked_packets: u64,
+    pub injected_packets: u64,
+    pub inject_errors: u64,
+    pub queue_drops: u64,
+    pub tcp_redirected: u64,
+    pub tcp_connections: usize,
+    pub udp_flows: usize,
+    pub per_process: Vec<ProcessTraffic>,
 }
 
 pub fn now_ms() -> i64 {
