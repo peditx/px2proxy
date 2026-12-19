@@ -461,7 +461,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                   dir="ltr"
                   value={uriText}
                   onChange={(e) => setUriText(e.target.value)}
-                  placeholder={`hysteria2://pass@de.px2proxy.net:443?sni=de.px2proxy.net#Frankfurt-HY2\nvless://uuid@nl.px2proxy.net:443?security=reality#Amsterdam-Reality\nsocks5://user:pass@1.2.3.4:1080#Fast-SOCKS`}
+                  placeholder={`hysteria2://pass@your-server.example:443?sni=your-server.example#Frankfurt-HY2\nvless://uuid@another-server.example:443?security=reality#Amsterdam-Reality\nsocks5://user:pass@1.2.3.4:1080#Fast-SOCKS`}
                   className="mt-1.5 w-full rounded-md border border-[#242E3F] bg-[#07090D] p-3 font-mono text-[11px] leading-relaxed text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none"
                 />
               </div>
