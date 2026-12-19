@@ -183,7 +183,8 @@ async fn maybe_start_wd_engine(
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             tick.tick().await;
-            let Some(session) = state.engine.lock().await.as_ref() else {
+            let guard = state.engine.lock().await;
+            let Some(session) = guard.as_ref() else {
                 break; // engine gone: disconnected
             };
             let stats = session.engine.stats();
@@ -251,7 +252,8 @@ async fn maybe_start_wd_engine(
 #[cfg(windows)]
 async fn refresh_engine_rules(state: &State<'_, AppState>) {
     use crate::windivert::capture;
-    let Some(session) = state.engine.lock().await.as_ref() else {
+    let guard = state.engine.lock().await;
+    let Some(session) = guard.as_ref() else {
         return;
     };
     let rules = {
