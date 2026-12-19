@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Gamepad2,
   HelpCircle,
@@ -40,6 +40,8 @@ import { SettingsView } from './components/SettingsView';
 import { HelpView } from './components/HelpView';
 import { ImportProfileModal } from './components/ImportProfileModal';
 import { ScannerView } from './components/ScannerView';
+import { resolveAutoIconCandidates } from './components/ServiceLogo';
+import { IconCacheContext } from './iconCache';
 
 // Mirrors the backend defaults so the UI renders sanely before get_state() resolves.
 const DEFAULT_SETTINGS: ProxySettings = {
@@ -112,6 +114,10 @@ export default function App() {
   const [settings, setSettings] = useState<ProxySettings>(DEFAULT_SETTINGS);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [globalImportOpen, setGlobalImportOpen] = useState(false);
+  const [favorites, setFavorites] = useState<string[]>([]);
+  const [iconCache, setIconCache] = useState<Record<string, string>>({});
+  const [iconLoading, setIconLoading] = useState(false);
+  const iconsInitialized = useRef(false);
 
   const [status, setStatus] = useState<ConnStatusPayload>(IDLE_STATUS);
   const [busy, setBusy] = useState(false);
@@ -141,6 +147,7 @@ export default function App() {
     setActiveNodeId(fs.store.activeNodeId);
     setCustomRules(fs.store.customRules);
     setSettings(fs.store.settings);
+    setFavorites(fs.store.favorites ?? []);
     setStatus(fs.status);
     setLogs(fs.logs);
   }, []);
@@ -310,6 +317,53 @@ export default function App() {
     },
     [appRules, handleSetAppAction],
   );
+
+  const handleToggleFavorite = useCallback(
+    async (id: string) => {
+      try {
+        applyFull(await api.toggleFavorite(id));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
+  );
+
+  // Download/refresh app+game logos into the on-disk cache. `force` re-pulls
+  // from the reference sources; otherwise cached copies are reused.
+  const refreshIcons = useCallback(
+    async (force: boolean) => {
+      if (allServices.length === 0) return;
+      setIconLoading(true);
+      try {
+        const entries = allServices.map((app) => ({
+          id: app.id,
+          urls: resolveAutoIconCandidates({
+            name: app.name,
+            domain: app.domains[0],
+            iconUrl: app.iconUrl,
+            iconSlug: app.iconSlug,
+            steamAppId: app.steamAppId,
+          }),
+        }));
+        const map = await api.cacheIcons(entries, force);
+        setIconCache((prev) => ({ ...prev, ...map }));
+      } catch {
+        // Logos simply fall back to live <img> sources; not fatal.
+      } finally {
+        setIconLoading(false);
+      }
+    },
+    [allServices],
+  );
+
+  // First run: populate the disk cache in the background (cached hits are
+  // instant, missing ones download once and persist).
+  useEffect(() => {
+    if (iconsInitialized.current || allServices.length === 0) return;
+    iconsInitialized.current = true;
+    void refreshIcons(false);
+  }, [allServices, refreshIcons]);
 
   const handleToggleUdp = useCallback(
     async (id: string) => {
@@ -503,7 +557,13 @@ export default function App() {
     { id: 'help', icon: HelpCircle },
   ];
 
+  const iconCacheValue = useMemo(
+    () => ({ cache: iconCache, loading: iconLoading, refresh: () => refreshIcons(true) }),
+    [iconCache, iconLoading, refreshIcons],
+  );
+
   return (
+    <IconCacheContext.Provider value={iconCacheValue}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
       {/* Windows 11 Gaming Title Bar */}
       <header
@@ -622,6 +682,7 @@ export default function App() {
                 settings={settings}
                 services={allServices}
                 appRules={appRules}
+                favorites={favorites}
                 healthStatus={healthStatus}
                 onToggleConnection={handleToggleConnection}
                 onChangeMode={(mode: RoutingMode) => void handleUpdateSettings({ routingMode: mode })}
@@ -638,11 +699,13 @@ export default function App() {
                 t={t}
                 services={allServices}
                 appRules={appRules}
+                favorites={favorites}
                 onSetAction={handleSetAppAction}
                 onToggleUdp={handleToggleUdp}
                 onBulkAction={handleBulkAction}
                 onAddCustomApp={handleAddCustomApp}
                 onDeleteCustomApp={handleDeleteCustomApp}
+                onToggleFavorite={handleToggleFavorite}
               />
             )}
 
@@ -739,5 +802,6 @@ export default function App() {
         <ImportProfileModal onClose={() => setGlobalImportOpen(false)} onImportNodes={handleImported} />
       )}
     </div>
+    </IconCacheContext.Provider>
   );
 }

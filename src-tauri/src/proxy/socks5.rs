@@ -319,18 +319,10 @@ pub async fn http_connect_dial(
 // UDP ASSOCIATE
 // ---------------------------------------------------------------------------
 
-/// One leg of a UDP association: the app-facing relay socket.
-struct UdpLeg {
-    relay: UdpSocket,
-    /// target → app source address (for wrapping responses).
-    clients: HashMap<SocketAddr, SocketAddr>,
-    /// targets we have forwarded to (responses come back from these).
-    known_targets: HashMap<SocketAddr, ()>,
-}
-
 /// Upstream UDP chain (SOCKS5 UDP ASSOCIATE to a remote/core socks server).
+#[derive(Clone)]
 struct UdpChain {
-    sock: UdpSocket,
+    sock: Arc<UdpSocket>,
     relay_addr: SocketAddr,
 }
 
@@ -338,7 +330,7 @@ async fn handle_udp_associate(
     mut control: TcpStream,
     _peer: SocketAddr,
     upstream: UpstreamRef,
-    cfg: ProxyConfig,
+    _cfg: ProxyConfig,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     // Bind the app-facing relay on the same IP the client used for TCP.
@@ -387,12 +379,60 @@ async fn handle_udp_associate(
         Upstream::Direct => None,
     };
 
-    let mut leg = UdpLeg {
-        relay,
-        clients: HashMap::new(),
-        known_targets: HashMap::new(),
-    };
-    let idle = std::time::Duration::from_secs(cfg.udp_idle_secs.max(10));
+    // target → the app's relay address, shared with the chain reader so
+    // upstream responses can be wrapped back to the right client.
+    let clients: Arc<std::sync::Mutex<HashMap<SocketAddr, SocketAddr>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+    // Chain reader: upstream responses arrive SOCKS-UDP-wrapped on chain.sock;
+    // strip the header, re-wrap for the app, send to the registered client.
+    // ponytail: reader (and the assoc control conn) live for the process —
+    // same leak profile as udp_chain_setup; add tracked teardown if it hurts.
+    if let Some(chain) = chain.clone() {
+        let reader_relay = relay.clone();
+        let reader_clients = clients.clone();
+        let mut reader_sock = chain.sock;
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                let n = match reader_sock.recv_from(&mut buf).await {
+                    Ok((n, _)) => n,
+                    Err(e) => {
+                        log::debug!("udp chain recv: {e}");
+                        break;
+                    }
+                };
+                let Some(parsed) = parse_udp_header(&buf[..n]) else {
+                    continue;
+                };
+                let target = parsed.addr;
+                let client = match clients.lock() {
+                    Ok(m) => m.get(&target).copied(),
+                    Err(_) => None,
+                };
+                let Some(client) = client else { continue };
+                let mut out = Vec::with_capacity(parsed.data.len() + 10);
+                out.extend_from_slice(&[0, 0, 0]);
+                match target.ip() {
+                    IpAddr::V4(v4) => {
+                        out.push(0x01);
+                        out.extend_from_slice(&v4.octets());
+                    }
+                    IpAddr::V6(v6) => {
+                        out.push(0x04);
+                        out.extend_from_slice(&v6.octets());
+                    }
+                }
+                out.extend_from_slice(&target.port().to_be_bytes());
+                out.extend_from_slice(parsed.data);
+                if let Err(e) = reader_relay.send_to(&out, client).await {
+                    log::debug!("udp relay send: {e}");
+                    break;
+                }
+            }
+        });
+    }
+
     let mut buf = vec![0u8; 65_535];
 
     loop {
@@ -400,7 +440,7 @@ async fn handle_udp_associate(
             break;
         }
         tokio::select! {
-            received = leg.relay.recv_from(&mut buf) => {
+            received = relay.recv_from(&mut buf) => {
                 let (n, src) = match received {
                     Ok(v) => v,
                     Err(e) => { log::debug!("udp relay recv: {e}"); break; }
@@ -408,51 +448,42 @@ async fn handle_udp_associate(
                 let packet = &buf[..n];
                 if let Some(parsed) = parse_udp_header(packet) {
                     // Client request: header carries the real target.
-                    let target: SocketAddr = parsed.addr;
-                    leg.known_targets.insert(target, ());
-                    leg.clients.insert(target, src);
+                    let target = parsed.addr;
+                    if let Ok(mut m) = clients.lock() {
+                        m.insert(target, src);
+                    }
                     if let Some(chain) = &chain {
-                        // Forward via upstream socks relay (re-header with our addr).
-                        let mut out = Vec::with_capacity(n + 8);
-                        out.extend_from_slice(&[0, 0, 0]);
-                        write_addr(&mut out, &chain.sock.local_addr().map(|a| a.ip().to_string()).unwrap_or_default(), 0);
-                        // (header built below properly)
-                        let _ = out;
-                        let pkt = build_chain_packet(&chain.sock, parsed.addr, parsed.data);
+                        // Forward via the upstream socks relay.
+                        let pkt = build_chain_packet(target, parsed.data);
                         if let Err(e) = chain.sock.send_to(&pkt, chain.relay_addr).await {
                             log::debug!("udp chain send: {e}");
                         }
                     } else {
                         // Direct: strip header, send raw to target.
-                        if let Err(e) = leg.relay.send_to(parsed.data, target).await {
+                        if let Err(e) = relay.send_to(parsed.data, target).await {
                             log::debug!("udp direct send: {e}");
                         }
                     }
-                } else if let Some(chain) = &chain {
-                    // Response leg is handled by the chain reader task below.
-                    let _ = chain;
-                } else {
-                    // Raw response from a target: wrap and send back to the app.
+                } else if chain.is_none() {
+                    // Raw response from a target (direct mode): wrap and send back.
                     let target = src;
-                    if let Some(client) = leg.clients.get(&target).copied() {
-                        let mut out = Vec::with_capacity(n + 8);
-                        out.extend_from_slice(&[0, 0]);
-                        out.push(0x01);
-                        match target.ip() {
-                            IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
-                            IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
+                    if let Ok(m) = clients.lock() {
+                        if let Some(client) = m.get(&target).copied() {
+                            let mut out = Vec::with_capacity(n + 8);
+                            out.extend_from_slice(&[0, 0]);
+                            out.push(0x01);
+                            match target.ip() {
+                                IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
+                                IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
+                            }
+                            out.extend_from_slice(&target.port().to_be_bytes());
+                            out.extend_from_slice(packet);
+                            let _ = relay.send_to(&out, client).await;
                         }
-                        out.extend_from_slice(&target.port().to_be_bytes());
-                        out.extend_from_slice(packet);
-                        let _ = leg.relay.send_to(&out, client).await;
                     }
                 }
             }
             _ = read_until_close(&mut control) => break,
-            _ = tokio::time::sleep(idle) => {
-                // Idle timeout only applies while nothing is flowing; the recv
-                // branch resets nothing here, so use a sliding approach instead.
-            }
         }
     }
     Ok(())
@@ -526,15 +557,14 @@ async fn udp_chain_setup(
     // ponytail: association lives for the process; upgrade to tracked teardown.
     std::mem::forget(ctrl);
 
-    Ok(UdpChain { sock, relay_addr })
+    Ok(UdpChain { sock: Arc::new(sock), relay_addr })
 }
 
-/// Build a SOCKS5 UDP packet for the chain leg (client addr = our chain socket).
-fn build_chain_packet(sock: &UdpSocket, target: SocketAddr, data: &[u8]) -> Vec<u8> {
+/// Build a SOCKS5 UDP packet for the chain leg, addressed to `target`.
+fn build_chain_packet(target: SocketAddr, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 10);
     out.extend_from_slice(&[0, 0, 0]); // RSV + FRAG
-    let ip = sock.local_addr().map(|a| a.ip()).unwrap_or(IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED));
-    match ip {
+    match target.ip() {
         IpAddr::V4(v4) => {
             out.push(0x01);
             out.extend_from_slice(&v4.octets());
@@ -544,8 +574,8 @@ fn build_chain_packet(sock: &UdpSocket, target: SocketAddr, data: &[u8]) -> Vec<
             out.extend_from_slice(&v6.octets());
         }
     }
-    out.extend_from_slice(&sock.local_addr().map(|a| a.port()).unwrap_or(0).to_be_bytes());
-    let _ = target;
+    out.extend_from_slice(&target.port().to_be_bytes());
+    out.extend_from_slice(data);
     out
 }
 

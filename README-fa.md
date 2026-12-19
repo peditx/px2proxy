@@ -7,6 +7,8 @@
 
 ساخته‌شده با [Tauri 2](https://tauri.app) + React.
 
+طراحی‌شده توسط [PeDitX](https://peditx.ir)
+
 [English](README.md) | **فارسی**
 
 </div>

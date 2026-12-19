@@ -123,26 +123,27 @@ fn strip_exe(name: &str) -> String {
         .to_string()
 }
 
-/// Scan Program Files (Windows) for installed executables, depth + count capped.
+/// Scan common install locations for executables (per-user apps first — they
+/// carry the highest signal — then Program Files). Depth + count capped.
 pub fn installed_executables() -> Vec<(String, String)> {
     let mut out = Vec::new();
     #[cfg(windows)]
     {
-        let mut roots = vec![
-            std::path::PathBuf::from(r"C:\Program Files"),
-            std::path::PathBuf::from(r"C:\Program Files (x86)"),
-        ];
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
         if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
             roots.push(std::path::PathBuf::from(localappdata).join("Programs"));
         }
+        for p in [r"C:\Program Files", r"C:\Program Files (x86)"] {
+            roots.push(std::path::PathBuf::from(p));
+        }
         for root in roots {
-            scan_dir(&root, 0, 3, &mut out, 500);
-            if out.len() >= 500 {
+            scan_dir(&root, 0, 4, &mut out, 1000);
+            if out.len() >= 1000 {
                 break;
             }
         }
     }
-    out.truncate(500);
+    out.truncate(1000);
     out
 }
 
@@ -167,6 +168,268 @@ fn scan_dir(dir: &std::path::Path, depth: usize, max_depth: usize, out: &mut Vec
             return;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Steam libraries / game detection (Windows)
+// ---------------------------------------------------------------------------
+
+/// Quoted segments of one VDF line: `"1" "D:\\SteamLibrary"` → ["1", "D:\\SteamLibrary"].
+fn quoted_segments(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        match after.find('"') {
+            Some(end) => {
+                out.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// First quoted value following `"key"` (acf manifests).
+fn vdf_value(text: &str, key: &str) -> Option<String> {
+    let idx = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = &text[idx..];
+    let start = rest.find('"')? + 1;
+    let end = start + rest[start..].find('"')?;
+    Some(rest[start..end].replace("\\\\", "\\"))
+}
+
+/// All Steam library roots: registry InstallPath + libraryfolders.vdf + defaults.
+#[cfg(windows)]
+fn steam_libraries() -> Vec<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let mut roots: Vec<String> = Vec::new();
+    for (hive, path) in [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam"),
+        (HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+    ] {
+        if let Ok(key) = winreg::RegKey::predef(hive).open_subkey(path) {
+            if let Ok(install) = key.get_value::<String, _>("InstallPath") {
+                roots.push(install);
+            }
+        }
+    }
+    for p in [
+        r"C:\Program Files (x86)\Steam",
+        r"C:\Program Files\Steam",
+        r"D:\Steam",
+        r"D:\SteamLibrary",
+    ] {
+        roots.push(p.to_string());
+    }
+
+    let mut libs: Vec<String> = Vec::new();
+    for root in roots {
+        let root_path = std::path::PathBuf::from(&root);
+        if root_path.join("steamapps").is_dir() {
+            let s = root_path.to_string_lossy().to_string();
+            if !libs.iter().any(|l| l.eq_ignore_ascii_case(&s)) {
+                libs.push(s);
+            }
+        }
+        // Extra libraries declared in libraryfolders.vdf.
+        let vdf = root_path.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(vdf) = std::fs::read_to_string(&vdf) {
+            for line in vdf.lines() {
+                if let Some(value) = quoted_segments(line).get(1) {
+                    let pb = std::path::PathBuf::from(value);
+                    if pb.join("steamapps").is_dir() {
+                        let s = pb.to_string_lossy().to_string();
+                        if !libs.iter().any(|l| l.eq_ignore_ascii_case(&s)) {
+                            libs.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    libs
+}
+
+fn is_redist_exe(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["vcredist", "uninstall", "dxsetup", "crashhandler", "reporter", "eac", "battleye", "redist"]
+        .iter()
+        .any(|&k| n.contains(k))
+}
+
+/// Most likely main executable of a game folder (first non-redist exe).
+#[cfg(windows)]
+fn game_main_exe(gamedir: &std::path::Path) -> Option<(String, String)> {
+    let entries = std::fs::read_dir(gamedir).ok()?;
+    let mut exes: Vec<(String, String)> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter(|e| e.path().extension().map(|x| x == "exe").unwrap_or(false))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            (name, e.path().to_string_lossy().to_string())
+        })
+        .filter(|(name, _)| !is_redist_exe(name))
+        .collect();
+    exes.sort();
+    exes.into_iter().next()
+}
+
+/// One `appmanifest_*.acf` → DetectedApp (matched to the catalog by app id,
+/// or unmatched so the user can still route it as a custom app).
+#[cfg(windows)]
+fn manifest_detected(
+    text: &str,
+    catalog: &[ServiceApp],
+    steamapps: &std::path::Path,
+) -> Option<DetectedApp> {
+    let appid = vdf_value(text, "appid")?.parse::<u32>().ok()?;
+    let name = vdf_value(text, "name").unwrap_or_else(|| format!("Steam App {appid}"));
+    let installdir = vdf_value(text, "installdir").unwrap_or_default();
+    let matched = catalog.iter().find(|a| a.steam_app_id == Some(appid));
+    let (executable, path) = if installdir.is_empty() {
+        (format!("{name}.exe"), None)
+    } else {
+        match game_main_exe(&steamapps.join("common").join(&installdir)) {
+            Some((exe, p)) => (exe, Some(p)),
+            None => (format!("{installdir}.exe"), None),
+        }
+    };
+    Some(DetectedApp {
+        id: format!("steam-{appid}"),
+        name: matched.map(|m| m.name.clone()).unwrap_or(name),
+        executable,
+        path,
+        category: "games".to_string(),
+        running: false,
+        pid: None,
+        matched_service_id: matched.map(|m| m.id.clone()),
+    })
+}
+
+/// Installed Steam games across every library.
+#[cfg(windows)]
+pub fn installed_steam_games(catalog: &[ServiceApp]) -> Vec<DetectedApp> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    'libs: for lib in steam_libraries() {
+        let steamapps = std::path::Path::new(&lib).join("steamapps");
+        let Ok(entries) = std::fs::read_dir(&steamapps) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            if let Some(det) = manifest_detected(&text, catalog, &steamapps) {
+                if seen.insert(det.id.clone()) {
+                    out.push(det);
+                    if out.len() >= 300 {
+                        break 'libs;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scan a user-chosen folder: Steam manifests + catalog-matched executables.
+#[cfg(windows)]
+pub fn scan_folder(root: &str, catalog: &[ServiceApp]) -> Vec<DetectedApp> {
+    let mut by_exe: HashMap<String, &ServiceApp> = HashMap::new();
+    for app in catalog {
+        for exe in &app.executables {
+            by_exe.insert(strip_exe(exe), app);
+        }
+        by_exe.insert(strip_exe(&app.name), app);
+    }
+    let mut out: Vec<DetectedApp> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    scan_walk(
+        std::path::Path::new(root),
+        0,
+        4,
+        catalog,
+        &by_exe,
+        &mut out,
+        &mut seen,
+    );
+    out
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn scan_walk(
+    dir: &std::path::Path,
+    depth: usize,
+    max_depth: usize,
+    catalog: &[ServiceApp],
+    by_exe: &HashMap<String, &ServiceApp>,
+    out: &mut Vec<DetectedApp>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if depth > max_depth || out.len() >= 1200 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_walk(&path, depth + 1, max_depth, catalog, by_exe, out, seen);
+        } else {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let lower = fname.to_lowercase();
+            if lower.starts_with("appmanifest_") && lower.ends_with(".acf") {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    // The manifest's own directory is the steamapps dir.
+                    let steamapps = path
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    if let Some(det) = manifest_detected(&text, catalog, &steamapps) {
+                        if seen.insert(det.id.clone()) {
+                            out.push(det);
+                        }
+                    }
+                }
+            } else if lower.ends_with(".exe") {
+                if let Some(app) = by_exe.get(&strip_exe(&fname)) {
+                    let key = format!("exe-{}", app.id);
+                    if seen.insert(key.clone()) {
+                        out.push(DetectedApp {
+                            id: key,
+                            name: app.name.clone(),
+                            executable: fname.clone(),
+                            path: Some(path.to_string_lossy().to_string()),
+                            category: format!("{:?}", app.category),
+                            running: false,
+                            pid: None,
+                            matched_service_id: Some(app.id.clone()),
+                        });
+                    }
+                }
+            }
+        }
+        if out.len() >= 1200 {
+            return;
+        }
+    }
+}
+
+/// Folder scanning is Windows-only (the app targets Windows).
+#[cfg(not(windows))]
+pub fn scan_folder(_root: &str, _catalog: &[ServiceApp]) -> Vec<DetectedApp> {
+    Vec::new()
 }
 
 /// Match running + installed apps against the service catalog.
@@ -213,6 +476,26 @@ pub fn detect_apps(catalog: &[ServiceApp]) -> Vec<DetectedApp> {
                 pid: None,
                 matched_service_id: Some(app.id.clone()),
             });
+        }
+    }
+
+    // Steam libraries: installed games — matched to the catalog by app id,
+    // and unmatched ones too (the user can route them as custom apps).
+    #[cfg(windows)]
+    {
+        let routed: std::collections::HashSet<String> = seen
+            .values()
+            .filter_map(|d| d.matched_service_id.clone())
+            .collect();
+        for det in installed_steam_games(catalog) {
+            let already = det
+                .matched_service_id
+                .as_deref()
+                .map(|id| routed.contains(id))
+                .unwrap_or(false);
+            if !already {
+                seen.insert(det.id.clone(), det);
+            }
         }
     }
 

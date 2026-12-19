@@ -184,6 +184,7 @@ export const LogsView: React.FC<LogsViewProps> = ({
                     iconUrl={app.iconUrl}
                     iconSlug={app.iconSlug}
                     steamAppId={app.steamAppId}
+                    cacheKey={app.id}
                     size="sm"
                   />
                   <div className="min-w-0 flex-1">

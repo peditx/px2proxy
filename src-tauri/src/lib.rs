@@ -74,6 +74,8 @@ pub fn run() {
             commands::add_custom_app,
             commands::delete_custom_app,
             commands::detect_apps,
+            commands::scan_folder,
+            commands::toggle_favorite,
             commands::add_rule,
             commands::delete_rule,
             commands::update_settings,
@@ -82,6 +84,8 @@ pub fn run() {
             commands::reset_defaults,
             commands::install_core_cmd,
             commands::core_status,
+            commands::load_icon_cache,
+            commands::cache_icons,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -91,15 +95,45 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::TrayIconBuilder;
 
+    let connect = MenuItem::with_id(app, "connect", "Connect", true, None::<&str>)?;
+    let disconnect = MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
     let hide = MenuItem::with_id(app, "hide", "Hide", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit px2proxy", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
+    let menu = Menu::with_items(app, &[&connect, &disconnect, &show, &hide, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
         .tooltip("px2proxy")
         .on_menu_event(|app, event| match event.id.as_ref() {
+            // Connect/disconnect run natively (same command logic as the UI),
+            // so the tray works even while the window is hidden.
+            "connect" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    if let Err(e) = commands::connect(handle.clone(), state, None).await {
+                        logs::record(
+                            models::LogLevel::Error,
+                            "tray",
+                            format!("connect failed: {e}"),
+                        );
+                    }
+                });
+            }
+            "disconnect" => {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = handle.state::<AppState>();
+                    if let Err(e) = commands::disconnect(state).await {
+                        logs::record(
+                            models::LogLevel::Error,
+                            "tray",
+                            format!("disconnect failed: {e}"),
+                        );
+                    }
+                });
+            }
             "show" => {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();

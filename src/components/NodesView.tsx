@@ -1,8 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
-import type { ProxyNode, SubscriptionSource } from '../types/proxy';
+import { Activity, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
+import type { CoreEngine, ProxyNode, SubscriptionSource } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ImportProfileModal } from './ImportProfileModal';
+import { parseProxyUri } from '../data/nodes';
+import { api } from '../api';
+
+const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'openvpn', 'hysteria2'];
 
 const WORLD_MAP_SRC = '/src/assets/images/px2proxy_world_map_1797655410832.jpg';
 
@@ -28,6 +32,180 @@ const REGIONS: Array<'All' | ProxyNode['region']> = [
   'North America',
 ];
 
+const NODE_REGIONS: Array<ProxyNode['region']> = [
+  'Europe',
+  'Middle East',
+  'Asia',
+  'North America',
+];
+
+/** Edit an existing profile: name/host/port/region/core, optionally re-import
+ *  credentials from a fresh share link. Persists via the backend save_node upsert. */
+const EditNodeModal: React.FC<{
+  node: ProxyNode;
+  onClose: () => void;
+  onSaved: (node: ProxyNode) => void;
+}> = ({ node, onClose, onSaved }) => {
+  const [name, setName] = useState(node.name);
+  const [host, setHost] = useState(node.host);
+  const [port, setPort] = useState(node.port);
+  const [region, setRegion] = useState<ProxyNode['region']>(node.region);
+  const [core, setCore] = useState<CoreEngine>(node.core);
+  const [link, setLink] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const inputCls =
+    'mt-1 h-9 w-full rounded-md border border-[#242E3F] bg-[#07090D] px-3 text-xs text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none';
+
+  const handleSave = async () => {
+    if (!host.trim()) {
+      setError('Server host is required.');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    try {
+      let updated: ProxyNode = {
+        ...node,
+        name: name.trim() || node.name,
+        host: host.trim(),
+        port: Number(port) || node.port,
+        region,
+        core,
+      };
+      if (link.trim()) {
+        const parsed = parseProxyUri(link.trim());
+        if (parsed) {
+          updated = {
+            ...updated,
+            protocol: parsed.protocol,
+            host: parsed.host || updated.host,
+            port: parsed.port || updated.port,
+            core: parsed.core,
+            manualFields: parsed.manualFields ?? updated.manualFields,
+            uri: link.trim(),
+          };
+        } else {
+          setError('Could not parse the pasted share link.');
+          setBusy(false);
+          return;
+        }
+      }
+      await api.saveNode(updated);
+      onSaved(updated);
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+      <div className="chamfer-card panel-ridge flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
+        <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
+          <h2 className="font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
+            Edit Profile
+          </h2>
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-md p-1.5 text-[#8B97AA] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="flex-1 space-y-3.5 overflow-y-auto p-5">
+          {error && (
+            <div className="rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-[#FCA5A5]">
+              {error}
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="col-span-2">
+              <label className="text-[11px] text-[#9BA6B6]">Profile Name</label>
+              <input value={name} onChange={(e) => setName(e.target.value)} className={inputCls} />
+            </div>
+            <div>
+              <label className="text-[11px] text-[#9BA6B6]">Host / IP</label>
+              <input dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} className={`${inputCls} font-mono`} />
+            </div>
+            <div>
+              <label className="text-[11px] text-[#9BA6B6]">Port</label>
+              <input
+                dir="ltr"
+                type="number"
+                value={port}
+                onChange={(e) => setPort(Number(e.target.value) || 0)}
+                className={`${inputCls} font-mono tnum`}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] text-[#9BA6B6]">Region</label>
+              <select
+                value={region}
+                onChange={(e) => setRegion(e.target.value as ProxyNode['region'])}
+                className={inputCls}
+              >
+                {NODE_REGIONS.map((r) => (
+                  <option key={r} value={r}>{r}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-[11px] text-[#9BA6B6]">Core Engine</label>
+              <select
+                value={core}
+                onChange={(e) => setCore(e.target.value as CoreEngine)}
+                className={inputCls}
+              >
+                {CORE_CHOICES.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="text-[11px] text-[#9BA6B6]">
+              Replace credentials from a share link (optional)
+            </label>
+            <textarea
+              dir="ltr"
+              rows={2}
+              value={link}
+              onChange={(e) => setLink(e.target.value)}
+              placeholder="vless://uuid@host:port?...#name  — updates protocol/host/port/credentials"
+              className="mt-1 w-full rounded-md border border-[#242E3F] bg-[#07090D] p-3 font-mono text-[11px] text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none"
+            />
+            <p className="mt-1 text-[10px] text-[#6C7787]">
+              Leave empty to keep the current protocol &amp; credentials; only the fields above change.
+            </p>
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 border-t border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 rounded-md border border-[#242E3F] px-4 text-xs text-[#9BA6B6] hover:text-[#F1F5F9]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleSave()}
+            className="chamfer-sm h-9 bg-[#A3E635] px-5 font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264] disabled:opacity-40"
+          >
+            {busy ? 'Saving…' : 'Save Changes'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const NodesView: React.FC<NodesViewProps> = ({
   t,
   nodes,
@@ -43,6 +221,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
 }) => {
   const [regionFilter, setRegionFilter] = useState<'All' | ProxyNode['region']>('All');
   const [showImportModal, setShowImportModal] = useState(false);
+  const [editingNode, setEditingNode] = useState<ProxyNode | null>(null);
 
   const visibleNodes = useMemo(
     () =>
@@ -216,6 +395,14 @@ export const NodesView: React.FC<NodesViewProps> = ({
                   </td>
                   <td className="px-4 py-3 text-end">
                     <div className="inline-flex items-center gap-1.5">
+                      <button
+                        onClick={() => setEditingNode(node)}
+                        className="p-1 text-[#6C7787] hover:text-[#A3E635]"
+                        aria-label="Edit profile"
+                        title="Edit profile"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
                       {node.isCustom && (
                         <button
                           onClick={() => onDeleteNode(node.id)}
@@ -248,6 +435,14 @@ export const NodesView: React.FC<NodesViewProps> = ({
         <ImportProfileModal
           onClose={() => setShowImportModal(false)}
           onImportNodes={onImportNodes}
+        />
+      )}
+
+      {editingNode && (
+        <EditNodeModal
+          node={editingNode}
+          onClose={() => setEditingNode(null)}
+          onSaved={(node) => onImportNodes([node])}
         />
       )}
     </div>

@@ -26,7 +26,8 @@ pub const XRAY: CoreSpec = CoreSpec {
 pub const SINGBOX: CoreSpec = CoreSpec {
     engine: CoreEngine::SingBox,
     bin_name: "sing-box.exe",
-    repo: "Sing-Box/sing-box",
+    // The canonical repo is SagerNet/sing-box (Sing-Box/sing-box 404s).
+    repo: "SagerNet/sing-box",
     asset_hint: "windows-amd64.zip",
 };
 
@@ -97,21 +98,22 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
         .get("assets")
         .and_then(|a| a.as_array())
         .context("release has no assets")?;
+    let name_of = |a: &serde_json::Value| {
+        a.get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    // Exact suffix match first (skips .zip.dgst signature files), then any
+    // windows .zip as fallback. Never grab an arbitrary first .zip — upstream
+    // releases carry macOS/linux archives too.
     let asset = assets
         .iter()
-        .find(|a| {
-            a.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| n.to_ascii_lowercase().contains(spec.asset_hint))
-                .unwrap_or(false)
-        })
+        .find(|a| name_of(a).ends_with(spec.asset_hint))
         .or_else(|| {
-            assets.iter().find(|a| {
-                a.get("name")
-                    .and_then(|n| n.as_str())
-                    .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
-                    .unwrap_or(false)
-            })
+            assets
+                .iter()
+                .find(|a| name_of(a).contains("windows") && name_of(a).ends_with(".zip"))
         })
         .context("no matching Windows asset in latest release")?;
     let url = asset
@@ -186,7 +188,10 @@ pub async fn start_core(
         crate::models::RoutingMode::Full | crate::models::RoutingMode::SystemProxy
     );
 
-    let socks_port = settings.local_port;
+    // The app's mixed proxy already owns `settings.local_port`; the core gets
+    // its own internal port so the two listeners never collide. (They used to
+    // share one port — the core died on bind and the tunnel never came up.)
+    let socks_port = settings.local_port.saturating_add(100);
     let http_port = socks_port.saturating_add(1);
     let cfg = config::generate(node, engine, settings, socks_port, tun)?;
 
@@ -219,8 +224,9 @@ pub async fn start_core(
         spawn_drain(stdout, tail.clone(), "stdout");
     }
 
-    // Wait for the socks port to accept connections.
-    wait_for_port(socks_port, std::time::Duration::from_secs(20)).await?;
+    // Wait for the socks port to accept connections. Fail fast (with the
+    // core's last log lines) if the child dies instead of hanging 20s.
+    wait_for_port(socks_port, std::time::Duration::from_secs(20), &mut child, &log_tail).await?;
 
     Ok(StartedCore {
         child,
@@ -257,21 +263,34 @@ where
     });
 }
 
-/// Poll a TCP port until it accepts or the timeout elapses.
-pub async fn wait_for_port(port: u16, timeout: std::time::Duration) -> Result<()> {
+/// Poll a TCP port until it accepts, the child dies, or the timeout elapses.
+pub async fn wait_for_port(
+    port: u16,
+    timeout: std::time::Duration,
+    child: &mut Child,
+    tail: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut attempt = 0u32;
     loop {
+        // Fail fast with the core's own last words instead of hanging.
+        if let Ok(Some(status)) = child.try_wait() {
+            let lines = tail.lock().await;
+            let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
+            bail!(
+                "core exited early ({status}){}",
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", last.join(" | "))
+                }
+            );
+        }
         if tokio::time::Instant::now() >= deadline {
             bail!("core did not open port {port} within {}s", timeout.as_secs());
         }
         match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
             Ok(_) => return Ok(()),
-            Err(_) => {
-                attempt += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                let _ = attempt;
-            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(150)).await,
         }
     }
 }

@@ -10,6 +10,7 @@ import {
   Power,
   ShieldCheck,
   ShieldOff,
+  Star,
   Zap,
 } from 'lucide-react';
 import type {
@@ -36,6 +37,7 @@ interface OverviewViewProps {
   settings: ProxySettings;
   services: ServiceApp[];
   appRules: Record<string, AppRuleState>;
+  favorites: string[];
   healthStatus: { googleMs: number | null; cloudflareMs: number | null; checking: boolean };
   onToggleConnection: () => void;
   onChangeMode: (mode: RoutingMode) => void;
@@ -132,6 +134,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   settings,
   services,
   appRules,
+  favorites,
   healthStatus,
   onToggleConnection,
   onChangeMode,
@@ -154,6 +157,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         (s): s is ServiceApp => Boolean(s),
       ),
     [services],
+  );
+
+  const favoriteApps = useMemo(
+    () =>
+      favorites
+        .map((id) => services.find((s) => s.id === id))
+        .filter((s): s is ServiceApp => Boolean(s)),
+    [favorites, services],
   );
 
   const latest = throughputHistory[throughputHistory.length - 1] ?? { down: 0, up: 0 };
@@ -504,6 +515,48 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </button>
         </div>
 
+        {favoriteApps.length > 0 && (
+          <div className="mb-3">
+            <div className="mb-1.5 flex items-center gap-1.5 font-display text-[10px] font-semibold uppercase tracking-wider text-[#FACC15]">
+              <Star className="h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
+              <span>{t.home.favorites}</span>
+            </div>
+            <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+              {favoriteApps.map((app) => {
+                const active = appRules[app.id]?.action === 'proxy';
+                return (
+                  <button
+                    key={`fav-${app.id}`}
+                    onClick={() => onToggleAppQuick(app.id)}
+                    className={`group relative flex flex-col items-center gap-1.5 rounded-lg border p-2.5 transition-all duration-150 ${
+                      active
+                        ? 'border-[#A3E635]/65 bg-[#131C14] shadow-[inset_0_1px_0_rgba(163,230,53,0.25)]'
+                        : 'border-[#1E2736] bg-[#07090D] opacity-60 hover:opacity-100 hover:border-[#334155]'
+                    }`}
+                    title={`${app.name} — ${active ? 'Routed via proxy' : 'Direct'}`}
+                  >
+                    <Star className="absolute right-1 top-1 h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
+                    <ServiceLogo
+                      logoKey={app.logoKey}
+                      brandColor={app.brandColor}
+                      name={app.name}
+                      domain={app.domains[0]}
+                      iconUrl={app.iconUrl}
+                      iconSlug={app.iconSlug}
+                      steamAppId={app.steamAppId}
+                      cacheKey={app.id}
+                      size="lg"
+                    />
+                    <span className="w-full truncate text-center text-[10px] font-medium text-[#E2E8F0]">
+                      {app.name.split(' ')[0]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
           {streamDeckApps.map((app) => {
             const active = appRules[app.id]?.action === 'proxy';
@@ -526,6 +579,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   iconUrl={app.iconUrl}
                   iconSlug={app.iconSlug}
                   steamAppId={app.steamAppId}
+                  cacheKey={app.id}
                   size="lg"
                 />
                 <span className="w-full truncate text-center text-[10px] font-medium text-[#E2E8F0]">

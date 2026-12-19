@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Check,
   Copy,
@@ -8,6 +8,7 @@ import {
   Radar,
   Terminal,
 } from 'lucide-react';
+import { open } from '@tauri-apps/plugin-dialog';
 import type { AppRuleState, ServiceApp } from '../types/proxy';
 import { ServiceLogo, guessDomainFromName } from './ServiceLogo';
 import { api } from '../api';
@@ -36,7 +37,6 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   appRules,
   onRouteDetected,
 }) => {
-  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const [detected, setDetected] = useState<DetectedItem[]>([]);
   const [scanSummary, setScanSummary] = useState<string>('');
   const [scanning, setScanning] = useState(false);
@@ -59,70 +59,41 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     return { byExe, bySteamId };
   }, [services]);
 
-  const handleFolderSelected = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleChooseFolder = async () => {
     setScanning(true);
     setAddedBanner('');
-    const found = new Map<string, DetectedItem>();
-    let scannedCount = 0;
-
-    for (const file of Array.from(files)) {
-      scannedCount += 1;
-      const lower = file.name.toLowerCase();
-
-      // 1. Parse real Steam appmanifest_*.acf files
-      if (lower.startsWith('appmanifest_') && lower.endsWith('.acf')) {
-        try {
-          const text = await file.text();
-          const idMatch = text.match(/"appid"\s+"(\d+)"/i);
-          const nameMatch = text.match(/"name"\s+"([^"]+)"/i);
-          if (idMatch && nameMatch) {
-            const appId = Number(idMatch[1]);
-            const gameName = nameMatch[1];
-            const matched = matchers.bySteamId.get(appId);
-            const key = matched ? `svc-${matched.id}` : `steam-${appId}`;
-            if (!found.has(key)) {
-              found.set(key, {
-                id: key,
-                name: matched?.name || gameName,
-                exe: matched?.executables[0] || `${gameName.replace(/[^a-zA-Z0-9]/g, '')}.exe`,
-                source: 'steam-manifest',
-                matchedService: matched,
-                steamAppId: appId,
-                selected: true,
-              });
-            }
-          }
-        } catch {
-          // skip unreadable manifest
-        }
-        continue;
+    setErrorText('');
+    try {
+      const path = await open({
+        directory: true,
+        multiple: false,
+        title: 'Choose a folder to scan (Steam library, game dir, Program Files…)',
+      });
+      if (!path || typeof path !== 'string') {
+        setScanning(false);
+        return;
       }
-
-      // 2. Match real Windows .exe files
-      if (lower.endsWith('.exe')) {
-        const matched = matchers.byExe.get(lower);
-        if (matched) {
-          const key = `svc-${matched.id}`;
-          if (!found.has(key)) {
-            found.set(key, {
-              id: key,
-              name: matched.name,
-              exe: file.name,
-              source: 'folder',
-              matchedService: matched,
-              steamAppId: matched.steamAppId,
-              selected: true,
-            });
-          }
-        }
-      }
+      // Backend walks the real filesystem: Steam manifests + catalog-matched .exe.
+      const found = await api.scanFolder(path, services);
+      const list: DetectedItem[] = found.map((a) => {
+        const matched = services.find((s) => s.id === a.matchedServiceId);
+        return {
+          id: a.id,
+          name: a.name,
+          exe: a.executable,
+          source: a.id.startsWith('steam-') ? 'steam-manifest' : 'folder',
+          matchedService: matched,
+          steamAppId: matched?.steamAppId,
+          selected: true,
+        };
+      });
+      setDetected(list);
+      setScanSummary(`Scanned ${path} · Found ${list.length} game(s) & app(s)`);
+    } catch (e) {
+      setErrorText(String(e));
+    } finally {
+      setScanning(false);
     }
-
-    const list = Array.from(found.values());
-    setDetected(list);
-    setScanSummary(`Scanned ${scannedCount} file(s) · Found ${list.length} games & apps`);
-    setScanning(false);
   };
 
   const handleAnalyzeProcessList = () => {
@@ -283,21 +254,13 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           </div>
 
           <div>
-            <input
-              ref={folderInputRef}
-              type="file"
-              webkitdirectory="true"
-              multiple
-              className="hidden"
-              onChange={(e) => handleFolderSelected(e.target.files)}
-            />
             <button
-              onClick={() => folderInputRef.current?.click()}
+              onClick={() => void handleChooseFolder()}
               disabled={scanning}
               className="chamfer-sm inline-flex h-10 w-full items-center justify-center gap-2 bg-[#A3E635] px-4 font-display text-xs font-bold uppercase tracking-wider text-[#07090D] hover:bg-[#BEF264] disabled:opacity-60"
             >
               <HardDrive className="h-4 w-4" />
-              <span>{scanning ? 'Scanning Files...' : 'Choose PC Folder to Scan'}</span>
+              <span>{scanning ? 'Scanning Folder…' : 'Choose PC Folder to Scan'}</span>
             </button>
           </div>
         </section>
@@ -385,6 +348,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
                     domain={item.matchedService?.domains[0]}
                     iconSlug={item.matchedService?.iconSlug}
                     steamAppId={item.steamAppId}
+                    cacheKey={item.matchedService?.id}
                     size="md"
                   />
                   <div className="min-w-0 flex-1">

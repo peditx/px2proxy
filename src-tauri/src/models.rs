@@ -385,6 +385,10 @@ pub struct Store {
     pub custom_rules: Vec<CustomRule>,
     pub settings: ProxySettings,
     pub active_node_id: String,
+    /// Service ids the user starred (Favorites list). `serde(default)` keeps
+    /// old store.json files loadable.
+    #[serde(default)]
+    pub favorites: Vec<String>,
 }
 
 /// Live connection status pushed to the UI.

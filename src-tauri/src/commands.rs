@@ -375,7 +375,6 @@ pub async fn connect(
 
     let started_at = crate::models::now_ms();
     let mut session = None;
-    let mut socks_port = None;
 
     match node.protocol {
         ProtocolType::Socks5 => {
@@ -415,7 +414,6 @@ pub async fn connect(
             let rdir = resource_dir(&app);
             match engine::start_core(&node, &settings, &state.data_dir, rdir.as_deref()).await {
                 Ok(started) => {
-                    socks_port = Some(started.socks_port);
                     let engine_name = format!("{:?}", started.engine);
                     *state.upstream.write().await = Upstream::Core {
                         host: "127.0.0.1".into(),
@@ -452,7 +450,6 @@ pub async fn connect(
     }
 
     *tunnel = session;
-    let http_port = socks_port.map(|p| p + 1);
 
     let status = ConnStatusPayload {
         status: ConnStatus::Connected,
@@ -463,8 +460,10 @@ pub async fn connect(
         error: None,
         exit_ip: None,
         exit_country: None,
+        // The app's mixed proxy is what user-facing apps should point at;
+        // the core's own port is internal.
         local_socks: Some(settings.local_port),
-        local_http: http_port,
+        local_http: Some(settings.local_port),
     };
     *state.status.write().await = status.clone();
     logs::record(LogLevel::Info, "tunnel", format!("connected — {} via {}", node.name, node.protocol));
@@ -616,6 +615,30 @@ pub async fn detect_apps(catalog: Vec<ServiceApp>) -> Result<Vec<DetectedApp>, S
         .map_err(err)
 }
 
+/// Scan a user-chosen folder (Steam libs, game dirs) for routable apps.
+#[tauri::command]
+pub async fn scan_folder(path: String, catalog: Vec<ServiceApp>) -> Result<Vec<DetectedApp>, String> {
+    tokio::task::spawn_blocking(move || scanner::scan_folder(&path, &catalog))
+        .await
+        .map_err(err)
+}
+
+/// Toggle a service id in the user's favorites list.
+#[tauri::command]
+pub async fn toggle_favorite(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
+    {
+        let mut store = state.store.write().await;
+        match store.favorites.iter().position(|f| *f == id) {
+            Some(pos) => {
+                store.favorites.remove(pos);
+            }
+            None => store.favorites.push(id),
+        }
+    }
+    state.save_store().await.map_err(err)?;
+    full_state(&state).await
+}
+
 // ---------------------------------------------------------------------------
 // Routing rules
 // ---------------------------------------------------------------------------
@@ -719,5 +742,141 @@ pub async fn core_status(state: State<'_, AppState>) -> Result<Vec<serde_json::V
             "path": found.map(|p| p.to_string_lossy().to_string()),
         }));
     }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Icon cache — download app/game logos once, serve from disk, refresh on demand
+// ---------------------------------------------------------------------------
+
+/// One icon to cache: a stable id plus the ordered candidate URLs to try.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconCacheRequest {
+    pub id: String,
+    pub urls: Vec<String>,
+}
+
+fn icons_dir(state: &State<'_, AppState>) -> std::path::PathBuf {
+    state.data_dir.join("icons")
+}
+
+fn safe_icon_key(id: &str) -> String {
+    id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+/// Sniff an image's MIME from its magic bytes and wrap it as a `data:` URL.
+/// Returns None for anything that isn't a recognisable raster/SVG image.
+fn image_data_url(bytes: &[u8]) -> Option<String> {
+    use base64::Engine;
+    let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        "image/svg+xml"
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        "image/x-icon"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// Read every previously-cached icon from disk as data URLs (fast, offline).
+#[tauri::command]
+pub async fn load_icon_cache(state: State<'_, AppState>) -> Result<std::collections::HashMap<String, String>, String> {
+    let dir = icons_dir(&state);
+    let mut out = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(out);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Only our own `*.img` cache files.
+        if path.extension().and_then(|e| e.to_str()) != Some("img") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Some(url) = image_data_url(&bytes) else { continue };
+        if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
+            out.insert(stem, url);
+        }
+    }
+    Ok(out)
+}
+
+/// Download (or refresh) icons for the given entries, caching each to disk.
+/// `force` re-downloads even when a cached copy exists; otherwise the cache wins.
+/// Returns `{ id: dataUrl }` for every icon that could be resolved.
+#[tauri::command]
+pub async fn cache_icons(
+    state: State<'_, AppState>,
+    entries: Vec<IconCacheRequest>,
+    force: bool,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let dir = icons_dir(&state);
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let client = reqwest::Client::builder()
+        .user_agent("px2proxy")
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(err)?;
+
+    let mut out = std::collections::HashMap::new();
+    for entry in &entries {
+        let cache_path = dir.join(format!("{}.img", safe_icon_key(&entry.id)));
+        // Cache hit (unless refreshing): serve straight from disk.
+        if !force {
+            if let Ok(bytes) = std::fs::read(&cache_path) {
+                if let Some(url) = image_data_url(&bytes) {
+                    out.insert(entry.id.clone(), url);
+                    continue;
+                }
+            }
+        }
+        // Try each candidate; cache the first one that yields a real image.
+        let mut resolved = None;
+        for url in &entry.urls {
+            if url.trim().is_empty() {
+                continue;
+            }
+            match client.get(url.as_str()).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if let Some(data_url) = image_data_url(&bytes) {
+                            let _ = std::fs::write(&cache_path, &bytes[..]);
+                            resolved = Some(data_url);
+                            break;
+                        }
+                    }
+                }
+                _ => continue,
+            }
+        }
+        // Fall back to any stale cache if every candidate failed this round.
+        let final_url = resolved.or_else(|| {
+            std::fs::read(&cache_path)
+                .ok()
+                .and_then(|b| image_data_url(&b))
+        });
+        if let Some(url) = final_url {
+            out.insert(entry.id.clone(), url);
+        }
+    }
+    logs::record(
+        LogLevel::Info,
+        "icons",
+        format!("cached {}/{} icon(s){}", out.len(), entries.len(), if force { " (refresh)" } else { "" }),
+    );
     Ok(out)
 }

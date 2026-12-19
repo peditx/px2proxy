@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useIconCache } from '../iconCache';
 import {
   siAnthropic,
   siApplemusic,
@@ -252,6 +253,8 @@ interface ServiceLogoProps {
   iconUrl?: string;
   iconSlug?: string;
   steamAppId?: number;
+  /** Stable service id used to look up the persisted logo cache. */
+  cacheKey?: string;
   size?: 'xs' | 'sm' | 'md' | 'lg';
 }
 
@@ -263,19 +266,23 @@ export const ServiceLogo: React.FC<ServiceLogoProps> = ({
   iconUrl,
   iconSlug,
   steamAppId,
+  cacheKey,
   size = 'md',
 }) => {
-  const candidates = useMemo(
-    () =>
-      resolveAutoIconCandidates({
-        name,
-        domain,
-        iconUrl,
-        iconSlug,
-        steamAppId,
-      }),
-    [name, domain, iconUrl, iconSlug, steamAppId],
-  );
+  const { cache } = useIconCache();
+  const cachedUrl = cacheKey ? cache[cacheKey] : undefined;
+
+  const candidates = useMemo(() => {
+    const list = resolveAutoIconCandidates({
+      name,
+      domain,
+      iconUrl,
+      iconSlug,
+      steamAppId,
+    });
+    // A persisted (already-downloaded) logo wins; fall back to live sources.
+    return cachedUrl ? [cachedUrl, ...list] : list;
+  }, [cachedUrl, name, domain, iconUrl, iconSlug, steamAppId]);
 
   const candidatesKey = candidates.join('|');
   const [sourceIndex, setSourceIndex] = useState(0);

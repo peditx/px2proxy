@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import type {
+  CoreEngine,
   ManualProtocolFields,
   ProtocolType,
   ProxyNode,
@@ -51,6 +52,15 @@ const DEFAULT_PORT: Record<ProtocolType, number> = {
   HTTP: 8080,
 };
 
+// Protocols that can run on either the xray or the sing-box engine.
+const CORE_SELECTABLE: ProtocolType[] = [
+  'VLESS',
+  'VMess',
+  'Trojan',
+  'Shadowsocks',
+  'Hysteria 2',
+];
+
 export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
   onClose,
   onImportNodes,
@@ -75,6 +85,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
   const [manualName, setManualName] = useState('');
   const [manualHost, setManualHost] = useState('');
   const [manualPort, setManualPort] = useState(443);
+  const [manualCore, setManualCore] = useState<CoreEngine | ''>('');
   const [manualRegion, setManualRegion] = useState<ProxyNode['region']>('Europe');
   const [fields, setFields] = useState<ManualProtocolFields>({
     transport: 'tcp',
@@ -104,10 +115,40 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
   const handleProtocolChange = (next: ProtocolType) => {
     setProtocol(next);
     setManualPort(DEFAULT_PORT[next]);
+    setManualCore('');
     setFields((prev) => ({
       ...prev,
       transport: next === 'OpenVPN' ? 'udp' : prev.transport === 'udp' ? 'tcp' : prev.transport,
     }));
+  };
+
+  // Manual tab → OpenVPN/WireGuard: load a standard config file (.ovpn/.conf)
+  // and import it through the backend parser (same path as the File tab).
+  const handleLoadConfigFile = async (exts: string[]) => {
+    setError('');
+    setBusy(true);
+    try {
+      const path = await open({
+        multiple: false,
+        directory: false,
+        filters: [
+          { name: 'Config files', extensions: exts },
+          { name: 'All files', extensions: ['*'] },
+        ],
+      });
+      if (!path || typeof path !== 'string') return;
+      const res = await api.importFile(path);
+      if (res.nodes.length === 0) {
+        setError('Could not detect a valid server config inside this file.');
+        return;
+      }
+      onImportNodes(res.nodes);
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleFileChange = async () => {
@@ -215,7 +256,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
         city: manualHost.trim().slice(0, 22),
         region: manualRegion,
         protocol,
-        core: protocolToCore(protocol),
+        core: manualCore || protocolToCore(protocol),
         host: manualHost.trim(),
         port: Number(manualPort) || DEFAULT_PORT[protocol],
         latencyMs: 0,
@@ -540,6 +581,25 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                 </div>
               </div>
 
+              {/* Core engine override (xray ↔ sing-box) for core-based protocols */}
+              {CORE_SELECTABLE.includes(protocol) && (
+                <div className="rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5">
+                  <label className="text-[11px] text-[#9BA6B6]">Core Engine</label>
+                  <select
+                    value={manualCore}
+                    onChange={(e) => setManualCore(e.target.value as CoreEngine | '')}
+                    className={inputCls}
+                  >
+                    <option value="">Auto — {protocolToCore(protocol)} (recommended)</option>
+                    <option value="sing-box">sing-box</option>
+                    <option value="xray">xray</option>
+                  </select>
+                  <p className="mt-1 text-[10px] text-[#6C7787]">
+                    Which engine runs this profile. “Auto” follows the protocol default.
+                  </p>
+                </div>
+              )}
+
               {/* Protocol-specific dynamic fields */}
               {(protocol === 'VLESS' || protocol === 'VMess') && (
                 <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5 sm:grid-cols-2">
@@ -759,6 +819,19 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
 
               {protocol === 'WireGuard' && (
                 <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5 sm:grid-cols-2">
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#242E3F] bg-[#07090D] px-3 py-2">
+                    <span className="text-[11px] text-[#9BA6B6]">
+                      Have a standard WireGuard <span className="font-mono text-[#E2E8F0]">.conf</span> file?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadConfigFile(['conf', 'wg'])}
+                      disabled={busy}
+                      className="h-7 rounded border border-[#242E3F] px-2.5 text-[11px] font-medium text-[#A3E635] hover:border-[#A3E635] disabled:opacity-50"
+                    >
+                      Choose file…
+                    </button>
+                  </div>
                   <div>
                     <label className="text-[11px] text-[#9BA6B6]">Private Key</label>
                     <input
@@ -806,6 +879,19 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
 
               {protocol === 'OpenVPN' && (
                 <div className="grid grid-cols-1 gap-3 rounded-lg border border-[#212A39] bg-[#0A0D13] p-3.5 sm:grid-cols-2">
+                  <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#242E3F] bg-[#07090D] px-3 py-2">
+                    <span className="text-[11px] text-[#9BA6B6]">
+                      Have a standard OpenVPN <span className="font-mono text-[#E2E8F0]">.ovpn</span> file?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadConfigFile(['ovpn'])}
+                      disabled={busy}
+                      className="h-7 rounded border border-[#242E3F] px-2.5 text-[11px] font-medium text-[#A3E635] hover:border-[#A3E635] disabled:opacity-50"
+                    >
+                      Choose file…
+                    </button>
+                  </div>
                   <div>
                     <label className="text-[11px] text-[#9BA6B6]">Username</label>
                     <input

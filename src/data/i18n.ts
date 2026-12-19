@@ -28,8 +28,9 @@ export interface TranslationDict {
     quickGroups: string;
     activeAppsTitle: string;
     manageAll: string;
+    favorites: string;
   };
-  categories: Record<'all' | ServiceCategory, string>;
+  categories: Record<'all' | 'favorites' | ServiceCategory, string>;
   apps: {
     title: string;
     subtitle: string;
@@ -60,6 +61,9 @@ export interface TranslationDict {
     colTraffic: string;
     colAction: string;
     colUdp: string;
+    refreshLogos: string;
+    refreshing: string;
+    favoritesEmpty: string;
   };
   profiles: {
     title: string;
@@ -160,6 +164,7 @@ export interface TranslationDict {
     licenseTitle: string;
     licenseDesc: string;
     repoLink: string;
+    designedBy: string;
     copySanitizedDiag: string;
     copied: string;
   };
@@ -203,9 +208,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       quickGroups: 'Quick App Groups',
       activeAppsTitle: 'Active in Split Tunnel',
       manageAll: 'Open all logos',
+      favorites: 'Favorites',
     },
     categories: {
       all: 'All',
+      favorites: 'Favorites',
       games: 'Games',
       discord: 'Discord',
       launchers: 'Launchers',
@@ -243,6 +250,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colTraffic: 'Traffic',
       colAction: 'Route',
       colUdp: 'UDP',
+      refreshLogos: 'Refresh logos',
+      refreshing: 'Refreshing…',
+      favoritesEmpty: 'No favorites yet — star an app to pin it here.',
     },
     profiles: {
       title: 'Profiles & Configs',
@@ -343,6 +353,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: 'Open-Source Foundation',
       licenseDesc: 'Built with sing-box, Xray-core, Wintun, WinDivert, OpenVPN, and WireGuard.',
       repoLink: 'px2proxy on GitHub',
+      designedBy: 'Designed by PeDitX',
       copySanitizedDiag: 'Copy sanitized diagnostics',
       copied: 'Copied',
     },
@@ -384,9 +395,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       quickGroups: 'گروه‌های سریع',
       activeAppsTitle: 'در حال عبور از تونل',
       manageAll: 'همه لوگوها',
+      favorites: 'علاقه‌مندی‌ها',
     },
     categories: {
       all: 'همه',
+      favorites: 'علاقه‌مندی‌ها',
       games: 'بازی‌ها',
       discord: 'دیسکورد',
       launchers: 'لانچرها',
@@ -424,6 +437,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colTraffic: 'حجم',
       colAction: 'مسیر',
       colUdp: 'UDP',
+      refreshLogos: 'نوسازی لوگوها',
+      refreshing: 'در حال نوسازی…',
+      favoritesEmpty: 'هنوز علاقه‌مندی نداری — یک برنامه را ستاره بزن تا اینجا سنجاق شود.',
     },
     profiles: {
       title: 'پروفایل‌ها و سرورها',
@@ -524,6 +540,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: 'معماری متن‌باز',
       licenseDesc: 'ساخته‌شده با sing-box، Xray، Wintun، WinDivert، OpenVPN و WireGuard.',
       repoLink: 'مشاهده px2proxy در GitHub',
+      designedBy: 'طراحی‌شده توسط PeDitX',
       copySanitizedDiag: 'کپی گزارش تشخیصی امن',
       copied: 'کپی شد',
     },
@@ -565,9 +582,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       quickGroups: 'Быстрые группы',
       activeAppsTitle: 'Активные в Split Tunnel',
       manageAll: 'Все логотипы',
+      favorites: 'Избранное',
     },
     categories: {
       all: 'Все',
+      favorites: 'Избранное',
       games: 'Игры',
       discord: 'Discord',
       launchers: 'Лаунчеры',
@@ -605,6 +624,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colTraffic: 'Трафик',
       colAction: 'Маршрут',
       colUdp: 'UDP',
+      refreshLogos: 'Обновить логотипы',
+      refreshing: 'Обновление…',
+      favoritesEmpty: 'Пока нет избранного — отметьте приложение звёздочкой.',
     },
     profiles: {
       title: 'Профили и серверы',
@@ -705,6 +727,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: 'Открытый код',
       licenseDesc: 'Построено на sing-box, Xray-core, Wintun, WinDivert, OpenVPN и WireGuard.',
       repoLink: 'px2proxy на GitHub',
+      designedBy: 'Дизайн: PeDitX',
       copySanitizedDiag: 'Копировать диагностику',
       copied: 'Скопировано',
     },
@@ -746,9 +769,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       quickGroups: '快捷应用组',
       activeAppsTitle: '当前走隧道的应用',
       manageAll: '查看全部图标',
+      favorites: '收藏夹',
     },
     categories: {
       all: '全部',
+      favorites: '收藏夹',
       games: '游戏',
       discord: 'Discord',
       launchers: '启动器',
@@ -786,6 +811,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colTraffic: '流量',
       colAction: '路由',
       colUdp: 'UDP',
+      refreshLogos: '刷新图标',
+      refreshing: '刷新中…',
+      favoritesEmpty: '还没有收藏夹——给应用加星即可固定到这里。',
     },
     profiles: {
       title: '节点配置',
@@ -886,6 +914,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: '开源基础',
       licenseDesc: '基于 sing-box、Xray、Wintun、WinDivert、OpenVPN 与 WireGuard 构建。',
       repoLink: '访问 px2proxy GitHub',
+      designedBy: 'Designed by PeDitX',
       copySanitizedDiag: '复制脱敏诊断报告',
       copied: '已复制',
     },

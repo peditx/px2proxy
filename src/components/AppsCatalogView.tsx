@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { LayoutGrid, List, Plus, Search, Trash2, X } from 'lucide-react';
+import { LayoutGrid, List, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
 import type {
   AppRuleState,
   RoutingAction,
@@ -8,6 +8,7 @@ import type {
 } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ServiceLogo, guessDomainFromName, resolveAutoIconCandidates } from './ServiceLogo';
+import { useIconCache } from '../iconCache';
 
 const QUICK_CUSTOM_PRESETS: Array<{
   name: string;
@@ -37,15 +38,18 @@ interface AppsCatalogViewProps {
   t: TranslationDict;
   services: ServiceApp[];
   appRules: Record<string, AppRuleState>;
+  favorites: string[];
   onSetAction: (id: string, action: RoutingAction) => void;
   onToggleUdp: (id: string) => void;
   onBulkAction: (ids: string[], action: RoutingAction) => void;
   onAddCustomApp: (app: ServiceApp) => void;
   onDeleteCustomApp: (id: string) => void;
+  onToggleFavorite: (id: string) => void;
 }
 
-const CATEGORY_ORDER: Array<'all' | ServiceCategory> = [
+const CATEGORY_ORDER: Array<'all' | 'favorites' | ServiceCategory> = [
   'all',
+  'favorites',
   'games',
   'discord',
   'launchers',
@@ -65,13 +69,16 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   t,
   services,
   appRules,
+  favorites,
   onSetAction,
   onToggleUdp,
   onBulkAction,
   onAddCustomApp,
   onDeleteCustomApp,
+  onToggleFavorite,
 }) => {
-  const [selectedCategory, setSelectedCategory] = useState<'all' | ServiceCategory>('all');
+  const { loading: iconsLoading, refresh: refreshLogos } = useIconCache();
+  const [selectedCategory, setSelectedCategory] = useState<'all' | 'favorites' | ServiceCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyRouted, setOnlyRouted] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
@@ -108,8 +115,9 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   );
 
   const categoryCounts = useMemo(() => {
-    const counts: Record<'all' | ServiceCategory, number> = {
+    const counts: Record<'all' | 'favorites' | ServiceCategory, number> = {
       all: services.length,
+      favorites: favorites.length,
       games: 0,
       discord: 0,
       launchers: 0,
@@ -119,12 +127,16 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
     };
     for (const s of services) counts[s.category] += 1;
     return counts;
-  }, [services]);
+  }, [services, favorites]);
 
   const filteredServices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return services.filter((app) => {
-      if (selectedCategory !== 'all' && app.category !== selectedCategory) return false;
+      if (selectedCategory === 'favorites') {
+        if (!favorites.includes(app.id)) return false;
+      } else if (selectedCategory !== 'all' && app.category !== selectedCategory) {
+        return false;
+      }
       if (onlyRouted && appRules[app.id]?.action !== 'proxy') return false;
       if (!q) return true;
       return (
@@ -133,7 +145,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
         app.domains.some((d) => d.toLowerCase().includes(q))
       );
     });
-  }, [services, appRules, selectedCategory, searchQuery, onlyRouted]);
+  }, [services, appRules, favorites, selectedCategory, searchQuery, onlyRouted]);
 
   const handleSubmitCustom = (e: React.FormEvent) => {
     e.preventDefault();
@@ -277,6 +289,15 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
           >
             {t.apps.bypassAll}
           </button>
+          <button
+            onClick={() => void refreshLogos()}
+            disabled={iconsLoading}
+            title={t.apps.refreshLogos}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#232B36] bg-[#11151B] px-2.5 text-[11px] font-medium text-[#9BA6B6] hover:border-[#A3E635]/60 hover:text-[#A3E635] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${iconsLoading ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline">{iconsLoading ? t.apps.refreshing : t.apps.refreshLogos}</span>
+          </button>
           <div className="inline-flex h-8 items-center rounded-md border border-[#232B36] bg-[#11151B] p-0.5">
             <button
               onClick={() => setViewMode('grid')}
@@ -303,8 +324,12 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
       {/* Empty State */}
       {filteredServices.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-xl border border-[#232B36] bg-[#11151B] px-6 py-12 text-center">
-          <p className="font-display text-sm font-semibold text-[#F1F5F9]">{t.apps.emptyTitle}</p>
-          <p className="mt-1 text-xs text-[#9BA6B6]">{t.apps.emptyDesc}</p>
+          <p className="font-display text-sm font-semibold text-[#F1F5F9]">
+            {selectedCategory === 'favorites' ? t.categories.favorites : t.apps.emptyTitle}
+          </p>
+          <p className="mt-1 text-xs text-[#9BA6B6]">
+            {selectedCategory === 'favorites' ? t.apps.favoritesEmpty : t.apps.emptyDesc}
+          </p>
           <button
             onClick={() => {
               setSelectedCategory('all');
@@ -347,6 +372,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     iconUrl={app.iconUrl}
                     iconSlug={app.iconSlug}
                     steamAppId={app.steamAppId}
+                    cacheKey={app.id}
                     size="lg"
                   />
                   <div className="min-w-0 flex-1">
@@ -354,15 +380,28 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                       <span className="truncate text-xs font-semibold text-[#F1F5F9]">
                         {app.name}
                       </span>
-                      {app.isCustom && (
+                      <span className="flex shrink-0 items-center gap-0.5">
                         <button
-                          onClick={() => onDeleteCustomApp(app.id)}
-                          className="text-[#6C7787] hover:text-[#EF4444]"
-                          aria-label="Remove custom app"
+                          onClick={() => onToggleFavorite(app.id)}
+                          className="text-[#6C7787] hover:text-[#FACC15]"
+                          aria-label="Toggle favorite"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Star
+                            className={`h-3.5 w-3.5 ${
+                              favorites.includes(app.id) ? 'fill-[#FACC15] text-[#FACC15]' : ''
+                            }`}
+                          />
                         </button>
-                      )}
+                        {app.isCustom && (
+                          <button
+                            onClick={() => onDeleteCustomApp(app.id)}
+                            className="text-[#6C7787] hover:text-[#EF4444]"
+                            aria-label="Remove custom app"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </span>
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[10px] text-[#6C7787]">
                       {app.executables[0] || app.domains[0] || '—'}
@@ -444,11 +483,23 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                           iconUrl={app.iconUrl}
                           iconSlug={app.iconSlug}
                           steamAppId={app.steamAppId}
+                          cacheKey={app.id}
                           size="sm"
                         />
                         <span className="font-medium text-[#F1F5F9] whitespace-nowrap">
                           {app.name}
                         </span>
+                        <button
+                          onClick={() => onToggleFavorite(app.id)}
+                          className="shrink-0 text-[#6C7787] hover:text-[#FACC15]"
+                          aria-label="Toggle favorite"
+                        >
+                          <Star
+                            className={`h-3.5 w-3.5 ${
+                              favorites.includes(app.id) ? 'fill-[#FACC15] text-[#FACC15]' : ''
+                            }`}
+                          />
+                        </button>
                       </div>
                     </td>
                     <td className="px-3.5 py-2 text-[#9BA6B6]">{t.categories[app.category]}</td>
