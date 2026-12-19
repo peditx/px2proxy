@@ -1,7 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Download, RotateCcw } from 'lucide-react';
 import type { CoreEngine, Language, ProxySettings } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
+import { api } from '../api';
+
+// Tunnel cores the user can download (backend `install_core_cmd` ids).
+const CORE_ROWS = [
+  { id: 'sing-box', label: 'sing-box', match: 'singbox', needs: 'Hysteria2, WireGuard, TUN mode' },
+  { id: 'xray', label: 'Xray-core', match: 'xray', needs: 'VLESS, VMess, Trojan' },
+];
 
 interface SettingsViewProps {
   t: TranslationDict;
@@ -58,6 +65,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onResetDefaults,
 }) => {
   const [resetDone, setResetDone] = useState(false);
+  const [cores, setCores] = useState<Array<{ engine: string; bin: string; installed: boolean; path: string | null }>>([]);
+  const [installing, setInstalling] = useState<string | null>(null);
+  const [coreMsg, setCoreMsg] = useState('');
+
+  const refreshCores = () => {
+    void api.coreStatus().then(setCores).catch(() => undefined);
+  };
+  useEffect(refreshCores, []);
+
+  const handleInstallCore = async (engine: string) => {
+    setInstalling(engine);
+    setCoreMsg('');
+    try {
+      const path = await api.installCore(engine);
+      setCoreMsg(`Installed → ${path}`);
+    } catch (e) {
+      setCoreMsg(String(e));
+    } finally {
+      setInstalling(null);
+      refreshCores();
+    }
+  };
 
   const handleReset = () => {
     onResetDefaults();
@@ -197,6 +226,43 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onUpdateSettings({ autoResetListener: !settings.autoResetListener })
             }
           />
+
+          {/* Tunnel cores: status + one-click download from GitHub releases */}
+          <div className="space-y-2 border-t border-[#232B36]/80 pt-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-[#9BA6B6]">
+              Tunnel Cores
+            </div>
+            {CORE_ROWS.map((row) => {
+              const st = cores.find((c) => c.engine.toLowerCase() === row.match);
+              return (
+                <div key={row.id} className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-mono text-xs text-[#F1F5F9]">{row.label}</div>
+                    <div className="truncate text-[10px] text-[#6C7787]">
+                      {st?.installed
+                        ? st.path || 'installed'
+                        : `not installed — ${row.needs}`}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void handleInstallCore(row.id)}
+                    disabled={installing !== null}
+                    className="chamfer-sm inline-flex h-8 shrink-0 items-center gap-1.5 border border-[#A3E635]/50 bg-[#121A13] px-3 font-display text-[10px] font-bold uppercase tracking-wide text-[#A3E635] hover:bg-[#182214] disabled:opacity-50"
+                  >
+                    <Download className="h-3 w-3" />
+                    <span>
+                      {installing === row.id
+                        ? 'Downloading…'
+                        : st?.installed
+                          ? 'Reinstall'
+                          : 'Install'}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+            {coreMsg && <div className="break-all font-mono text-[10px] text-[#9BA6B6]">{coreMsg}</div>}
+          </div>
         </section>
 
         {/* 3. DNS, IPv6 & Protection */}
