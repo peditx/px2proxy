@@ -81,6 +81,7 @@ pub fn running_processes() -> Vec<(String, Option<u32>)> {
     let mut out = Vec::new();
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         if let Ok(output) = std::process::Command::new("tasklist")
             .args(["/FO", "CSV", "/NH"])
             .creation_flags(0x0800_0000)
