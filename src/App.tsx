@@ -432,11 +432,17 @@ export default function App() {
         for (const app of newApps) {
           applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended)));
         }
+        // Star the routed apps so they land in Favorites too. Only toggle the
+        // ones not already favorited, so existing stars are never removed.
+        const toFavorite = ids.filter((id) => !favorites.includes(id));
+        for (const id of toFavorite) {
+          applyFull(await api.toggleFavorite(id));
+        }
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, showWindowHint, favorites],
   );
 
   const handleProbeNodes = useCallback(async () => {
@@ -650,21 +656,32 @@ export default function App() {
             })}
           </nav>
 
-          {/* Compact Tray Status Card */}
-          <div className="chamfer-sm border border-[#1E2736] bg-[#07090D] p-3 space-y-1.5">
-            <div className="flex items-center justify-between text-[10px] font-mono uppercase">
-              <span className="text-[#6C7787]">State</span>
-              <span className={isConnected ? 'font-bold text-[#A3E635]' : 'text-[#8B97AA]'}>
-                {isConnecting ? 'SYNC' : isConnected ? 'ACTIVE' : 'IDLE'}
-              </span>
+          <div className="space-y-2">
+            {/* Compact Tray Status Card */}
+            <div className="chamfer-sm border border-[#1E2736] bg-[#07090D] p-3 space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-mono uppercase">
+                <span className="text-[#6C7787]">State</span>
+                <span className={isConnected ? 'font-bold text-[#A3E635]' : 'text-[#8B97AA]'}>
+                  {isConnecting ? 'SYNC' : isConnected ? 'ACTIVE' : 'IDLE'}
+                </span>
+              </div>
+              <div className="truncate font-display text-xs font-semibold text-[#F1F5F9]">
+                {activeNode.name}
+              </div>
+              <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#6C7787]">
+                <span>{activeNode.protocol}</span>
+                <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
+              </div>
             </div>
-            <div className="truncate font-display text-xs font-semibold text-[#F1F5F9]">
-              {activeNode.name}
-            </div>
-            <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#6C7787]">
-              <span>{activeNode.protocol}</span>
-              <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
-            </div>
+            {/* Designed by PeDitX */}
+            <a
+              href="https://peditx.ir"
+              target="_blank"
+              rel="noreferrer"
+              className="block rounded-md px-3 py-2 text-center font-display text-[10px] font-semibold uppercase tracking-wide text-[#6C7787] transition-colors hover:text-[#A3E635]"
+            >
+              {t.help.designedBy}
+            </a>
           </div>
         </aside>
 
