@@ -34,9 +34,8 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "category": "Security",
     "shortDescription": "px2proxy split-tunnel client",
-    "longDescription": "px2proxy — Windows split-tunnel proxy client with VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard, OpenVPN and SOCKS5/HTTP support, per-app routing and UDP forwarding.",
+    "longDescription": "px2proxy — Windows split-tunnel proxy client with VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard and SOCKS5/HTTP support, per-app routing and UDP forwarding.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
