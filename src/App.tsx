@@ -486,10 +486,11 @@ export default function App() {
     void api.clearLogs().then(() => setLogs([])).catch(() => undefined);
   }, []);
 
-  const win = getCurrentWindow();
-  const handleMinimize = () => void win.minimize();
-  const handleMaximize = () => void win.toggleMaximize();
-  const handleClose = () => void (settings.minimizeToTray ? win.hide() : win.close());
+  // Window controls need the Tauri runtime; stay renderable in a plain browser (dev preview).
+  const win = '__TAURI_INTERNALS__' in window ? getCurrentWindow() : null;
+  const handleMinimize = () => void win?.minimize();
+  const handleMaximize = () => void win?.toggleMaximize();
+  const handleClose = () => void (settings.minimizeToTray ? win?.hide() : win?.close());
 
   const navItems: Array<{ id: ViewTab; icon: React.FC<{ className?: string }> }> = [
     { id: 'home', icon: LayoutDashboard },

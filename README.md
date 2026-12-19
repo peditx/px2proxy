@@ -7,6 +7,8 @@ management, multi-protocol support and full UDP forwarding.
 
 Built with [Tauri 2](https://tauri.app) + React.
 
+**English** | [فارسی](README-fa.md)
+
 </div>
 
 ---
