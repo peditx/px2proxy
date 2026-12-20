@@ -772,12 +772,20 @@ export const NodesView: React.FC<NodesViewProps> = ({
           <tbody className="divide-y divide-[#1A2230]">
             {visibleNodes.map((node) => {
               const selected = node.id === activeNodeId;
-              const pingColor =
-                node.latencyMs <= 45
-                  ? 'text-[#A3E635]'
-                  : node.latencyMs <= 80
-                    ? 'text-[#F59E0B]'
-                    : 'text-[#F87171]';
+              // A failed probe (timeout / unreachable) reports loss=100 and
+              // latency=0 — show it red as "timeout", never a misleading green
+              // "0 ms". Nodes not probed yet (latency 0, loss 0) show a dash.
+              const failed = node.lossPercent >= 100;
+              const unprobed = !failed && node.latencyMs <= 0;
+              const pingColor = failed
+                ? 'text-[#F87171]'
+                : unprobed
+                  ? 'text-[#6C7787]'
+                  : node.latencyMs <= 45
+                    ? 'text-[#A3E635]'
+                    : node.latencyMs <= 80
+                      ? 'text-[#F59E0B]'
+                      : 'text-[#F87171]';
               return (
                 <tr key={node.id} className={selected ? 'bg-[#121A14]' : 'hover:bg-[#141B26]'}>
                   <td className="px-4 py-3">
@@ -798,9 +806,9 @@ export const NodesView: React.FC<NodesViewProps> = ({
                     {node.source || 'preset'}
                   </td>
                   <td className={`px-4 py-3 text-end font-display text-sm font-bold tnum ${pingColor}`}>
-                    {node.latencyMs} ms
+                    {failed ? 'timeout' : unprobed ? '—' : `${node.latencyMs} ms`}
                   </td>
-                  <td className="px-4 py-3 text-end font-mono tnum text-[#8B97AA]">
+                  <td className={`px-4 py-3 text-end font-mono tnum ${failed ? 'text-[#F87171]' : 'text-[#8B97AA]'}`}>
                     {node.lossPercent.toFixed(1)}%
                   </td>
                   <td className="px-4 py-3 text-end">

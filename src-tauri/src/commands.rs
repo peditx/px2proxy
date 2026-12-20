@@ -370,11 +370,13 @@ pub async fn ping_reference(state: State<'_, AppState>) -> Result<Option<f64>, S
     let timeout = std::time::Duration::from_secs(5);
     let ms = match &up {
         Upstream::Direct => crate::health::tcp_probe(&h, p, timeout).await.ok(),
-        // Connected: honest latency through the mixed proxy (a real HTTPS round
-        // trip), never the optimistic SOCKS CONNECT.
+        // Connected: honest latency through the mixed proxy, measured to a fast
+        // no-body endpoint. The configured health host's *homepage* is a page
+        // load, not a ping (>1s TTFB measured); generate_204 reports the real
+        // ~90ms tunnel latency. Still never the optimistic SOCKS CONNECT.
         _ => {
             let proxy = format!("http://127.0.0.1:{local_port}");
-            crate::health::probe_real(&proxy, &crate::health::health_url(&h, p), timeout)
+            crate::health::probe_real(&proxy, "https://www.google.com/generate_204", timeout)
                 .await
                 .ok()
         }
