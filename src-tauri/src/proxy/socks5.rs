@@ -23,12 +23,14 @@ pub async fn serve(
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
     // ---- Greeting ----
-    let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).await?;
-    if hdr[0] != 0x05 {
-        bail!("not socks5");
-    }
-    let mut methods = vec![0u8; hdr[1] as usize];
+    // The VER byte (0x05) was already consumed by handle_connection's peek and
+    // handed in as `_first`; the stream now begins at NMETHODS. Re-reading a
+    // 2-byte header here treated NMETHODS as VER and bailed "not socks5", which
+    // broke every SOCKS5 client (curl exited 97 / CURLE_PROXY) while the HTTP
+    // path — which pushes the peeked byte back — kept working.
+    let mut nmethods = [0u8; 1];
+    stream.read_exact(&mut nmethods).await?;
+    let mut methods = vec![0u8; nmethods[0] as usize];
     stream.read_exact(&mut methods).await?;
 
     let want_auth = cfg.username.is_some();
