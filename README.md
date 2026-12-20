@@ -11,6 +11,8 @@ Designed by [PeDitX](https://peditx.ir)
 
 **English** | [فارسی](README-fa.md)
 
+![PX2PROXY](sc/SC-en.jpg)
+
 </div>
 
 ---
