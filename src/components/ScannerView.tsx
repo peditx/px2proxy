@@ -16,7 +16,7 @@ import { api } from '../api';
 interface ScannerViewProps {
   services: ServiceApp[];
   appRules: Record<string, AppRuleState>;
-  onRouteDetected: (existingIds: string[], newApps: ServiceApp[]) => void;
+  onOrganizeDetected: (existingIds: string[], newApps: ServiceApp[]) => void;
 }
 
 interface DetectedItem {
@@ -35,7 +35,7 @@ const POWERSHELL_CMD =
 export const ScannerView: React.FC<ScannerViewProps> = ({
   services,
   appRules,
-  onRouteDetected,
+  onOrganizeDetected,
 }) => {
   const [detected, setDetected] = useState<DetectedItem[]>([]);
   const [scanSummary, setScanSummary] = useState<string>('');
@@ -172,8 +172,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
     }
 
-    onRouteDetected(existingIds, newApps);
-    setAddedBanner(`Added & routed ${existingIds.length + newApps.length} detected item(s) to your Split Tunnel!`);
+    onOrganizeDetected(existingIds, newApps);
+    setAddedBanner(
+      `Added ${existingIds.length + newApps.length} item(s) to Favorites & catalog — set routing per app in the Apps tab.`,
+    );
   };
 
   const handleAutoDetect = async () => {
@@ -322,7 +324,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
               className="chamfer-sm inline-flex h-8.5 items-center gap-1.5 bg-[#A3E635] px-4 font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264] disabled:opacity-40"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Route Selected ({selectedCount})</span>
+              <span>Add to Favorites ({selectedCount})</span>
             </button>
           </div>
 

@@ -17,22 +17,21 @@ pub async fn tcp_probe(host: &str, port: u16, timeout: Duration) -> Result<f64> 
     Ok(start.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// Latency (ms) to `host:port` measured *through* the given upstream.
-pub async fn probe_via(
-    upstream: &Upstream,
-    host: &str,
-    port: u16,
-    timeout: Duration,
-) -> Result<f64> {
+/// Honest tunnel latency (ms): a real HTTPS request through the mixed proxy at
+/// `proxy` (e.g. `http://127.0.0.1:2080`), measured to the first response byte.
+/// This exercises the full path — proxy → core → tunnel → target → back — so a
+/// dead tunnel fails/times out instead of reporting a fake optimistic ping.
+pub async fn probe_real(proxy: &str, url: &str, timeout: Duration) -> Result<f64> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .proxy(reqwest::Proxy::all(proxy).context("invalid proxy url")?)
+        .build()
+        .context("proxy client build failed")?;
     let start = Instant::now();
-    let _stream = tokio::time::timeout(
-        timeout,
-        socks5::dial_upstream(upstream, &(host.to_string(), port)),
-    )
-    .await
-    .context("probe timeout")?
-    .context("probe dial failed")?;
-    Ok(start.elapsed().as_secs_f64() * 1000.0)
+    let resp = client.get(url).send().await.context("tunnel probe failed")?;
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    drop(resp);
+    Ok(ms)
 }
 
 /// Plain HTTP GET through the upstream tunnel (no TLS needed for IP echo).
@@ -102,9 +101,12 @@ fn parse_host_port(s: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-/// Run the configured health checks through the current upstream.
+/// Run the configured health checks through the current upstream. Latency is
+/// measured honestly with [`probe_real`] (real HTTPS through the mixed proxy at
+/// `proxy`); `upstream` is still used for the exit-IP echo.
 pub async fn run_health_check(
     upstream: &Upstream,
+    proxy: &str,
     check_host: &str,
     timeout_secs: u64,
 ) -> HealthSnapshot {
@@ -112,12 +114,16 @@ pub async fn run_health_check(
     let mut snap = HealthSnapshot::default();
     snap.checking = true;
 
-    let (g_host, g_port) = parse_host_port("google.com:443", 443);
-    snap.google_ms = probe_via(upstream, &g_host, g_port, timeout).await.ok();
+    // google.com/generate_204 is the most reliable low-overhead latency target.
+    snap.google_ms = probe_real(proxy, "https://www.google.com/generate_204", timeout)
+        .await
+        .ok();
 
     let (c_host, c_port) = parse_host_port(check_host, 443);
     if !c_host.is_empty() {
-        snap.cloudflare_ms = probe_via(upstream, &c_host, c_port, timeout).await.ok();
+        snap.cloudflare_ms = probe_real(proxy, &health_url(&c_host, c_port), timeout)
+            .await
+            .ok();
     }
 
     // Custom targets from settings.health_check_host can be a comma list.
@@ -126,7 +132,7 @@ pub async fn run_health_check(
             continue;
         }
         let (h, p) = parse_host_port(extra, 443);
-        let ms = probe_via(upstream, &h, p, timeout).await.ok();
+        let ms = probe_real(proxy, &health_url(&h, p), timeout).await.ok();
         snap.custom.push((extra.to_string(), ms));
     }
 
@@ -138,4 +144,10 @@ pub async fn run_health_check(
     snap.checking = false;
     snap.checked_at_ms = Some(crate::models::now_ms());
     snap
+}
+
+/// Build the probe URL for a health-check host:port.
+pub(crate) fn health_url(host: &str, port: u16) -> String {
+    let scheme = if port == 80 { "http" } else { "https" };
+    format!("{scheme}://{host}/")
 }

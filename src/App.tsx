@@ -494,19 +494,17 @@ export default function App() {
     [applyFull, showWindowHint],
   );
 
-  const handleRouteDetected = useCallback(
+  const handleOrganizeDetected = useCallback(
     async (existingIds: string[], newApps: ServiceApp[]) => {
       try {
         for (const app of newApps) {
           applyFull(await api.addCustomApp(app));
         }
         const ids = [...existingIds, ...newApps.map((a) => a.id)];
-        if (ids.length > 0) applyFull(await api.bulkAppRule(ids, 'proxy'));
-        for (const app of newApps) {
-          applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended)));
-        }
-        // Star the routed apps so they land in Favorites too. Only toggle the
-        // ones not already favorited, so existing stars are never removed.
+        // Scan only ORGANIZES: detected apps are added to the catalog and starred
+        // into Favorites for categorization. Routing is deliberately NOT applied
+        // here — the user sets it per app in the catalog, so a scan can never turn
+        // split-tunnel into a full tunnel by proxying everything at once.
         const toFavorite = ids.filter((id) => !favorites.includes(id));
         for (const id of toFavorite) {
           applyFull(await api.toggleFavorite(id));
@@ -837,7 +835,7 @@ export default function App() {
               <ScannerView
                 services={allServices}
                 appRules={appRules}
-                onRouteDetected={handleRouteDetected}
+                onOrganizeDetected={handleOrganizeDetected}
               />
             )}
 

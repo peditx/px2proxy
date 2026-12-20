@@ -914,7 +914,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     udpRecommended: false,
   },
 
-  // ===== AI SERVICES (18) =====
+  // ===== AI SERVICES (20) =====
   {
     id: 'chatgpt',
     name: 'ChatGPT (OpenAI)',
@@ -1089,6 +1089,24 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     executables: ['LM Studio.exe'],
     domains: ['lmstudio.ai'],
     iconSlug: 'lmstudio',
+  },
+  {
+    id: 'googleflow',
+    name: 'Google Flow',
+    category: 'ai',
+    logoKey: 'googleflow',
+    brandColor: '#4285F4',
+    executables: [],
+    domains: ['flow.google.com', 'labs.google'],
+  },
+  {
+    id: 'aistudio',
+    name: 'Google AI Studio',
+    category: 'ai',
+    logoKey: 'aistudio',
+    brandColor: '#7C4DFF',
+    executables: [],
+    domains: ['aistudio.google.com'],
   },
 
   // ===== MUSIC SERVICES (12) =====

@@ -139,7 +139,7 @@ async fn maybe_start_wd_engine(
         return Ok(());
     }
 
-    let (rules, exe_to_service, baseline) = {
+    let (mut rules, exe_to_service, baseline) = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
         let rules = capture::build_rule_set(&store, &catalog);
@@ -156,6 +156,10 @@ async fn maybe_start_wd_engine(
             .collect();
         (rules, exe_to_service, baseline)
     };
+
+    // The core/upstream is already up here, so resolve the domain-based
+    // services to real IPs through the tunnel before the engine starts.
+    inject_domain_ips(&mut rules, &format!("http://127.0.0.1:{}", settings.local_port)).await;
 
     // The engine always talks to the mixed proxy on loopback, whatever the
     // listener binds to.
@@ -254,6 +258,28 @@ async fn maybe_start_wd_engine(
     Ok(())
 }
 
+/// Resolves the domains of selected proxy services to real IPs through the
+/// tunnel (DNS-over-HTTPS via the mixed proxy) and injects them as Proxy rules.
+/// Domain-based services (YouTube, Instagram, AI sites) have no executable, so
+/// their traffic can only be matched by destination IP. No-op — and never
+/// panics or stalls the caller — when there are no domain services or
+/// resolution fails; the engine then simply falls back to exe/CIDR rules.
+#[cfg(windows)]
+async fn inject_domain_ips(rules: &mut crate::windivert::capture::RuleSet, proxy: &str) {
+    if rules.domain_names.is_empty() {
+        return;
+    }
+    let domains: Vec<String> = rules.domain_names.iter().cloned().collect();
+    let resolved = crate::doh::resolve_all(proxy, &domains).await;
+    for ips in resolved.values() {
+        for ip in ips {
+            rules
+                .domain_ips
+                .insert(*ip, crate::windivert::capture::Action::Proxy);
+        }
+    }
+}
+
 /// Rebuilds the engine's rule set from the current store + catalog. Call
 /// after every command that changes what the engine enforces. The store
 /// guard must NOT be held by the caller: the lock order everywhere is
@@ -261,16 +287,29 @@ async fn maybe_start_wd_engine(
 #[cfg(windows)]
 async fn refresh_engine_rules(state: &State<'_, AppState>) {
     use crate::windivert::capture;
-    let guard = state.engine.lock().await;
-    let Some(session) = guard.as_ref() else {
-        return;
-    };
-    let rules = {
+    // Bail early when the engine isn't running (avoids a pointless DoH round).
+    {
+        let guard = state.engine.lock().await;
+        if guard.is_none() {
+            return;
+        }
+    }
+    let mut rules = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
         capture::build_rule_set(&store, &catalog)
     };
-    session.engine.update_rules(rules);
+    // Resolve domain-based services through the tunnel WITHOUT holding the
+    // engine lock: the flush task locks it every 2s and DoH can take seconds.
+    let proxy = {
+        let store = state.store.read().await;
+        format!("http://127.0.0.1:{}", store.settings.local_port)
+    };
+    inject_domain_ips(&mut rules, &proxy).await;
+    let guard = state.engine.lock().await;
+    if let Some(session) = guard.as_ref() {
+        session.engine.update_rules(rules);
+    }
 }
 
 #[cfg(not(windows))]
@@ -311,10 +350,10 @@ pub async fn get_engine_stats(state: State<'_, AppState>) -> Result<Option<WdSta
 /// This is what the Overview "Ping" readout shows (never a stored value).
 #[tauri::command]
 pub async fn ping_reference(state: State<'_, AppState>) -> Result<Option<f64>, String> {
-    let (up, host) = {
+    let (up, host, local_port) = {
         let up = state.upstream.read().await.clone();
         let s = state.store.read().await;
-        (up, s.settings.health_check_host.clone())
+        (up, s.settings.health_check_host.clone(), s.settings.local_port)
     };
     let host = host
         .split(',')
@@ -331,7 +370,14 @@ pub async fn ping_reference(state: State<'_, AppState>) -> Result<Option<f64>, S
     let timeout = std::time::Duration::from_secs(5);
     let ms = match &up {
         Upstream::Direct => crate::health::tcp_probe(&h, p, timeout).await.ok(),
-        other => crate::health::probe_via(other, &h, p, timeout).await.ok(),
+        // Connected: honest latency through the mixed proxy (a real HTTPS round
+        // trip), never the optimistic SOCKS CONNECT.
+        _ => {
+            let proxy = format!("http://127.0.0.1:{local_port}");
+            crate::health::probe_real(&proxy, &crate::health::health_url(&h, p), timeout)
+                .await
+                .ok()
+        }
     };
     Ok(ms)
 }
@@ -883,12 +929,15 @@ pub async fn connect(
         let app2 = app.clone();
         tauri::async_runtime::spawn(async move {
             let state = app2.state::<AppState>();
-            let host = {
+            let local_port = {
                 let s = state.store.read().await;
-                s.settings.health_check_host.clone()
+                s.settings.local_port
             };
-            let (h, p) = parse_probe_host(&host);
+            let proxy = format!("http://127.0.0.1:{local_port}");
             let timeout = std::time::Duration::from_secs(8);
+            // Honest probe: a real HTTPS request through the tunnel (not the
+            // optimistic SOCKS CONNECT). generate_204 is the reliable target.
+            let probe_url = "https://www.google.com/generate_204";
             // Checkpoints in seconds from connect: early ones catch dead
             // cores, the tail covers slow WARP registration on filtered nets.
             let checkpoints = [2.0f64, 6.0, 15.0, 30.0, 60.0, 90.0];
@@ -901,8 +950,7 @@ pub async fn connect(
                     gate_fail(&state, started_at, format!("the core exited before the tunnel carried traffic{words}")).await;
                     return;
                 }
-                let up = state.upstream.read().await.clone();
-                match crate::health::probe_via(&up, &h, p, timeout).await {
+                match crate::health::probe_real(&proxy, probe_url, timeout).await {
                     Ok(ms) => {
                         logs::record(LogLevel::Info, "health", format!("post-connect check ok — {ms:.0} ms through the tunnel"));
                         return;
@@ -916,22 +964,6 @@ pub async fn connect(
     }
 
     Ok(status)
-}
-
-/// First non-empty host from a comma-separated health-check list.
-fn parse_probe_host(host: &str) -> (String, u16) {
-    let host = host
-        .split(',')
-        .map(|s| s.trim())
-        .find(|s| !s.is_empty())
-        .unwrap_or("google.com:443");
-    match host.rsplit_once(':') {
-        Some((h, p)) => match p.parse::<u16>() {
-            Ok(port) => (h.to_string(), port),
-            Err(_) => (host.to_string(), 443),
-        },
-        None => (host.to_string(), 443),
-    }
 }
 
 /// True when the session's core child has exited. A None child (SOCKS5/HTTP
@@ -1026,35 +1058,58 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload,
 
 #[tauri::command]
 pub async fn health_check(state: State<'_, AppState>) -> Result<HealthSnapshot, String> {
-    let (up, host, interval) = {
+    let (up, host, interval, local_port) = {
         let up = state.upstream.read().await.clone();
         let s = state.store.read().await;
-        (up, s.settings.health_check_host.clone(), s.settings.health_check_interval_sec)
+        (
+            up,
+            s.settings.health_check_host.clone(),
+            s.settings.health_check_interval_sec,
+            s.settings.local_port,
+        )
     };
-    let snap = crate::health::run_health_check(&up, &host, interval as u64).await;
+    let proxy = format!("http://127.0.0.1:{local_port}");
+    let snap = crate::health::run_health_check(&up, &proxy, &host, interval as u64).await;
     *state.health.write().await = snap.clone();
     Ok(snap)
 }
 
 #[tauri::command]
 pub async fn probe_node_cmd(state: State<'_, AppState>, node_id: String) -> Result<ProbeResult, String> {
-    let (node, up, connected) = {
+    let (node, proxy, connected) = {
         let store = state.store.read().await;
         let node = store.nodes.iter().find(|n| n.id == node_id).cloned().ok_or("node not found")?;
-        let up = state.upstream.read().await.clone();
+        let proxy = format!("http://127.0.0.1:{}", store.settings.local_port);
         let connected = store.active_node_id.clone();
-        (node, up, connected)
+        (node, proxy, connected)
     };
-    Ok(scanner::probe_node(&node, Some(&connected), &up, std::time::Duration::from_secs(5)).await)
+    Ok(scanner::probe_node(&node, Some(&connected), &proxy, std::time::Duration::from_secs(5)).await)
 }
 
 #[tauri::command]
 pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, String> {
-    let (nodes, up, connected) = {
+    let (nodes, proxy, connected) = {
         let store = state.store.read().await;
-        (store.nodes.clone(), state.upstream.read().await.clone(), store.active_node_id.clone())
+        (
+            store.nodes.clone(),
+            format!("http://127.0.0.1:{}", store.settings.local_port),
+            store.active_node_id.clone(),
+        )
     };
-    Ok(scanner::probe_all(&nodes, Some(&connected), &up, std::time::Duration::from_secs(4), 16).await)
+    let results = scanner::probe_all(&nodes, Some(&connected), &proxy, std::time::Duration::from_secs(4), 16).await;
+    // Persist the measured latency/loss so the node list (and any reload) shows
+    // real numbers instead of stale ones.
+    {
+        let mut store = state.store.write().await;
+        for r in &results {
+            if let Some(n) = store.nodes.iter_mut().find(|n| n.id == r.node_id) {
+                n.latency_ms = r.latency_ms;
+                n.loss_percent = r.loss_percent;
+                n.gaming_ready = r.ok;
+            }
+        }
+    }
+    Ok(results)
 }
 
 // ---------------------------------------------------------------------------

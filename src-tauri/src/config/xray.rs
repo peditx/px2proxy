@@ -101,7 +101,7 @@ fn network_name(f: &ManualProtocolFields) -> &'static str {
         Some(crate::models::TransportKind::Ws) => "ws",
         Some(crate::models::TransportKind::Grpc) => "grpc",
         Some(crate::models::TransportKind::H2) => "h2",
-        Some(crate::models::TransportKind::Udp) => "ws",
+        Some(crate::models::TransportKind::Xhttp) => "xhttp",
         _ => "tcp",
     }
 }
@@ -129,6 +129,16 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     if network == "grpc" {
         ss["grpcSettings"] = json!({"serviceName": f.obfs_password.clone().unwrap_or_default()});
     }
+    if network == "xhttp" {
+        let mut xhttp = json!({
+            "path": f.obfs_password.clone().unwrap_or_default(),
+            "host": f.obfs.clone().unwrap_or_default(),
+        });
+        if let Some(mode) = f.xhttp_mode.as_deref().filter(|m| !m.is_empty()) {
+            xhttp["mode"] = json!(mode);
+        }
+        ss["xhttpSettings"] = xhttp;
+    }
     ss
 }
 
@@ -139,5 +149,31 @@ fn other_label(p: ProtocolType) -> &'static str {
         ProtocolType::Socks5 => "SOCKS5",
         ProtocolType::Http => "HTTP",
         _ => "protocol",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::uri::parse_uri;
+
+    fn xhttp_node() -> ProxyNode {
+        parse_uri("vless://abc@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=PUB&sid=ABCD&fp=chrome#X")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn xhttp_reality_config_emits_xhttp_settings() {
+        let node = xhttp_node();
+        let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["protocol"], "vless");
+        let ss = &ob["streamSettings"];
+        assert_eq!(ss["network"], "xhttp");
+        assert_eq!(ss["security"], "reality");
+        assert_eq!(ss["xhttpSettings"]["path"], "/xhttp");
+        assert_eq!(ss["xhttpSettings"]["host"], "cdn.example.com");
+        assert_eq!(ss["xhttpSettings"]["mode"], "packet-up");
     }
 }

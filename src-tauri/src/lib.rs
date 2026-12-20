@@ -1,5 +1,7 @@
 mod commands;
 mod config;
+#[cfg(windows)]
+mod doh;
 mod engine;
 mod health;
 mod import;

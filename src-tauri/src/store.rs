@@ -54,6 +54,45 @@ impl StoreFile {
             store.active_node_id = String::new();
             changed = true;
         }
+        // v0.3.7: XHTTP support. Nodes imported before this shipped were stored
+        // with transport=tcp because the old parser mapped every unknown network
+        // (xhttp included) to tcp. Re-parse the original share link and restore
+        // the real transport (+ xhttp mode and ws/xhttp host/path). Only the
+        // transport-related fields are touched; ids, latency and any user-edited
+        // fields are preserved. Idempotent: once fixed it stops changing.
+        for node in store.nodes.iter_mut() {
+            let Some(uri) = node.uri.clone() else { continue };
+            let is_uri = uri.starts_with("vless://")
+                || uri.starts_with("vmess://")
+                || uri.starts_with("trojan://")
+                || uri.starts_with("ss://");
+            if !is_uri {
+                continue;
+            }
+            let Ok(Some(fresh)) = crate::import::import_single(&uri) else {
+                continue;
+            };
+            let (Some(new_f), Some(old_f)) = (fresh.manual_fields, node.manual_fields.as_mut())
+            else {
+                continue;
+            };
+            // Only repair the specific mis-parse: stored defaulted to tcp while
+            // the link says otherwise. Never fights a deliberate non-tcp choice.
+            if old_f.transport == Some(crate::models::TransportKind::Tcp)
+                && new_f.transport != Some(crate::models::TransportKind::Tcp)
+            {
+                old_f.transport = new_f.transport;
+                old_f.xhttp_mode = new_f.xhttp_mode;
+                if matches!(
+                    new_f.transport,
+                    Some(crate::models::TransportKind::Ws) | Some(crate::models::TransportKind::Xhttp)
+                ) {
+                    old_f.obfs = new_f.obfs;
+                    old_f.obfs_password = new_f.obfs_password;
+                }
+                changed = true;
+            }
+        }
         changed
     }
 

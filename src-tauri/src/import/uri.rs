@@ -218,6 +218,7 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
             Some("grpc") | Some("gRPC") => Some(TransportKind::Grpc),
             Some("h2") | Some("http") => Some(TransportKind::H2),
             Some("udp") => Some(TransportKind::Udp),
+            Some("xhttp") => Some(TransportKind::Xhttp),
             _ => Some(TransportKind::Tcp),
         },
         tls: match security.as_str() {
@@ -231,14 +232,20 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
         fingerprint: q.get("fp").or_else(|| q.get("fingerprint")).cloned(),
         ..Default::default()
     };
-    if network.as_deref() == Some("ws") {
-        f.obfs = q.get("host").cloned(); // ws Host header
-        f.obfs_password = q.get("path").cloned(); // ws path
+    if network.as_deref() == Some("ws") || network.as_deref() == Some("xhttp") {
+        f.obfs = q.get("host").cloned(); // ws/xhttp Host header
+        f.obfs_password = q.get("path").cloned(); // ws/xhttp path
+    }
+    if network.as_deref() == Some("xhttp") {
+        f.xhttp_mode = q.get("mode").cloned();
     }
     if let Some(enc) = q.get("encryption") {
         f.cipher = Some(enc.clone());
     }
-    let core = if network.as_deref() == Some("ws") || security == "reality" {
+    let core = if network.as_deref() == Some("ws")
+        || network.as_deref() == Some("xhttp")
+        || security == "reality"
+    {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -271,6 +278,7 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
             "ws" => Some(TransportKind::Ws),
             "grpc" => Some(TransportKind::Grpc),
             "h2" => Some(TransportKind::H2),
+            "xhttp" => Some(TransportKind::Xhttp),
             "tcp" | "" => Some(TransportKind::Tcp),
             _ => None,
         },
@@ -285,9 +293,12 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
         cipher: Some(get("scy")).filter(|s| !s.is_empty()),
         ..Default::default()
     };
-    if net == "ws" {
+    if net == "ws" || net == "xhttp" {
         f.obfs = Some(get("host")).filter(|s| !s.is_empty());
         f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
+    }
+    if net == "xhttp" {
+        f.xhttp_mode = Some(get("mode")).filter(|s| !s.is_empty());
     }
     let ps = get("ps");
     let display = if !name.is_empty() {
@@ -297,7 +308,7 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
     } else {
         format!("{host}:{port}")
     };
-    let core = if net == "ws" || tls == "reality" {
+    let core = if net == "ws" || net == "xhttp" || tls == "reality" {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -325,6 +336,7 @@ fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
             Some("ws") => Some(TransportKind::Ws),
             Some("grpc") => Some(TransportKind::Grpc),
             Some("h2") => Some(TransportKind::H2),
+            Some("xhttp") => Some(TransportKind::Xhttp),
             _ => Some(TransportKind::Tcp),
         },
         tls: Some(TlsKind::Tls),
@@ -333,9 +345,12 @@ fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
         allow_insecure: q.get("allowInsecure").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         ..Default::default()
     };
-    if network.as_deref() == Some("ws") {
+    if network.as_deref() == Some("ws") || network.as_deref() == Some("xhttp") {
         f.obfs = q.get("host").cloned();
         f.obfs_password = q.get("path").cloned();
+    }
+    if network.as_deref() == Some("xhttp") {
+        f.xhttp_mode = q.get("mode").cloned();
     }
     Ok(make_node(
         name.to_string(),
@@ -616,5 +631,20 @@ mod tests {
         let (nodes, _) = parse_many(&body).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "🇫🇷 France");
+    }
+
+    #[test]
+    fn vless_xhttp_parses_transport_and_fields() {
+        // The old parser mapped type=xhttp to tcp; it must now become Xhttp and
+        // carry path/host/mode through for config generation.
+        let uri = "vless://abc@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=PUB&sid=ABCD&fp=chrome#XHTTP%20Node";
+        let node = parse_uri(uri).unwrap().unwrap();
+        let f = node.manual_fields.unwrap();
+        assert_eq!(f.transport, Some(TransportKind::Xhttp));
+        assert_eq!(f.xhttp_mode.as_deref(), Some("packet-up"));
+        assert_eq!(f.obfs.as_deref(), Some("cdn.example.com"));
+        assert_eq!(f.obfs_password.as_deref(), Some("/xhttp"));
+        // xhttp (like ws/reality) must prefer the xray engine.
+        assert_eq!(node.core, CoreEngine::Xray);
     }
 }

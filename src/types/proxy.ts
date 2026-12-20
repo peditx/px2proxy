@@ -64,7 +64,8 @@ export interface ManualProtocolFields {
   username?: string;
   flow?: string;
   alterId?: number;
-  transport?: 'tcp' | 'ws' | 'grpc' | 'h2' | 'udp';
+  transport?: 'tcp' | 'ws' | 'grpc' | 'h2' | 'udp' | 'xhttp';
+  xhttpMode?: string;
   tls?: 'none' | 'tls' | 'reality';
   sni?: string;
   publicKey?: string;

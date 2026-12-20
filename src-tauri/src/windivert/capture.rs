@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 /// Packets queued per UDP flow while its SOCKS association is being set up.
@@ -191,6 +191,15 @@ pub struct RuleSet {
     pub proc_rules: Vec<(String, RuleListType)>,
     /// Custom CIDR rules, in user order; first match wins.
     pub cidrs: Vec<(CidrPat, RuleListType)>,
+    /// Real IPs of the domains of selected (proxy) catalog services. Domain-based
+    /// services (YouTube, Instagram, AI sites) have no executable, so their
+    /// traffic is matched by destination IP. Filled by the app through DoH
+    /// resolution (see `crate::doh`); checked after per-app exe rules, before the
+    /// mode default.
+    pub domain_ips: HashMap<IpAddr, Action>,
+    /// Lower-cased domains of selected proxy services. Source for DoH resolution
+    /// and (for the DNS hijack) the set of names that must get a clean answer.
+    pub domain_names: HashSet<String>,
     pub kill_switch: bool,
 }
 
@@ -216,7 +225,14 @@ impl RuleSet {
                 return if udp { r.udp } else { r.tcp };
             }
         }
-        // 4. Mode default.
+        // 4. Domain-based services (no executable): match the destination IP.
+        //    This is what routes a browser visiting a selected site (YouTube,
+        //    Instagram, an AI service) through the tunnel while the rest of the
+        //    machine stays direct.
+        if let Some(a) = self.domain_ips.get(&dst) {
+            return *a;
+        }
+        // 5. Mode default.
         match self.mode {
             Mode::Full => Action::Proxy,
             Mode::Split => Action::Direct,
@@ -234,6 +250,7 @@ impl RuleSet {
 /// attribution if it ever matters.
 pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
     let mut exes: HashMap<String, ExeRule> = HashMap::new();
+    let mut domain_names: HashSet<String> = HashSet::new();
     for svc in catalog {
         let Some(rule) = store.app_rules.get(&svc.id) else {
             continue;
@@ -258,6 +275,17 @@ pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
         for exe in &svc.executables {
             exes.insert(exe.to_lowercase(), exe_rule.clone());
         }
+        // Domain-based services are routed by destination IP, not exe. Collect the
+        // domains of proxied services; the app resolves them to real IPs via DoH
+        // (the system resolver is filtered) and fills `domain_ips`.
+        if tcp == Action::Proxy {
+            for d in &svc.domains {
+                let d = d.trim().to_ascii_lowercase();
+                if !d.is_empty() {
+                    domain_names.insert(d);
+                }
+            }
+        }
     }
     let proc_rules = store
         .custom_rules
@@ -279,6 +307,8 @@ pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
         exes,
         proc_rules,
         cidrs,
+        domain_ips: HashMap::new(),
+        domain_names,
         kill_switch: store.settings.kill_switch,
     }
 }
@@ -1055,8 +1085,69 @@ impl Shared {
     }
 }
 
+/// Relays one hijacked flow's DNS queries through the tunnel over **TCP**
+/// (DNS-over-TCP to the clean resolver). UDP through the node works, but
+/// DNS-over-TCP is the more robust path (no datagram fragmentation or UDP
+/// timeout), and TCP CONNECT through the mixed proxy is proven good. The
+/// resolver's answer is injected back as if it came from the program's own
+/// DNS server, so the program accepts it.
+async fn dns_tcp_flow(
+    shared: Arc<Shared>,
+    key: FlowKey,
+    socks: SocketAddr,
+    exe: String,
+    mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+) {
+    let clean = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT);
+    loop {
+        let mut stream = match socks::connect(socks, clean).await {
+            Ok(s) => s,
+            Err(e) => {
+                log::debug!("dns flow {key:?}: resolver connect failed: {e:#}");
+                // Drain for a second so the queue cannot fill with stale queries
+                // while the tunnel is down, then retry.
+                let retry = tokio::time::sleep(Duration::from_secs(1));
+                tokio::pin!(retry);
+                loop {
+                    tokio::select! {
+                        _ = &mut retry => break,
+                        m = rx.recv() => if m.is_none() { return },
+                    }
+                }
+                continue;
+            }
+        };
+        // Relay queries one at a time over this reused connection; a broken
+        // connection drops the in-flight query and reconnects.
+        loop {
+            let Some((_dst, payload)) = rx.recv().await else {
+                return; // engine gone
+            };
+            // DNS-over-TCP framing: 2-byte big-endian length prefix.
+            let mut req = Vec::with_capacity(payload.len() + 2);
+            req.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            req.extend_from_slice(&payload);
+            if stream.write_all(&req).await.is_err() {
+                break;
+            }
+            let mut len_buf = [0u8; 2];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let len = u16::from_be_bytes(len_buf) as usize;
+            let mut resp = vec![0u8; len];
+            if stream.read_exact(&mut resp).await.is_err() {
+                break;
+            }
+            // The answer must appear to come from the program's own DNS server.
+            shared.inject_udp(&key, key.remote, &resp, &exe);
+        }
+    }
+}
+
 /// Carries one UDP flow through a SOCKS5 UDP association to the mixed proxy,
-/// re-opening it if the proxy or the upstream drops it.
+/// re-opening it if the proxy or the upstream drops it. DNS flows (port 53) are
+/// diverted to [`dns_tcp_flow`] because the node drops UDP.
 async fn udp_flow_task(
     shared: Arc<Shared>,
     key: FlowKey,
@@ -1064,6 +1155,10 @@ async fn udp_flow_task(
     exe: String,
     mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
 ) {
+    if key.remote.port() == DNS_PORT {
+        dns_tcp_flow(shared, key, socks, exe, rx).await;
+        return;
+    }
     let mut buf = vec![0u8; 65_536];
     let mut out = Vec::with_capacity(2048);
     let mut ctrl_buf = [0u8; 64];

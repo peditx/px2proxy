@@ -1,28 +1,48 @@
 //! Node latency probing + running/installed app detection.
 use crate::models::{DetectedApp, ProbeResult, ProxyNode, ServiceApp};
-use crate::proxy::{socks5, Upstream};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Probe one node. Connected node → real tunnel latency; others → TCP connect
-/// latency to the server (reachability + base RTT).
+/// Probe one node. Connected node → honest tunnel latency through the mixed
+/// proxy (a real HTTPS round trip, not the optimistic SOCKS CONNECT); others →
+/// TCP connect latency to the server (reachability + base RTT).
 pub async fn probe_node(
     node: &ProxyNode,
     connected_node_id: Option<&str>,
-    upstream: &Upstream,
+    proxy: &str,
     timeout: Duration,
 ) -> ProbeResult {
+    if connected_node_id == Some(node.id.as_str()) {
+        // The connected node's latency is the tunnel's: measure a real request
+        // through the mixed proxy so a dead tunnel reports failure, not a fake ping.
+        return match crate::health::probe_real(
+            proxy,
+            "https://www.google.com/generate_204",
+            timeout,
+        )
+        .await
+        {
+            Ok(ms) => ProbeResult {
+                node_id: node.id.clone(),
+                latency_ms: (ms * 10.0).round() / 10.0,
+                loss_percent: 0.0,
+                ok: true,
+                error: None,
+            },
+            Err(e) => ProbeResult {
+                node_id: node.id.clone(),
+                latency_ms: 0.0,
+                loss_percent: 100.0,
+                ok: false,
+                error: Some(e.to_string()),
+            },
+        };
+    }
     let start = Instant::now();
-    let outcome: anyhow::Result<()> = if connected_node_id == Some(node.id.as_str()) {
-        socks5::dial_upstream(upstream, &(node.host.clone(), node.port))
-            .await
-            .map(|_| ())
-    } else {
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((node.host.as_str(), node.port))).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => Err(anyhow::Error::new(e)),
-            Err(_) => Err(anyhow::anyhow!("timeout")),
-        }
+    let outcome = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((node.host.as_str(), node.port))).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::Error::new(e)),
+        Err(_) => Err(anyhow::anyhow!("timeout")),
     };
     match outcome {
         Ok(()) => ProbeResult {
@@ -46,21 +66,22 @@ pub async fn probe_node(
 pub async fn probe_all(
     nodes: &[ProxyNode],
     connected_node_id: Option<&str>,
-    upstream: &Upstream,
+    proxy: &str,
     timeout: Duration,
     concurrency: usize,
 ) -> Vec<ProbeResult> {
     use tokio::sync::Semaphore;
     let sem = std::sync::Arc::new(Semaphore::new(concurrency.max(1)));
+    let proxy = proxy.to_string();
     let mut handles = Vec::new();
     for node in nodes {
         let node = node.clone();
         let cid = connected_node_id.map(String::from);
-        let up = upstream.clone();
+        let proxy = proxy.clone();
         let permit = sem.clone().acquire_owned().await.ok();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            probe_node(&node, cid.as_deref(), &up, timeout).await
+            probe_node(&node, cid.as_deref(), &proxy, timeout).await
         }));
     }
     let mut results = Vec::new();

@@ -146,6 +146,19 @@ fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
             Some(t)
         }
         Some(crate::models::TransportKind::H2) => Some(json!({"type": "http"})),
+        Some(crate::models::TransportKind::Xhttp) => {
+            let mut t = json!({"type": "xhttp"});
+            if let Some(path) = &f.obfs_password {
+                t["path"] = json!(path);
+            }
+            if let Some(host) = &f.obfs {
+                t["host"] = json!(host);
+            }
+            if let Some(mode) = f.xhttp_mode.as_deref().filter(|m| !m.is_empty()) {
+                t["mode"] = json!(mode);
+            }
+            Some(t)
+        }
         _ => None,
     }
 }
@@ -306,3 +319,23 @@ impl ProxyNode {
 
 // Keep CoreEngine referenced to avoid unused import warnings in some builds.
 const _ENGINES: [CoreEngine; 1] = [CoreEngine::SingBox];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::uri::parse_uri;
+
+    #[test]
+    fn xhttp_transport_block_is_xhttp() {
+        let node = parse_uri("vless://abc@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=PUB&sid=ABCD&fp=chrome#X")
+            .unwrap()
+            .unwrap();
+        let cfg = config(&node, &ProxySettings::default(), 2080, false).unwrap();
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["type"], "vless");
+        assert_eq!(ob["transport"]["type"], "xhttp");
+        assert_eq!(ob["transport"]["path"], "/xhttp");
+        assert_eq!(ob["transport"]["host"], "cdn.example.com");
+        assert_eq!(ob["transport"]["mode"], "packet-up");
+    }
+}

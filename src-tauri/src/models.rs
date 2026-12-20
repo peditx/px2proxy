@@ -119,6 +119,7 @@ pub enum TransportKind {
     Grpc,
     H2,
     Udp,
+    Xhttp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +141,8 @@ pub struct ManualProtocolFields {
     #[serde(default)]
     pub alter_id: Option<u32>,
     pub transport: Option<TransportKind>,
+    /// XHTTP mode (auto / packet-up / stream-up / stream-one / stat). None = engine default.
+    pub xhttp_mode: Option<String>,
     pub tls: Option<TlsKind>,
     pub sni: Option<String>,
     pub public_key: Option<String>,

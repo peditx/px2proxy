@@ -16,17 +16,18 @@ pub fn engine_for_node(node: &ProxyNode) -> CoreEngine {
         return CoreEngine::Aether;
     }
     let f = node.manual_fields.as_ref();
-    let transport_ws = matches!(
+    // ws and xhttp need xray's mature stream handling; reality likewise.
+    let xray_transport = matches!(
         f.and_then(|f| f.transport),
-        Some(crate::models::TransportKind::Ws)
+        Some(crate::models::TransportKind::Ws) | Some(crate::models::TransportKind::Xhttp)
     );
     let reality = matches!(f.and_then(|f| f.tls), Some(crate::models::TlsKind::Reality));
     match node.protocol {
         crate::models::ProtocolType::Hysteria2 | crate::models::ProtocolType::WireGuard => {
             CoreEngine::SingBox
         }
-        crate::models::ProtocolType::Vmess if transport_ws => CoreEngine::Xray,
-        crate::models::ProtocolType::Vless if transport_ws || reality => CoreEngine::Xray,
+        crate::models::ProtocolType::Vmess if xray_transport => CoreEngine::Xray,
+        crate::models::ProtocolType::Vless if xray_transport || reality => CoreEngine::Xray,
         _ => node.core,
     }
 }

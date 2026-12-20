@@ -620,6 +620,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                       <option value="ws">WebSocket</option>
                       <option value="grpc">gRPC</option>
                       <option value="h2">HTTP/2</option>
+                      <option value="xhttp">XHTTP</option>
                     </select>
                   </div>
                   <div>
