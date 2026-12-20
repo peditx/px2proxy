@@ -104,7 +104,11 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     let dest_dir = cores_dir(data_dir);
     std::fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(spec.bin_name);
-    if dest.is_file() {
+    // Aether's Psiphon layer needs the pt/ companions from the same archive;
+    // installs predating that extraction must re-fetch once to get them.
+    let pt_present = !matches!(spec.engine, CoreEngine::Aether)
+        || dest_dir.join("pt").join("psiphon-tunnel-core.exe").is_file();
+    if dest.is_file() && pt_present {
         return Ok(dest);
     }
 
@@ -172,13 +176,44 @@ fn extract_exe(zip_bytes: &[u8], bin_name: &str, dest: &Path) -> Result<()> {
         }
     }
     let idx = found.context("{bin_name} not found in archive")?;
-    let mut src = archive.by_index(idx)?;
-    let mut out = std::fs::File::create(dest)?;
-    std::io::copy(&mut src, &mut out)?;
+    {
+        // Scoped so the ZipFile's borrow of `archive` ends before the pt/
+        // companion loop below re-borrows the archive.
+        let mut src = archive.by_index(idx)?;
+        let mut out = std::fs::File::create(dest)?;
+        std::io::copy(&mut src, &mut out)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // Companion files: the Aether archive ships pt/ (psiphon-tunnel-core +
+    // lyrebird) beside the binary — without them --psiphon dies on spawn.
+    // Extract pt/* under the cores dir; anything trying to escape is skipped.
+    if let Some(cores) = dest.parent() {
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let name = file.name();
+            if !name.to_ascii_lowercase().starts_with("pt/") || file.is_dir() {
+                continue;
+            }
+            let rel = &name[3..];
+            if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+                continue;
+            }
+            let out_path = cores.join("pt").join(rel);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut dst = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut file, &mut dst)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
     }
     Ok(())
 }
@@ -227,6 +262,20 @@ pub async fn start_core(
             let a = node.aether.clone().unwrap_or_default();
             fn nonempty(s: &Option<String>) -> Option<&str> {
                 s.as_deref().map(str::trim).filter(|t| !t.is_empty())
+            }
+            // --psiphon needs the pt/ companion binaries (psiphon-tunnel-core
+            // + lyrebird) that ship beside aether.exe in the release archive.
+            // Installs predating that extraction die on spawn with a cryptic
+            // error — fetch them once, then fail honestly if still missing.
+            if a.psiphon == Some(true) {
+                let pt_bin = cores_dir(data_dir).join("pt").join("psiphon-tunnel-core.exe");
+                if !pt_bin.is_file() {
+                    log::info!("psiphon requested but pt/ is missing — installing Aether companions …");
+                    install_core(&spec, data_dir).await?;
+                }
+                if !pt_bin.is_file() {
+                    bail!("the Psiphon layer needs psiphon-tunnel-core, which the Aether archive did not provide — reinstall the Aether core or turn Psiphon off");
+                }
             }
             // Explicit protocol/scan flags: without them Aether asks
             // interactive questions on first run, which hangs a GUI-spawned
@@ -293,6 +342,13 @@ pub async fn start_core(
             }
             if a.fragment == Some(true) {
                 args.push("--fragment".into());
+            }
+            // Relay through an existing local proxy: on networks where
+            // Cloudflare's WARP API is cut (Iran), registration and all dials
+            // go through this. Verified: masque + socks5 relay → WARP exit DE.
+            if let Some(u) = nonempty(&a.upstream) {
+                args.push("--upstream".into());
+                args.push(u.into());
             }
             // Raw escape hatch for parity with anything the curated fields
             // don't cover. Appended BEFORE the app-owned flags below, so
@@ -419,7 +475,19 @@ pub async fn wait_for_port(
             );
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("core did not open port {port} within {}s", timeout.as_secs());
+            // Surface the core's own last words — a registration failure or a
+            // config error says far more than "port never opened".
+            let lines = tail.lock().await;
+            let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
+            bail!(
+                "core did not open port {port} within {}s{}",
+                timeout.as_secs(),
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", last.join(" | "))
+                }
+            );
         }
         match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
             Ok(_) => return Ok(()),

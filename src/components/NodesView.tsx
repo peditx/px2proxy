@@ -252,6 +252,13 @@ const AetherFields: React.FC<{
           value={value.handshakeVia ?? ''}
           onChange={(v) => onChange({ handshakeVia: v })}
         />
+        <AetherText
+          label="Dial via existing proxy (optional)"
+          placeholder="socks5://10.1.1.1:1072"
+          hint="Relays WARP registration and the tunnel through a proxy that already works on your network — for filtered networks where Cloudflare's API is cut (Iran)."
+          value={value.upstream ?? ''}
+          onChange={(v) => onChange({ upstream: v })}
+        />
       </AetherSection>
 
       <AetherSection title="Routing">
@@ -280,7 +287,7 @@ const AetherFields: React.FC<{
         />
         <AetherCheck
           label="Psiphon inside the tunnel"
-          hint="aether → WARP → psiphon → internet"
+          hint="aether → WARP → psiphon → internet — needs psiphon-tunnel-core, fetched automatically with the Aether core"
           checked={value.psiphon === true}
           onChange={(v) => onChange({ psiphon: v })}
         />

@@ -874,31 +874,125 @@ pub async fn connect(
     *state.status.write().await = status.clone();
     logs::record(LogLevel::Info, "tunnel", format!("connected — {} via {}", node.name, node.protocol));
 
-    // Honest post-connect check: if the server cannot actually carry traffic,
-    // the logs say so instead of the UI showing a silently dead tunnel.
+    // Honest gate: "Connected" must mean the tunnel actually carries traffic.
+    // Aether binds its SOCKS port while WARP registration is still running and
+    // can die mid-registration, so watch the core child and probe through the
+    // tunnel on a retry window; on failure flip to Error with the core's own
+    // last words and tear down, instead of showing a silently dead tunnel.
     {
         let app2 = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
             let state = app2.state::<AppState>();
-            let up = state.upstream.read().await.clone();
+            let host = {
+                let s = state.store.read().await;
+                s.settings.health_check_host.clone()
+            };
+            let (h, p) = parse_probe_host(&host);
             let timeout = std::time::Duration::from_secs(8);
-            match crate::health::probe_via(&up, "google.com", 443, timeout).await {
-                Ok(ms) => logs::record(
-                    LogLevel::Info,
-                    "health",
-                    format!("post-connect check ok — {ms:.0} ms through the tunnel"),
-                ),
-                Err(e) => logs::record(
-                    LogLevel::Error,
-                    "health",
-                    format!("post-connect check FAILED — the server is unreachable, no traffic will flow: {e:#}"),
-                ),
+            // Checkpoints in seconds from connect: early ones catch dead
+            // cores, the tail covers slow WARP registration on filtered nets.
+            let checkpoints = [2.0f64, 6.0, 15.0, 30.0, 60.0, 90.0];
+            let mut prev = 0.0;
+            for cp in checkpoints {
+                tokio::time::sleep(std::time::Duration::from_secs_f64(cp - prev)).await;
+                prev = cp;
+                if core_died(&state).await {
+                    let words = core_last_words(&state).await;
+                    gate_fail(&state, started_at, format!("the core exited before the tunnel carried traffic{words}")).await;
+                    return;
+                }
+                let up = state.upstream.read().await.clone();
+                match crate::health::probe_via(&up, &h, p, timeout).await {
+                    Ok(ms) => {
+                        logs::record(LogLevel::Info, "health", format!("post-connect check ok — {ms:.0} ms through the tunnel"));
+                        return;
+                    }
+                    Err(e) => logs::record(LogLevel::Warn, "health", format!("post-connect check at {cp:.0}s — not through yet: {e:#}")),
+                }
             }
+            let words = core_last_words(&state).await;
+            gate_fail(&state, started_at, format!("connected, but the tunnel is not carrying traffic{words}")).await;
         });
     }
 
     Ok(status)
+}
+
+/// First non-empty host from a comma-separated health-check list.
+fn parse_probe_host(host: &str) -> (String, u16) {
+    let host = host
+        .split(',')
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("google.com:443");
+    match host.rsplit_once(':') {
+        Some((h, p)) => match p.parse::<u16>() {
+            Ok(port) => (h.to_string(), port),
+            Err(_) => (host.to_string(), 443),
+        },
+        None => (host.to_string(), 443),
+    }
+}
+
+/// True when the session's core child has exited. A None child (SOCKS5/HTTP
+/// upstreams, no core) is never "dead" — those are covered by the probe.
+async fn core_died(state: &State<'_, AppState>) -> bool {
+    let mut tunnel = state.tunnel.lock().await;
+    match tunnel.as_mut().and_then(|s| s.child.as_mut()) {
+        Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+        None => false,
+    }
+}
+
+/// The core's last stderr/stdout lines, for honest failure messages.
+async fn core_last_words(state: &State<'_, AppState>) -> String {
+    let tunnel = state.tunnel.lock().await;
+    match tunnel.as_ref() {
+        Some(s) => {
+            let lines = s.log_tail.lock().await;
+            let last: Vec<&str> = lines.iter().rev().take(3).map(|t| t.as_str()).collect();
+            if last.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", last.join(" | "))
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Flip a Connected session to Error and tear it down — but only while it is
+/// still the same session (the user may have disconnected or reconnected).
+async fn gate_fail(state: &State<'_, AppState>, started_at: i64, msg: String) {
+    {
+        let st = state.status.read().await;
+        if !matches!(st.status, ConnStatus::Connected) || st.started_at_ms != Some(started_at) {
+            return;
+        }
+    }
+    logs::record(LogLevel::Error, "tunnel", format!("connection gate: {msg}"));
+    let mut tunnel = state.tunnel.lock().await;
+    if let Some(session) = tunnel.take() {
+        if let Some(child) = session.child {
+            engine::stop_core(child).await;
+        }
+    }
+    drop(tunnel);
+    set_core_pid(None);
+    stop_wd_engine(&state).await;
+    *state.upstream.write().await = Upstream::Direct;
+    *state.status.write().await = ConnStatusPayload {
+        status: ConnStatus::Error,
+        node_id: None,
+        node_name: None,
+        core: None,
+        started_at_ms: None,
+        error: Some(msg),
+        exit_ip: None,
+        exit_country: None,
+        local_socks: None,
+        local_http: None,
+    };
 }
 
 #[tauri::command]

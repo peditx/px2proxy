@@ -212,6 +212,12 @@ pub struct AetherOptions {
     /// ClientHellos to cloudflareclient.com — e.g. Iran's).
     #[serde(default)]
     pub fragment: Option<bool>,
+    /// Dial out through an existing local proxy (socks5://host:port or
+    /// http://host:port). For networks where the Cloudflare WARP API itself
+    /// is cut — registration and the tunnel then relay through this proxy.
+    /// Verified from Iran via a gateway SOCKS5 relay.
+    #[serde(default)]
+    pub upstream: Option<String>,
     /// Raw extra CLI flags, appended verbatim (whitespace-separated). The
     /// parity escape hatch for knobs without a dedicated field.
     #[serde(default)]

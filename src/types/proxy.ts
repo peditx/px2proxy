@@ -116,6 +116,9 @@ export interface AetherOptions {
   psiphon?: boolean;
   /** Fragment the TLS ClientHello (helps against SNI-based resets) */
   fragment?: boolean;
+  /** Dial via an existing local proxy (socks5://host:port) — for networks
+   *  where the Cloudflare WARP API itself is blocked (Iran) */
+  upstream?: string;
   /** Raw extra CLI flags, whitespace-separated, appended verbatim */
   extraArgs?: string;
 }
