@@ -11,7 +11,7 @@
 
 [English](README.md) | **فارسی**
 
-![PX2PROXY](sc/SC-en.jpg)
+![PX2PROXY](sc/SC-fa.jpg)
 </div>
 
 ---
