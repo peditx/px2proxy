@@ -724,7 +724,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     udpRecommended: true,
   },
 
-  // ===== LAUNCHERS (14) =====
+  // ===== LAUNCHERS (16) =====
   {
     id: 'steam',
     name: 'Steam',
@@ -808,8 +808,16 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     category: 'launchers',
     logoKey: 'xbox',
     brandColor: '#107C10',
-    executables: ['XboxPcApp.exe', 'GamingServices.exe'],
-    domains: ['xbox.com', 'xboxlive.com'],
+    executables: [
+      'XboxApp.exe',
+      'XboxPcApp.exe',
+      'GamingServices.exe',
+      'GameBar.exe',
+      'XboxGameBar.exe',
+      'XboxGameBarWidget.exe',
+    ],
+    domains: ['xbox.com', 'xboxlive.com', 'microsoft.com'],
+    iconSlug: 'xbox',
     udpRecommended: true,
   },
   {
@@ -876,6 +884,33 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     executables: ['PsPcSdkRuntimeManager.exe'],
     domains: ['playstation.com', 'sonyentertainmentnetwork.com'],
     iconSlug: 'playstation',
+    udpRecommended: false,
+  },
+  {
+    id: 'nvidia-app',
+    name: 'NVIDIA App',
+    category: 'launchers',
+    logoKey: 'nvidia',
+    brandColor: '#76B900',
+    executables: [
+      'NVIDIA App.exe',
+      'NVIDIA Web Helper.exe',
+      'NVIDIA Share.exe',
+      'NVIDIA GeForce Experience.exe',
+    ],
+    domains: ['nvidia.com', 'geforce.com'],
+    iconSlug: 'nvidia',
+    udpRecommended: false,
+  },
+  {
+    id: 'amd-software',
+    name: 'AMD Software: Adrenalin',
+    category: 'launchers',
+    logoKey: 'amd',
+    brandColor: '#ED1C24',
+    executables: ['RadeonSettings.exe', 'cnext.exe'],
+    domains: ['amd.com', 'radeon.com'],
+    iconSlug: 'amd',
     udpRecommended: false,
   },
 

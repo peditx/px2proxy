@@ -39,12 +39,34 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 
 fn split_fragment(uri: &str) -> (String, String) {
     match uri.split_once('#') {
-        Some((base, frag)) => (
-            base.to_string(),
-            b64_decode(frag).unwrap_or_else(|| frag.to_string()),
-        ),
+        Some((base, frag)) => (base.to_string(), percent_decode(frag)),
         None => (uri.to_string(), String::new()),
     }
+}
+
+/// Percent-decodes a share-link fragment (the node's display name). Fragments
+/// percent-encode spaces and UTF-8 (emoji flags, Persian text); `+` stays
+/// literal per RFC 3986. The previous code base64-decoded the fragment, which
+/// mangled ordinary names into garbage or left `%XX` escapes unreadable.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(byte) = u8::from_str_radix(
+                std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""),
+                16,
+            ) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn authority_host_port(rest: &str) -> Result<(String, u16, Option<String>, Option<String>)> {
@@ -552,4 +574,47 @@ pub fn parse_many(text: &str) -> Result<(Vec<ProxyNode>, u32)> {
         let _ = matched;
     }
     Ok((nodes, skipped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragment_names_are_percent_decoded() {
+        // Standard share-link fragment: URL-encoded emoji flag + space + text.
+        let uri = "vless://abc@1.2.3.4:443?security=tls#%F0%9F%87%A9%F0%9F%87%AA%20Germany%201";
+        let node = parse_uri(uri).unwrap().unwrap();
+        assert_eq!(node.name, "🇩🇪 Germany 1");
+    }
+
+    #[test]
+    fn persian_fragment_decodes() {
+        // "سرور آلمان" percent-encoded as UTF-8.
+        let uri = "trojan://pass@5.6.7.8:443?security=tls#%D8%B3%D8%B1%D9%88%D8%B1%20%D8%A2%D9%84%D9%85%D8%A7%D9%86";
+        let node = parse_uri(uri).unwrap().unwrap();
+        assert_eq!(node.name, "سرور آلمان");
+    }
+
+    #[test]
+    fn plain_fragment_is_untouched() {
+        // A plain ASCII name must survive unchanged (the old base64 path could
+        // mangle names that happened to be valid base64).
+        let uri = "vless://abc@1.2.3.4:443#My-Server";
+        let node = parse_uri(uri).unwrap().unwrap();
+        assert_eq!(node.name, "My-Server");
+    }
+
+    #[test]
+    fn base64_subscription_body_names_decode() {
+        // Whole subscription base64-wraps a URI list; names come from fragments.
+        let inner = "vless://abc@9.9.9.9:443?security=reality#%F0%9F%87%AB%F0%9F%87%B7 France";
+        let body = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(inner)
+        };
+        let (nodes, _) = parse_many(&body).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "🇫🇷 France");
+    }
 }

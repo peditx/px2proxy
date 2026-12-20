@@ -27,7 +27,7 @@ use crate::windivert::wd::{self, Address, Handle};
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +40,9 @@ use tokio::sync::mpsc;
 const PROXY_QUEUE: usize = 512;
 /// A UDP flow that stays quiet this long is torn down.
 const FLOW_IDLE: Duration = Duration::from_secs(180);
+/// Standard DNS port. UDP/53 queries of proxied programs are hijacked to a clean
+/// resolver through the tunnel (see [`WdEngine::hijack_dns`]).
+const DNS_PORT: u16 = 53;
 
 // ---------------------------------------------------------------------------
 // Rules
@@ -712,6 +715,11 @@ impl Shared {
         let Some(udp) = parse_udp(pkt) else {
             return false;
         };
+        // DNS hijack runs before the local-scope skip: the local router DNS is
+        // local scope, and poisoned answers for it must not reach proxied apps.
+        if udp.dst.port() == DNS_PORT && self.hijack_dns(udp.src, udp.dst, udp.payload, addr) {
+            return true;
+        }
         if is_local_scope(udp.dst.ip()) {
             return false;
         }
@@ -797,6 +805,103 @@ impl Shared {
                             false
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// DNS hijack: a proxied program's DNS query is relayed through the tunnel to
+    /// a clean resolver, and the answer is injected back as if it came from the
+    /// program's own DNS server. Without this, DNS poisoning on the local network
+    /// (which returns fake private IPs for blocked domains such as Discord) makes
+    /// the program unreachable even while the tunnel itself is up.
+    ///
+    /// Returns false when the packet must keep its normal path (not a proxied
+    /// program, IPv6, or the program is excluded/blocked).
+    fn hijack_dns(
+        &self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+        addr: &Address,
+    ) -> bool {
+        // The clean resolver is IPv4; IPv6 DNS keeps the normal path.
+        if !dst.ip().is_ipv4() {
+            return false;
+        }
+        let Some(pid) = self.procs.pid_for_port(UDP, src.port()) else {
+            return false;
+        };
+        if self.is_excluded(pid) {
+            return false;
+        }
+        let Some(name) = self.procs.name(pid) else {
+            return false;
+        };
+        if self.excluded_name(&name) {
+            return false;
+        }
+        let (kill_switch, action) = {
+            let rules = self.rules.read();
+            (rules.kill_switch, rules.decide(Some(&name), dst.ip(), true))
+        };
+        if action != Action::Proxy {
+            return false;
+        }
+        // Relay the query to a clean resolver through the tunnel. The flow task
+        // injects the answer back as coming from `dst` (the program's own DNS
+        // server), so the program accepts it.
+        let clean = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT);
+        let key = FlowKey { local: src, remote: dst };
+        let now = Instant::now();
+        let tx = {
+            let mut flows = self.flows.lock();
+            match flows.get_mut(&key) {
+                Some(f) => {
+                    f.last_active = now;
+                    f.tx.clone()
+                }
+                None => {
+                    let (tx, rx) = mpsc::channel(PROXY_QUEUE);
+                    self.rt.spawn(udp_flow_task(
+                        self.shared_arc(),
+                        key,
+                        self.socks_addr,
+                        name.clone(),
+                        rx,
+                    ));
+                    flows.insert(
+                        key,
+                        FlowState {
+                            if_idx: addr.if_idx(),
+                            sub_if_idx: addr.sub_if_idx(),
+                            tx: tx.clone(),
+                            last_active: now,
+                            exe: name.clone(),
+                        },
+                    );
+                    tx
+                }
+            }
+        };
+        match tx.try_send((clean, payload.to_vec())) {
+            Ok(()) => {
+                let n = payload.len() as u64;
+                self.proxied_up.fetch_add(n, Ordering::Relaxed);
+                self.count_traffic(&name, n, 0);
+                true
+            }
+            Err(e) => {
+                if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                    self.flows.lock().remove(&key);
+                }
+                self.queue_drops.fetch_add(1, Ordering::Relaxed);
+                if kill_switch {
+                    self.blocked_packets.fetch_add(1, Ordering::Relaxed);
+                    true
+                } else {
+                    self.direct_packets.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
             }
         }
@@ -994,6 +1099,14 @@ async fn udp_flow_task(
                         Err(_) => break,
                     };
                     let Ok((from, payload)) = socks::decode(&buf[..n]) else { continue };
+                    // DNS hijack: the program queried its own DNS server, so the
+                    // clean answer must appear to come from that server, not from
+                    // the upstream resolver the query was relayed to.
+                    let from = if key.remote.port() == DNS_PORT {
+                        key.remote
+                    } else {
+                        from
+                    };
                     shared.inject_udp(&key, from, payload, &exe);
                 }
                 r = ctrl.read(&mut ctrl_buf) => {

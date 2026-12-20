@@ -577,13 +577,35 @@ export default function App() {
 
   const handleSelectNode = useCallback(
     async (id: string) => {
+      if (busy) return;
+      const changed = id !== activeNodeId;
+      const wasConnected = status.status === 'connected';
+      setBusy(true);
       try {
         applyFull(await api.setActiveNode(id));
+        // Switching the profile while the tunnel is up has to restart it, or the
+        // traffic keeps flowing through the old node's config.
+        if (changed && wasConnected) {
+          setStatus(await api.connect(id));
+          if (settings.healthCheckEnabled) void handleRunHealthCheck();
+        }
       } catch (e) {
         showWindowHint(String(e));
+        void reload();
+      } finally {
+        setBusy(false);
       }
     },
-    [applyFull, showWindowHint],
+    [
+      activeNodeId,
+      applyFull,
+      busy,
+      handleRunHealthCheck,
+      reload,
+      settings.healthCheckEnabled,
+      showWindowHint,
+      status.status,
+    ],
   );
 
   const handleDeleteNode = useCallback(
@@ -648,8 +670,10 @@ export default function App() {
   return (
     <IconCacheContext.Provider value={iconCacheValue}>
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
-      {/* Windows 11 Gaming Title Bar */}
+      {/* Windows 11 Gaming Title Bar — kept LTR so the logo and the window
+          controls never mirror when the app switches to Persian/RTL. */}
       <header
+        dir="ltr"
         className="flex h-9 shrink-0 select-none items-center justify-between border-b border-[#1C2432] bg-[#0B0E14] ps-3.5"
         data-tauri-drag-region
       >
@@ -673,10 +697,15 @@ export default function App() {
           <span className="hidden sm:inline font-mono text-[10px] text-[#6C7787]">
             {settings.coreEngine} · {settings.tunMode}
           </span>
-          {settings.runAsAdmin && (
+          {admin ? (
             <span className="hidden md:inline-flex items-center gap-1 font-mono text-[10px] text-[#A3E635]/90">
               <Shield className="h-3 w-3" />
               ADMIN
+            </span>
+          ) : (
+            <span className="hidden md:inline-flex items-center gap-1 font-mono text-[10px] text-[#6C7787]">
+              <Shield className="h-3 w-3" />
+              USER
             </span>
           )}
         </div>
