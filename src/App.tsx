@@ -426,6 +426,18 @@ export default function App() {
     void refreshIcons(false);
   }, [allServices, refreshIcons]);
 
+  // Push the full catalog (built-in + custom services) to the per-app engine.
+  // The engine builds its exe→service rule set by walking THIS catalog; with an
+  // empty catalog `build_rule_set` matches nothing and every app falls through
+  // to the Split-mode default (Direct) — so the routed apps in `app_rules`
+  // would silently never tunnel. Re-pushes whenever the catalog changes (e.g.
+  // after a scan adds custom services); `set_catalog` also refreshes the live
+  // engine rules, so this is safe before and after Connect.
+  useEffect(() => {
+    if (allServices.length === 0) return;
+    void api.setCatalog(allServices).catch(() => undefined);
+  }, [allServices]);
+
   const handleToggleUdp = useCallback(
     async (id: string) => {
       const cur = appRules[id];
