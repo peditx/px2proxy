@@ -224,24 +224,89 @@ pub async fn start_core(
     let (config_path, cmd_args, wait_secs): (PathBuf, Vec<String>, u64) =
         if engine == CoreEngine::Aether {
             let identity = cfg_dir.join("aether.toml");
-            (
-                identity.clone(),
-                vec![
-                    // Explicit protocol/scan/IP flags: without them Aether
-                    // asks interactive questions on first run, which hangs a
-                    // GUI-spawned child. These three = "nothing asked".
-                    "--masque".into(),
-                    "--balanced".into(),
-                    "-4".into(),
-                    "--bind".into(),
-                    format!("127.0.0.1:{socks_port}"),
-                    "--http-proxy".into(),
-                    format!("127.0.0.1:{http_port}"),
-                    "--config".into(),
-                    identity.to_string_lossy().to_string(),
-                ],
-                60,
-            )
+            let a = node.aether.clone().unwrap_or_default();
+            fn nonempty(s: &Option<String>) -> Option<&str> {
+                s.as_deref().map(str::trim).filter(|t| !t.is_empty())
+            }
+            // Explicit protocol/scan flags: without them Aether asks
+            // interactive questions on first run, which hangs a GUI-spawned
+            // child. Every knob below maps 1:1 to a verified Aether CLI flag.
+            let mut args: Vec<String> = vec![
+                match a.protocol.as_deref() {
+                    Some("wg") => "--wg",
+                    Some("gool") => "--gool",
+                    Some("mim") => "--mim",
+                    _ => "--masque",
+                }
+                .into(),
+            ];
+            // --handshake-via is not compatible with --h2 or -6/--ip v6, so a
+            // set helper forces HTTP/3 and leaves the IP family at default.
+            // --h2 is a MASQUE-transport flag only — never sent for wg/gool/mim.
+            let via = nonempty(&a.handshake_via);
+            let is_masque = !matches!(a.protocol.as_deref(), Some("wg") | Some("gool") | Some("mim"));
+            if via.is_some() {
+                args.push("--h3".into());
+            } else if is_masque && a.transport.as_deref() == Some("h2") {
+                args.push("--h2".into());
+            }
+            args.push("--scan".into());
+            args.push(a.scan.clone().unwrap_or_else(|| "balanced".into()));
+            if via.is_none() {
+                args.push("--ip".into());
+                args.push(a.ip.clone().unwrap_or_else(|| "v4".into()));
+            }
+            if let Some(p) = nonempty(&a.peer) {
+                args.push("--peer".into());
+                args.push(p.into());
+            }
+            // Obfuscation: only passed when explicitly chosen, so Aether's own
+            // per-protocol default (firewall for MASQUE, balanced for WG/gool)
+            // applies otherwise.
+            if let Some(n) = nonempty(&a.noize).filter(|n| *n != "auto") {
+                args.push("--noize".into());
+                args.push(n.into());
+            }
+            // HTTP/3 handshake prefix (networks that cut plain UDP flows).
+            if let Some(o) = nonempty(&a.opener).filter(|o| *o != "auto") {
+                args.push("--opener".into());
+                args.push(o.into());
+            }
+            // Exit-country filter (e.g. "DE,SE" allow-only, or "!IR,RU" block).
+            if let Some(e) = nonempty(&a.exit_loc) {
+                args.push("--exit-loc".into());
+                args.push(e.into());
+            }
+            if let Some(v) = via {
+                args.push("--handshake-via".into());
+                args.push(v.into());
+            }
+            if let Some(r) = nonempty(&a.route_direct) {
+                args.push("--route-direct".into());
+                args.push(r.into());
+            }
+            if a.tor == Some(true) {
+                args.push("--tor".into());
+            }
+            if a.psiphon == Some(true) {
+                args.push("--psiphon".into());
+            }
+            if a.fragment == Some(true) {
+                args.push("--fragment".into());
+            }
+            // Raw escape hatch for parity with anything the curated fields
+            // don't cover. Appended BEFORE the app-owned flags below, so
+            // --bind/--http-proxy/--config always win even if repeated here.
+            if let Some(extra) = nonempty(&a.extra_args) {
+                args.extend(extra.split_whitespace().map(str::to_string));
+            }
+            args.push("--bind".into());
+            args.push(format!("127.0.0.1:{socks_port}"));
+            args.push("--http-proxy".into());
+            args.push(format!("127.0.0.1:{http_port}"));
+            args.push("--config".into());
+            args.push(identity.to_string_lossy().to_string());
+            (identity, args, 60)
         } else {
             // WinDivert mode does the interception itself; the core is a plain
             // upstream proxy there. Only Wintun mode gives the core a TUN.

@@ -163,6 +163,61 @@ pub struct ManualProtocolFields {
     pub raw: Option<String>,
 }
 
+/// Aether is a standalone Cloudflare WARP client — it has no server host/port,
+/// so its "protocol fields" are the tunnel knobs Aether actually exposes. Every
+/// value maps 1:1 to a verified Aether CLI flag (see `engine::start_core`).
+/// All optional: `None` means "use Aether's own default for this knob".
+/// `extra_args` is the raw escape hatch — anything not covered by a field above
+/// can still be passed verbatim, which is what makes this full Aether parity.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AetherOptions {
+    /// Transport: masque (default) | wg | gool | mim.
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// MASQUE transport: h3 (QUIC/UDP, default) | h2 (TCP — when QUIC is cut).
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// Gateway scan depth: turbo | balanced | thorough | verified | ironclad.
+    #[serde(default)]
+    pub scan: Option<String>,
+    /// Force a specific gateway `ip:port` (skips scanning) — manual node pick.
+    #[serde(default)]
+    pub peer: Option<String>,
+    /// Obfuscation profile: off | light | firewall | balanced | gfw | aggressive.
+    #[serde(default)]
+    pub noize: Option<String>,
+    /// Bytes prepended to every HTTP/3 handshake (for networks that cut UDP).
+    #[serde(default)]
+    pub opener: Option<String>,
+    /// IP family: v4 (default) | v6 | both.
+    #[serde(default)]
+    pub ip: Option<String>,
+    /// Exit-country filter, e.g. "DE,SE" (allow only) or "!IR,RU" (block).
+    #[serde(default)]
+    pub exit_loc: Option<String>,
+    /// HTTP/3 handshake via a helper abroad (CC like "DE", or a socks5:// URL).
+    #[serde(default)]
+    pub handshake_via: Option<String>,
+    /// Destinations to bypass the tunnel (comma list).
+    #[serde(default)]
+    pub route_direct: Option<String>,
+    /// Carry Tor inside the tunnel.
+    #[serde(default)]
+    pub tor: Option<bool>,
+    /// Carry Psiphon inside the tunnel.
+    #[serde(default)]
+    pub psiphon: Option<bool>,
+    /// Fragment the TLS ClientHello (helps where the firewall resets
+    /// ClientHellos to cloudflareclient.com — e.g. Iran's).
+    #[serde(default)]
+    pub fragment: Option<bool>,
+    /// Raw extra CLI flags, appended verbatim (whitespace-separated). The
+    /// parity escape hatch for knobs without a dedicated field.
+    #[serde(default)]
+    pub extra_args: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyNode {
@@ -191,6 +246,9 @@ pub struct ProxyNode {
     pub manual_fields: Option<ManualProtocolFields>,
     #[serde(default)]
     pub is_custom: bool,
+    /// Aether tunnel options; only meaningful when `core == Aether`.
+    #[serde(default)]
+    pub aether: Option<AetherOptions>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,6 +10,11 @@ use anyhow::Result;
 /// - vmess over ws, vless over ws or reality → xray (per field experience)
 /// - everything else → the user's chosen engine, defaulting to sing-box
 pub fn engine_for_node(node: &ProxyNode) -> CoreEngine {
+    // Aether is a standalone WARP client: it ignores protocol/host entirely,
+    // so when the node explicitly selects it, that always wins.
+    if node.core == CoreEngine::Aether {
+        return CoreEngine::Aether;
+    }
     let f = node.manual_fields.as_ref();
     let transport_ws = matches!(
         f.and_then(|f| f.transport),

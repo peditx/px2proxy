@@ -321,6 +321,7 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         raw_config: Some(ob.to_string()),
         manual_fields: Some(fields),
         is_custom: false,
+        aether: None,
     })
 }
 

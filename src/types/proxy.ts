@@ -85,6 +85,41 @@ export interface ManualProtocolFields {
   udpAssociate?: boolean;
 }
 
+/** Aether tunnel knobs — each maps 1:1 to a verified Aether CLI flag.
+ *  Only meaningful when a node's `core` is `aether`. Undefined/empty = use
+ *  Aether's own default for that knob. `extraArgs` is the raw escape hatch
+ *  for anything without a dedicated field (full parity). */
+export interface AetherOptions {
+  /** masque (default) | wg | gool | mim */
+  protocol?: 'masque' | 'wg' | 'gool' | 'mim';
+  /** MASQUE transport: h3 (QUIC/UDP, default) | h2 (TCP — when QUIC is cut) */
+  transport?: 'h3' | 'h2';
+  /** turbo | balanced | thorough | verified | ironclad */
+  scan?: 'turbo' | 'balanced' | 'thorough' | 'verified' | 'ironclad';
+  /** Force a specific gateway ip:port (skips scanning) */
+  peer?: string;
+  /** off | light | firewall | balanced | gfw | aggressive — 'auto' = Aether default */
+  noize?: 'auto' | 'off' | 'light' | 'firewall' | 'balanced' | 'gfw' | 'aggressive';
+  /** HTTP/3 handshake prefix: auto (default) | stun | quic-v2 | off */
+  opener?: 'auto' | 'stun' | 'quic-v2' | 'off';
+  /** v4 (default) | v6 | both — ignored when handshakeVia is set */
+  ip?: 'v4' | 'v6' | 'both';
+  /** Exit-country filter, e.g. "DE,SE" (allow only) or "!IR,RU" (block). Empty = off. */
+  exitLoc?: string;
+  /** HTTP/3 handshake via helper abroad: CC like "DE", or socks5:// URL */
+  handshakeVia?: string;
+  /** Destinations bypassing the tunnel (comma list) */
+  routeDirect?: string;
+  /** Carry Tor inside the tunnel */
+  tor?: boolean;
+  /** Carry Psiphon inside the tunnel */
+  psiphon?: boolean;
+  /** Fragment the TLS ClientHello (helps against SNI-based resets) */
+  fragment?: boolean;
+  /** Raw extra CLI flags, whitespace-separated, appended verbatim */
+  extraArgs?: string;
+}
+
 export interface ProxyNode {
   id: string;
   name: string;
@@ -105,6 +140,7 @@ export interface ProxyNode {
   rawConfig?: string;
   manualFields?: ManualProtocolFields;
   isCustom?: boolean;
+  aether?: AetherOptions;
 }
 
 export interface SubscriptionSource {

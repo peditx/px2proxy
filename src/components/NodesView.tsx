@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
-import type { CoreEngine, ProxyNode, SubscriptionSource } from '../types/proxy';
+import { Activity, Cloud, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
+import type { AetherOptions, CoreEngine, ProxyNode, SubscriptionSource } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ImportProfileModal } from './ImportProfileModal';
 import { parseProxyUri } from '../data/nodes';
 import { api } from '../api';
 
-const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'hysteria2'];
+const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'hysteria2', 'aether'];
 
 const WORLD_MAP_SRC = '/src/assets/images/px2proxy_world_map_1797655410832.jpg';
 
@@ -39,6 +39,275 @@ const NODE_REGIONS: Array<ProxyNode['region']> = [
   'North America',
 ];
 
+// Aether tunnel options — labels are human-readable; the values map 1:1 to
+// verified Aether CLI flags (see the backend `engine::start_core`).
+const AETHER_PROTOCOLS: Array<{ value: NonNullable<AetherOptions['protocol']>; label: string }> = [
+  { value: 'masque', label: 'MASQUE (QUIC/HTTP3) — default' },
+  { value: 'wg', label: 'WireGuard — classic WARP' },
+  { value: 'gool', label: 'Gool — WARP-in-WARP (strict networks)' },
+  { value: 'mim', label: 'MIM — MASQUE-in-MASQUE' },
+];
+const AETHER_TRANSPORTS: Array<{ value: NonNullable<AetherOptions['transport']>; label: string }> = [
+  { value: 'h3', label: 'HTTP/3 (QUIC/UDP) — default' },
+  { value: 'h2', label: 'HTTP/2 (TCP) — when QUIC is cut' },
+];
+const AETHER_SCANS: Array<{ value: NonNullable<AetherOptions['scan']>; label: string }> = [
+  { value: 'turbo', label: 'Turbo — first gateway that answers' },
+  { value: 'balanced', label: 'Balanced — default' },
+  { value: 'thorough', label: 'Thorough — sweeps whole ranges' },
+  { value: 'verified', label: 'Verified — only measured edges' },
+  { value: 'ironclad', label: 'Ironclad — real tunnel per candidate' },
+];
+const AETHER_OPENERS: Array<{ value: NonNullable<AetherOptions['opener']>; label: string }> = [
+  { value: 'auto', label: 'Auto — STUN + QUIC v2 (default)' },
+  { value: 'stun', label: 'STUN request first' },
+  { value: 'quic-v2', label: 'QUIC v2 packet first' },
+  { value: 'off', label: 'Off — plain handshake' },
+];
+const AETHER_NOIZES: Array<{ value: NonNullable<AetherOptions['noize']>; label: string }> = [
+  { value: 'auto', label: 'Auto — per-protocol default' },
+  { value: 'off', label: 'Off' },
+  { value: 'light', label: 'Light' },
+  { value: 'firewall', label: 'Firewall' },
+  { value: 'balanced', label: 'Balanced' },
+  { value: 'gfw', label: 'GFW — for heavy filtering' },
+  { value: 'aggressive', label: 'Aggressive' },
+];
+const AETHER_IPS: Array<{ value: NonNullable<AetherOptions['ip']>; label: string }> = [
+  { value: 'v4', label: 'IPv4 — default' },
+  { value: 'v6', label: 'IPv6' },
+  { value: 'both', label: 'Both' },
+];
+
+const DEFAULT_AETHER: AetherOptions = {
+  protocol: 'masque',
+  scan: 'balanced',
+  noize: 'auto',
+  opener: 'auto',
+  ip: 'v4',
+  exitLoc: '',
+};
+
+const aeSel =
+  'mt-1 h-9 w-full rounded-md border border-[#242E3F] bg-[#07090D] px-2 text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none';
+const aeInput =
+  'mt-1 h-9 w-full rounded-md border border-[#242E3F] bg-[#07090D] px-2 font-mono text-xs text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none';
+const aeLbl = 'block text-[11px] text-[#9BA6B6]';
+
+function AetherSelect<T extends string>({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: T;
+  options: Array<{ value: T; label: string }>;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div>
+      <label className={aeLbl}>{label}</label>
+      <select className={aeSel} value={value} onChange={(e) => onChange(e.target.value as T)}>
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>{o.label}</option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function AetherText({
+  label,
+  value,
+  placeholder,
+  hint,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  placeholder?: string;
+  hint?: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div>
+      <label className={aeLbl}>{label}</label>
+      <input
+        dir="ltr"
+        className={aeInput}
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      {hint && <p className="mt-1 text-[10px] text-[#5B677B]">{hint}</p>}
+    </div>
+  );
+}
+
+function AetherCheck({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string;
+  hint?: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <label className="flex cursor-pointer items-start gap-2 rounded-md border border-[#242E3F] bg-[#07090D] px-2.5 py-2 hover:border-[#334155]">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+        className="mt-0.5 h-3.5 w-3.5 accent-[#A3E635]"
+      />
+      <span>
+        <span className="block text-[11px] text-[#F1F5F9]">{label}</span>
+        {hint && <span className="mt-0.5 block text-[10px] text-[#5B677B]">{hint}</span>}
+      </span>
+    </label>
+  );
+}
+
+function AetherSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="col-span-2">
+      <div className="mb-2 border-b border-[#212A39] pb-1 font-display text-[10px] font-bold uppercase tracking-wider text-[#6C7787]">
+        {title}
+      </div>
+      <div className="grid grid-cols-2 gap-3">{children}</div>
+    </div>
+  );
+}
+
+/** The full Aether settings panel — complete parity with the Aether client,
+ *  shared by the add flow and the node editor. */
+const AetherFields: React.FC<{
+  value: AetherOptions;
+  onChange: (patch: Partial<AetherOptions>) => void;
+}> = ({ value, onChange }) => {
+  const viaSet = Boolean(value.handshakeVia?.trim());
+  return (
+    <div className="grid grid-cols-2 gap-3">
+      <AetherSection title="Connection">
+        <AetherSelect
+          label="Protocol"
+          value={value.protocol ?? 'masque'}
+          options={AETHER_PROTOCOLS}
+          onChange={(v) => onChange({ protocol: v })}
+        />
+        <AetherSelect
+          label="MASQUE transport"
+          value={value.transport ?? 'h3'}
+          options={AETHER_TRANSPORTS}
+          onChange={(v) => onChange({ transport: v })}
+        />
+        <AetherSelect
+          label="Gateway scan"
+          value={value.scan ?? 'balanced'}
+          options={AETHER_SCANS}
+          onChange={(v) => onChange({ scan: v })}
+        />
+        <AetherText
+          label="Force gateway (optional)"
+          placeholder="162.159.192.1:443"
+          hint="ip:port of a known WARP edge — skips scanning"
+          value={value.peer ?? ''}
+          onChange={(v) => onChange({ peer: v })}
+        />
+        <AetherSelect
+          label="IP version"
+          value={value.ip ?? 'v4'}
+          options={AETHER_IPS}
+          onChange={(v) => onChange({ ip: v })}
+        />
+      </AetherSection>
+
+      <AetherSection title="Censorship evasion">
+        <AetherSelect
+          label="Obfuscation"
+          value={value.noize ?? 'auto'}
+          options={AETHER_NOIZES}
+          onChange={(v) => onChange({ noize: v })}
+        />
+        <AetherSelect
+          label="Handshake prefix"
+          value={value.opener ?? 'auto'}
+          options={AETHER_OPENERS}
+          onChange={(v) => onChange({ opener: v })}
+        />
+        <AetherCheck
+          label="Fragment ClientHello"
+          hint="Splits the TLS hello — helps where firewalls reset cloudflareclient.com SNI (Iran)"
+          checked={value.fragment === true}
+          onChange={(v) => onChange({ fragment: v })}
+        />
+        <AetherText
+          label="Handshake via (optional)"
+          placeholder="DE  —  or  socks5://user:pass@host:port"
+          hint="H3 handshake through a helper abroad, then full-speed direct. Forces HTTP/3; ignores IP version."
+          value={value.handshakeVia ?? ''}
+          onChange={(v) => onChange({ handshakeVia: v })}
+        />
+      </AetherSection>
+
+      <AetherSection title="Routing">
+        <AetherText
+          label="Exit country filter"
+          placeholder="DE,SE  —  or  !IR,RU to block"
+          hint="List countries to allow only those, or prefix with ! to block them. Empty = no filter."
+          value={value.exitLoc ?? ''}
+          onChange={(v) => onChange({ exitLoc: v })}
+        />
+        <AetherText
+          label="Bypass tunnel (optional)"
+          placeholder="example.com, 10.0.0.0/8"
+          hint="Destinations that go out directly, skipping WARP."
+          value={value.routeDirect ?? ''}
+          onChange={(v) => onChange({ routeDirect: v })}
+        />
+      </AetherSection>
+
+      <AetherSection title="Extra layers">
+        <AetherCheck
+          label="Tor inside the tunnel"
+          hint="aether → WARP → tor → internet; tor proxy served locally on 127.0.0.1:1820"
+          checked={value.tor === true}
+          onChange={(v) => onChange({ tor: v })}
+        />
+        <AetherCheck
+          label="Psiphon inside the tunnel"
+          hint="aether → WARP → psiphon → internet"
+          checked={value.psiphon === true}
+          onChange={(v) => onChange({ psiphon: v })}
+        />
+      </AetherSection>
+
+      <AetherSection title="Advanced">
+        <div className="col-span-2">
+          <AetherText
+            label="Extra arguments"
+            placeholder="--dns 1.1.1.1 --reconnect-secs 5"
+            hint="Raw Aether CLI flags, appended verbatim — anything not covered above. App-managed flags (bind/config) always win."
+            value={value.extraArgs ?? ''}
+            onChange={(v) => onChange({ extraArgs: v })}
+          />
+        </div>
+      </AetherSection>
+
+      {viaSet && (
+        <p className="col-span-2 -mt-1 text-[10px] text-[#A3E635]">
+          Handshake via is set: HTTP/3 is forced and the IP version choice is ignored — Aether
+          rejects the two together.
+        </p>
+      )}
+    </div>
+  );
+};
+
 /** Edit an existing profile: name/host/port/region/core, optionally re-import
  *  credentials from a fresh share link. Persists via the backend save_node upsert. */
 const EditNodeModal: React.FC<{
@@ -51,6 +320,7 @@ const EditNodeModal: React.FC<{
   const [port, setPort] = useState(node.port);
   const [region, setRegion] = useState<ProxyNode['region']>(node.region);
   const [core, setCore] = useState<CoreEngine>(node.core);
+  const [aether, setAether] = useState<AetherOptions>(node.aether ?? DEFAULT_AETHER);
   const [link, setLink] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -59,7 +329,8 @@ const EditNodeModal: React.FC<{
     'mt-1 h-9 w-full rounded-md border border-[#242E3F] bg-[#07090D] px-3 text-xs text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none';
 
   const handleSave = async () => {
-    if (!host.trim()) {
+    // Aether has no server host — only the protocol-based engines need one.
+    if (core !== 'aether' && !host.trim()) {
       setError('Server host is required.');
       return;
     }
@@ -69,10 +340,11 @@ const EditNodeModal: React.FC<{
       let updated: ProxyNode = {
         ...node,
         name: name.trim() || node.name,
-        host: host.trim(),
-        port: Number(port) || node.port,
+        host: core === 'aether' ? '' : host.trim(),
+        port: core === 'aether' ? 0 : Number(port) || node.port,
         region,
         core,
+        aether: core === 'aether' ? aether : node.aether,
       };
       if (link.trim()) {
         const parsed = parseProxyUri(link.trim());
@@ -129,18 +401,16 @@ const EditNodeModal: React.FC<{
               <input value={name} onChange={(e) => setName(e.target.value)} className={inputCls} />
             </div>
             <div>
-              <label className="text-[11px] text-[#9BA6B6]">Host / IP</label>
-              <input dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} className={`${inputCls} font-mono`} />
-            </div>
-            <div>
-              <label className="text-[11px] text-[#9BA6B6]">Port</label>
-              <input
-                dir="ltr"
-                type="number"
-                value={port}
-                onChange={(e) => setPort(Number(e.target.value) || 0)}
-                className={`${inputCls} font-mono tnum`}
-              />
+              <label className="text-[11px] text-[#9BA6B6]">Core Engine</label>
+              <select
+                value={core}
+                onChange={(e) => setCore(e.target.value as CoreEngine)}
+                className={inputCls}
+              >
+                {CORE_CHOICES.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="text-[11px] text-[#9BA6B6]">Region</label>
@@ -154,35 +424,48 @@ const EditNodeModal: React.FC<{
                 ))}
               </select>
             </div>
-            <div>
-              <label className="text-[11px] text-[#9BA6B6]">Core Engine</label>
-              <select
-                value={core}
-                onChange={(e) => setCore(e.target.value as CoreEngine)}
-                className={inputCls}
-              >
-                {CORE_CHOICES.map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
-            </div>
+            {core !== 'aether' && (
+              <>
+                <div>
+                  <label className="text-[11px] text-[#9BA6B6]">Host / IP</label>
+                  <input dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} className={`${inputCls} font-mono`} />
+                </div>
+                <div>
+                  <label className="text-[11px] text-[#9BA6B6]">Port</label>
+                  <input
+                    dir="ltr"
+                    type="number"
+                    value={port}
+                    onChange={(e) => setPort(Number(e.target.value) || 0)}
+                    className={`${inputCls} font-mono tnum`}
+                  />
+                </div>
+              </>
+            )}
           </div>
-          <div>
-            <label className="text-[11px] text-[#9BA6B6]">
-              Replace credentials from a share link (optional)
-            </label>
-            <textarea
-              dir="ltr"
-              rows={2}
-              value={link}
-              onChange={(e) => setLink(e.target.value)}
-              placeholder="vless://uuid@host:port?...#name  — updates protocol/host/port/credentials"
-              className="mt-1 w-full rounded-md border border-[#242E3F] bg-[#07090D] p-3 font-mono text-[11px] text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none"
+          {core === 'aether' ? (
+            <AetherFields
+              value={aether}
+              onChange={(patch) => setAether((a) => ({ ...a, ...patch }))}
             />
-            <p className="mt-1 text-[10px] text-[#6C7787]">
-              Leave empty to keep the current protocol &amp; credentials; only the fields above change.
-            </p>
-          </div>
+          ) : (
+            <div>
+              <label className="text-[11px] text-[#9BA6B6]">
+                Replace credentials from a share link (optional)
+              </label>
+              <textarea
+                dir="ltr"
+                rows={2}
+                value={link}
+                onChange={(e) => setLink(e.target.value)}
+                placeholder="vless://uuid@host:port?...#name  — updates protocol/host/port/credentials"
+                className="mt-1 w-full rounded-md border border-[#242E3F] bg-[#07090D] p-3 font-mono text-[11px] text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none"
+              />
+              <p className="mt-1 text-[10px] text-[#6C7787]">
+                Leave empty to keep the current protocol &amp; credentials; only the fields above change.
+              </p>
+            </div>
+          )}
         </div>
         <div className="flex justify-end gap-2 border-t border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
           <button
@@ -206,6 +489,115 @@ const EditNodeModal: React.FC<{
   );
 };
 
+/** Explicit, opt-in creation of a Cloudflare WARP (Aether) node. Aether is a
+ *  standalone client — no server to fill in — so this is a self-contained form
+ *  with just a name and the full tunnel-option panel. */
+const AetherModal: React.FC<{
+  onClose: () => void;
+  onSaved: (node: ProxyNode) => void;
+}> = ({ onClose, onSaved }) => {
+  const [name, setName] = useState('');
+  const [aether, setAether] = useState<AetherOptions>(DEFAULT_AETHER);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const inputCls =
+    'mt-1 h-9 w-full rounded-md border border-[#242E3F] bg-[#07090D] px-3 text-xs text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none';
+
+  const handleAdd = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const node: ProxyNode = {
+        id: `aether-${Date.now()}`,
+        name: name.trim() || 'Cloudflare WARP (Aether)',
+        country: 'Cloudflare',
+        city: 'WARP',
+        region: 'Other',
+        // Placeholder protocol — the backend resolves the engine from `core`,
+        // and Aether ignores host/port entirely.
+        protocol: 'VLESS',
+        core: 'aether',
+        host: '',
+        port: 0,
+        latencyMs: 0,
+        lossPercent: 0,
+        loadPercent: 0,
+        gamingReady: true,
+        source: 'manual',
+        aether,
+      };
+      await api.saveNode(node);
+      onSaved(node);
+      onClose();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+      <div className="chamfer-card panel-ridge flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
+        <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
+          <h2 className="flex items-center gap-2 font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
+            <Cloud className="h-4 w-4 text-[#A3E635]" />
+            Add WARP (Aether)
+          </h2>
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded-md p-1.5 text-[#8B97AA] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
+          >
+            ✕
+          </button>
+        </div>
+        <div className="flex-1 space-y-3.5 overflow-y-auto p-5">
+          {error && (
+            <div className="rounded-md border border-[#EF4444]/40 bg-[#EF4444]/10 px-3 py-2 text-xs text-[#FCA5A5]">
+              {error}
+            </div>
+          )}
+          <p className="text-[11px] leading-relaxed text-[#9BA6B6]">
+            Cloudflare WARP needs no server: Aether registers an identity and tunnels your
+            traffic. Pick the profile that fits your network, or keep the defaults. You can add
+            as many WARP nodes as you like with different profiles.
+          </p>
+          <div>
+            <label className="block text-[11px] text-[#9BA6B6]">
+              Profile name <span className="text-[#5B677B]">(optional)</span>
+            </label>
+            <input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className={inputCls}
+              placeholder="Cloudflare WARP (Aether)"
+            />
+          </div>
+          <AetherFields value={aether} onChange={(patch) => setAether((a) => ({ ...a, ...patch }))} />
+        </div>
+        <div className="flex justify-end gap-2 border-t border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 rounded-md border border-[#242E3F] px-4 text-xs text-[#9BA6B6] hover:text-[#F1F5F9]"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleAdd()}
+            className="chamfer-sm h-9 bg-[#A3E635] px-5 font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264] disabled:opacity-40"
+          >
+            {busy ? 'Adding…' : 'Add WARP node'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const NodesView: React.FC<NodesViewProps> = ({
   t,
   nodes,
@@ -221,6 +613,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
 }) => {
   const [regionFilter, setRegionFilter] = useState<'All' | ProxyNode['region']>('All');
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showAetherModal, setShowAetherModal] = useState(false);
   const [editingNode, setEditingNode] = useState<ProxyNode | null>(null);
 
   const visibleNodes = useMemo(
@@ -249,6 +642,14 @@ export const NodesView: React.FC<NodesViewProps> = ({
           >
             <Activity className="h-3.5 w-3.5 text-[#A3E635]" />
             <span>{isProbing ? t.profiles.probing : t.profiles.probeLatency}</span>
+          </button>
+          <button
+            onClick={() => setShowAetherModal(true)}
+            title="Add a Cloudflare WARP node (Aether) — no server needed"
+            className="inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#242E3F] bg-[#0E131B] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#A3E635] disabled:opacity-60"
+          >
+            <Cloud className="h-3.5 w-3.5 text-[#A3E635]" />
+            <span>WARP (Aether)</span>
           </button>
           <button
             onClick={() => setShowImportModal(true)}
@@ -377,12 +778,14 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       {node.name}
                     </div>
                     <div className="mt-0.5 font-mono text-[10px] text-[#6C7787]">
-                      {node.host}:{node.port}
+                      {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
                       {node.gamingReady ? ` · ${t.profiles.gamingReady}` : ''}
                     </div>
                   </td>
                   <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1]">
-                    {node.protocol} · {node.core}
+                    {node.core === 'aether'
+                      ? `WARP · ${node.aether?.protocol ?? 'masque'}`
+                      : `${node.protocol} · ${node.core}`}
                   </td>
                   <td className="px-4 py-3 font-mono text-[10px] uppercase text-[#8B97AA]">
                     {node.source || 'preset'}
@@ -427,6 +830,37 @@ export const NodesView: React.FC<NodesViewProps> = ({
                 </tr>
               );
             })}
+            {visibleNodes.length === 0 && (
+              <tr>
+                <td colSpan={6} className="px-4 py-12 text-center">
+                  <div className="flex flex-col items-center gap-3">
+                    <p className="max-w-md text-xs leading-relaxed text-[#8B97AA]">
+                      {nodes.length === 0
+                        ? 'No profiles yet. Add a Cloudflare WARP node — no server needed — or import your own server configs.'
+                        : 'No profiles match the current filter.'}
+                    </p>
+                    {nodes.length === 0 && (
+                      <div className="flex flex-wrap justify-center gap-2">
+                        <button
+                          onClick={() => setShowAetherModal(true)}
+                          className="chamfer-sm inline-flex h-8.5 items-center gap-1.5 bg-[#A3E635] px-4 font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
+                        >
+                          <Cloud className="h-3.5 w-3.5" />
+                          Add WARP (Aether)
+                        </button>
+                        <button
+                          onClick={() => setShowImportModal(true)}
+                          className="inline-flex h-8.5 items-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#334155]"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Import / Subscribe
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -435,6 +869,13 @@ export const NodesView: React.FC<NodesViewProps> = ({
         <ImportProfileModal
           onClose={() => setShowImportModal(false)}
           onImportNodes={onImportNodes}
+        />
+      )}
+
+      {showAetherModal && (
+        <AetherModal
+          onClose={() => setShowAetherModal(false)}
+          onSaved={(node) => onImportNodes([node])}
         />
       )}
 

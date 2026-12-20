@@ -29,7 +29,6 @@ import type {
   ViewTab,
 } from './types/proxy';
 import { DEFAULT_SERVICES } from './data/services';
-import { AETHER_NODE } from './data/nodes';
 import { TRANSLATIONS } from './data/i18n';
 import { api, type ConnStatusPayload, type FullState, type WdStats } from './api';
 import { OverviewView } from './components/OverviewView';
@@ -735,7 +734,7 @@ export default function App() {
                 {activeNode.name}
               </div>
               <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#6C7787]">
-                <span>{activeNode.protocol}</span>
+                <span>{activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}</span>
                 <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
               </div>
             </div>

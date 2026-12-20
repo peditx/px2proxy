@@ -178,6 +178,7 @@ fn make_node(
         raw_config: None,
         manual_fields: Some(fields),
         is_custom: false,
+        aether: None,
     }
 }
 

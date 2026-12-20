@@ -11,31 +11,6 @@ import type {
 
 export const DEFAULT_SUBSCRIPTIONS: SubscriptionSource[] = [];
 
-// Aether is a standalone WARP client: no server to fill in — connecting
-// registers an identity with Cloudflare and serves SOCKS5 locally. The
-// backend seeds it into an empty store on first run so the app works out of
-// the box; this constant is the frontend reference for the same node.
-export const AETHER_NODE: ProxyNode = {
-  id: 'aether-warp',
-  name: 'Cloudflare WARP (Aether)',
-  country: 'Cloudflare',
-  city: 'WARP',
-  region: 'Other',
-  protocol: 'VLESS',
-  core: 'aether',
-  host: 'warp.cloudflare.com',
-  port: 2408,
-  latencyMs: 0,
-  lossPercent: 0,
-  loadPercent: 0,
-  gamingReady: true,
-  source: 'preset',
-};
-
-export const DEFAULT_NODES: ProxyNode[] = [
-  AETHER_NODE,
-];
-
 export function protocolToCore(protocol: ProtocolType): CoreEngine {
   switch (protocol) {
     case 'VLESS':

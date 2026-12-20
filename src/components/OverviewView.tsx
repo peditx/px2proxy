@@ -383,9 +383,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   {activeNode.name}
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#8B97AA]">
-                  <span className="text-[#CBD5E1]">{activeNode.protocol}</span>
+                  <span className="text-[#CBD5E1]">
+                    {activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}
+                  </span>
                   <span aria-hidden="true">/</span>
-                  <span>{settings.coreEngine}</span>
+                  <span>{activeNode.core === 'aether' ? 'aether' : settings.coreEngine}</span>
                   <span aria-hidden="true">/</span>
                   <span>{settings.tunMode}</span>
                   <span aria-hidden="true">/</span>
