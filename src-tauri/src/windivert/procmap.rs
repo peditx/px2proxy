@@ -131,17 +131,12 @@ impl ProcessMap {
             }
         }
         let name = process_name(pid);
-        let parent = if name.is_none() {
-            // Fallback to snapshot: also capture parent PID for process-tree tracking.
-            let (snap_name, snap_parent) = snapshot_name_and_parent(pid);
-            if snap_parent.is_some() {
-                st.parents.insert(pid, snap_parent.unwrap());
-            }
-            snap_name
-        } else {
-            None
-        };
-        let name = name.or(parent);
+        // Always capture parent PID for process-tree tracking, not just when name lookup fails.
+        let (snap_name, snap_parent) = snapshot_name_and_parent(pid);
+        if snap_parent.is_some() {
+            st.parents.insert(pid, snap_parent.unwrap());
+        }
+        let name = name.or(snap_name);
         st.names.insert(pid, (name.clone(), now));
         name
     }

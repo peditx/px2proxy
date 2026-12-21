@@ -682,10 +682,10 @@ impl Shared {
         if self.excluded_name(&name) {
             return (Action::Direct, None);
         }
-        let mut action = self.rules.read().decide(Some(&name), dst_ip, false);
+        let rules = self.rules.read();
+        let mut action = rules.decide(Some(&name), dst_ip, false);
         // Process-tree inheritance: if this exe has no rule, check parent processes.
         if action == Action::Direct {
-            let rules = self.rules.read();
             let mut current_pid = pid;
             for _ in 0..5 {
                 // Max 5 levels to avoid infinite loops
