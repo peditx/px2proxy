@@ -412,10 +412,9 @@ impl Default for ProxySettings {
             local_host: "127.0.0.1".into(),
             local_port: 2080,
             core_engine: CoreEngine::SingBox,
-            // Wintun TUN provides reliable per-app UDP/TCP routing without
-            // WinDivert's packet interception complexity. WinDivert is kept
-            // available for systems where Wintun is not an option.
-            tun_mode: TunMode::Wintun,
+            // WinDivert per-app enforcement is the app's core promise; Wintun is
+            // kept available as an alternative for cores that ship their own TUN.
+            tun_mode: TunMode::Windivert,
             tun_mtu: 1400,
             tun_address: "172.19.0.1/30".into(),
             routing_mode: RoutingMode::Split,

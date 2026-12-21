@@ -364,11 +364,14 @@ pub async fn start_core(
             args.push(identity.to_string_lossy().to_string());
             (identity, args, 60)
         } else {
-            // Wintun TUN mode gives the core a virtual TUN device for reliable
-            // UDP/TCP routing without WinDivert's packet interception issues.
+            // WinDivert mode does the interception itself; the core is a plain
+            // upstream proxy there. Only Wintun mode gives the core a TUN.
             let tun = matches!(
                 settings.tun_mode,
                 crate::models::TunMode::Wintun
+            ) && matches!(
+                settings.routing_mode,
+                crate::models::RoutingMode::Full | crate::models::RoutingMode::SystemProxy
             );
             let cfg = config::generate(node, engine, settings, socks_port, tun)?;
             let config_path = cfg_dir.join(format!("{}.json", node.id));

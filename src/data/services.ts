@@ -674,7 +674,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     category: 'discord',
     logoKey: 'discord',
     brandColor: '#5865F2',
-    executables: ['Discord.exe', 'Update.exe'],
+    executables: ['Discord.exe', 'updater_bootstrap.exe', 'updater_launcher.exe'],
     domains: ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media'],
     iconSlug: 'discord',
     udpRecommended: true,
