@@ -12,6 +12,6 @@ mod procmap;
 #[cfg(windows)]
 mod pump;
 #[cfg(windows)]
-mod socks;
+pub(crate) mod socks;
 #[cfg(windows)]
 pub mod wd;

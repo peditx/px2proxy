@@ -84,6 +84,18 @@ pub struct ExeRule {
     pub service: Option<String>,
 }
 
+impl ExeRule {
+    /// Which rule wins when several services list the same exe.
+    fn rank(&self) -> u8 {
+        match (self.tcp, self.udp) {
+            (Action::Block, _) => 3,
+            (Action::Proxy, _) => 2,
+            (_, Action::Proxy) => 1,
+            _ => 0,
+        }
+    }
+}
+
 /// One parsed CIDR pattern.
 #[derive(Debug, Clone, Copy)]
 pub struct CidrPat {
@@ -254,7 +266,8 @@ impl RuleSet {
 /// the UI.
 ///
 /// Exe names listed by several catalog services share one entry: the engine
-/// attributes traffic by exe name, so the last catalog service wins.
+/// attributes traffic by exe name, so the highest [`ExeRule::rank`] wins (a
+/// Direct entry for "Discord CDN" must not undo Proxy on "Discord").
 /// ponytail: per-service disambiguation of a shared exe (e.g. `cod.exe`) is
 /// impossible from socket events alone; upgrade path = per-connection
 /// attribution if it ever matters.
@@ -283,7 +296,10 @@ pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
             service: Some(svc.id.clone()),
         };
         for exe in &svc.executables {
-            exes.insert(exe.to_lowercase(), exe_rule.clone());
+            let exe = exe.to_lowercase();
+            if exes.get(&exe).is_none_or(|cur| exe_rule.rank() >= cur.rank()) {
+                exes.insert(exe, exe_rule.clone());
+            }
         }
         // Domain-based services are routed by destination IP, not exe. Collect the
         // domains of proxied services; the app resolves them to real IPs via DoH
@@ -1273,5 +1289,40 @@ async fn udp_flow_task(
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AppRuleState, ServiceCategory};
+
+    #[test]
+    fn a_direct_sibling_does_not_undo_proxy_on_a_shared_exe() {
+        let mut store = Store::default();
+        let mut catalog = Vec::new();
+        for (id, action) in [("discord", RoutingAction::Proxy), ("discord-media", RoutingAction::Direct)] {
+            store.app_rules.insert(
+                id.into(),
+                AppRuleState { action, udp_boost: false, bytes_down: 0, bytes_up: 0 },
+            );
+            catalog.push(ServiceApp {
+                id: id.into(),
+                name: id.into(),
+                category: ServiceCategory::Games,
+                logo_key: String::new(),
+                brand_color: String::new(),
+                executables: vec!["Discord.exe".into()],
+                domains: Vec::new(),
+                steam_app_id: None,
+                icon_url: None,
+                icon_slug: None,
+                udp_recommended: None,
+                is_custom: None,
+            });
+        }
+        let rules = build_rule_set(&store, &catalog);
+        let dst = "8.8.8.8".parse().unwrap();
+        assert_eq!(rules.decide(Some("discord.exe"), dst, true), Action::Proxy);
+        assert_eq!(rules.exes["discord.exe"].service.as_deref(), Some("discord"));
     }
 }
