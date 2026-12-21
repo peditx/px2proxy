@@ -31,8 +31,7 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
-      "resources/windivert/*": "windivert/",
-      "resources/wintun/*": "wintun/"
+      "resources/windivert/*": "windivert/"
     },
     "shortDescription": "px2proxy split-tunnel client",
     "longDescription": "px2proxy — Windows split-tunnel proxy client with VLESS, VMess, Trojan, Shadowsocks, Hysteria2, WireGuard and SOCKS5/HTTP support, per-app routing and UDP forwarding.",
