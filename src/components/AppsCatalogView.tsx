@@ -39,6 +39,7 @@ interface AppsCatalogViewProps {
   services: ServiceApp[];
   appRules: Record<string, AppRuleState>;
   favorites: string[];
+  udpCapable: boolean;
   onSetAction: (id: string, action: RoutingAction) => void;
   onToggleUdp: (id: string) => void;
   onBulkAction: (ids: string[], action: RoutingAction) => void;
@@ -70,6 +71,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   services,
   appRules,
   favorites,
+  udpCapable,
   onSetAction,
   onToggleUdp,
   onBulkAction,
@@ -210,6 +212,12 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
           <span>{t.apps.addCustom}</span>
         </button>
       </div>
+
+      {!udpCapable && (
+        <div className="rounded-lg border border-[#FACC15]/40 bg-[#FACC15]/10 px-3 py-2 text-[11px] leading-relaxed text-[#FACC15]">
+          {t.apps.udpNodeWarning}
+        </div>
+      )}
 
       {/* Category Filter Tabs */}
       <div className="flex items-center gap-1 overflow-x-auto border-b border-[#232B36]">

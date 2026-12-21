@@ -45,6 +45,7 @@ export interface TranslationDict {
     direct: string;
     block: string;
     udp: string;
+    udpNodeWarning: string;
     emptyTitle: string;
     emptyDesc: string;
     resetFilter: string;
@@ -241,6 +242,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       direct: 'Direct',
       block: 'Block',
       udp: 'UDP',
+      udpNodeWarning: 'The active node is TCP-only — game/voice UDP goes direct. Pick a Hysteria 2 or WireGuard node for UDP through the tunnel.',
       emptyTitle: 'No matching applications',
       emptyDesc: 'Clear your search query or select another category.',
       resetFilter: 'Reset filters',
@@ -435,6 +437,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       direct: 'مستقیم',
       block: 'مسدود',
       udp: 'UDP',
+      udpNodeWarning: 'نود فعال فقط TCP دارد — UDP بازی/ویس مستقیم می‌رود. برای UDP از تونل، نود Hysteria 2 یا WireGuard انتخاب کنید.',
       emptyTitle: 'برنامه‌ای یافت نشد',
       emptyDesc: 'عبارت جستجو را پاک کنید یا دسته‌بندی دیگری را انتخاب کنید.',
       resetFilter: 'ریست فیلتر',
@@ -629,6 +632,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       direct: 'Прямо',
       block: 'Блок',
       udp: 'UDP',
+      udpNodeWarning: 'Активный узел только TCP — UDP игр/голоса идёт напрямую. Выберите узел Hysteria 2 или WireGuard для UDP через туннель.',
       emptyTitle: 'Ничего не найдено',
       emptyDesc: 'Сбросьте поиск или выберите другую категорию.',
       resetFilter: 'Сбросить',
@@ -823,6 +827,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       direct: '直连',
       block: '拦截',
       udp: 'UDP',
+      udpNodeWarning: '当前节点仅支持 TCP——游戏/语音 UDP 将直连。选择 Hysteria 2 或 WireGuard 节点以通过隧道传输 UDP。',
       emptyTitle: '未找到匹配应用',
       emptyDesc: '请清空搜索或切换分类。',
       resetFilter: '重置筛选',

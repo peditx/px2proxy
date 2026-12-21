@@ -29,7 +29,9 @@ pub fn config(
 ) -> Result<Value> {
     let tag = "user-out";
     let split = matches!(settings.routing_mode, RoutingMode::Split | RoutingMode::Direct);
+    let udp_capable = node_supports_udp(node.protocol);
     let mut inbounds = Vec::new();
+    let mut tun_addrs: Vec<String> = Vec::new();
 
     if tun {
         let mut addr: Vec<String> = settings
@@ -46,6 +48,7 @@ pub fn config(
         if !addr.iter().any(|a| a.contains(':')) {
             addr.push("fdfe:dcba:9876::1/126".to_string());
         }
+        tun_addrs = addr.clone();
         inbounds.push(json!({
             "type": "tun",
             "tag": "tun-in",
@@ -85,7 +88,7 @@ pub fn config(
     outbounds.push(json!({"type": "block", "tag": "block"}));
 
     let rules = if tun {
-        tun_rules(settings, store, catalog, tag, split)
+        tun_rules(settings, store, catalog, tag, split, &tun_addrs, udp_capable)
     } else {
         Vec::new()
     };
@@ -94,7 +97,11 @@ pub fn config(
         "rules": rules,
         "final": if tun && split { "direct" } else { tag },
         "auto_detect_interface": true,
-        "default_domain_resolver": "local",
+        // In TUN mode the system resolver is a loop: strict_route funnels every
+        // DNS query into the TUN, so "local" resolves through the tunnel it is
+        // supposed to bootstrap. The pure-IP bootstrap server has no such
+        // dependency (v2rayN's proven pattern).
+        "default_domain_resolver": if tun { "bootstrap" } else { "local" },
     });
 
     let mut root = json!({
@@ -119,6 +126,14 @@ fn list_outbound<'a>(list_type: RuleListType, tag: &'a str) -> &'a str {
     }
 }
 
+/// Only these relay protocols can carry UDP through the tunnel. Everything
+/// else (VLESS/VMess/Trojan/SS/SOCKS/HTTP) is TCP-only: routing UDP into such
+/// an outbound is a black hole, which is what killed games, Discord voice and
+/// QUIC in Full mode.
+fn node_supports_udp(protocol: ProtocolType) -> bool {
+    matches!(protocol, ProtocolType::Hysteria2 | ProtocolType::WireGuard)
+}
+
 /// Route rules for Wintun mode, mirroring `capture::RuleSet::decide` order:
 /// custom process rules, custom CIDRs, per-app rules, domain services,
 /// then the mode default (`final`).
@@ -128,13 +143,32 @@ fn tun_rules(
     catalog: &[ServiceApp],
     tag: &str,
     split: bool,
+    tun_addrs: &[String],
+    udp_capable: bool,
 ) -> Vec<Value> {
     let mut rules: Vec<Value> = vec![
         json!({"action": "sniff"}),
         // All DNS goes through sing-box's DNS module (see dns_config), never
         // straight out of the physical interface.
+        json!({"port": [53], "action": "hijack-dns"}),
         json!({"protocol": "dns", "action": "hijack-dns"}),
     ];
+
+    // Packets addressed to the TUN's own addresses must never reach an
+    // outbound: auto_route makes the TUN the default gateway, so anything an
+    // outbound writes back to the TUN address re-enters it and loops forever
+    // (sing-box#4455, v2rayN's proven guard). DNS for the TUN resolver is
+    // hijacked by the rules above, before this drop.
+    let self_cidrs: Vec<String> = tun_addrs
+        .iter()
+        .filter_map(|a| {
+            let ip = a.split('/').next().filter(|s| !s.is_empty())?;
+            Some(format!("{ip}/{}", if ip.contains(':') { 128 } else { 32 }))
+        })
+        .collect();
+    if !self_cidrs.is_empty() {
+        rules.push(json!({"ip_cidr": self_cidrs, "action": "reject", "method": "drop"}));
+    }
 
     // Never capture ourselves or the core: loop prevention on top of
     // auto_detect_interface.
@@ -191,8 +225,17 @@ fn tun_rules(
         rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
     }
 
+    // TCP-only node: the tunnel outbound cannot carry UDP at all, so any UDP
+    // (games, Discord voice, QUIC) routed into it is silently dropped. Send
+    // non-DNS UDP direct instead — the only thing that can work. Proxied UDP
+    // requires a Hysteria2/WireGuard node. Placed before the per-app rules so
+    // an app marked Proxy does not steal its UDP into the black hole.
+    if !udp_capable {
+        rules.push(json!({"network": "udp", "outbound": "direct"}));
+    }
+
     // 3b. Per-app proxy/direct rules, with udp_boost as a UDP-only rule
-    //     placed before the app's main rule.
+    //     placed before the app's main rule (only when the node can carry UDP).
     let mut proxied_domains: Vec<String> = Vec::new();
     for svc in catalog {
         let Some(rule) = store.app_rules.get(&svc.id) else { continue };
@@ -210,7 +253,7 @@ fn tun_rules(
                 proxied_domains.extend(svc.domains.iter().cloned());
             }
             RoutingAction::Direct => {
-                if rule.udp_boost {
+                if rule.udp_boost && udp_capable {
                     rules.push(json!({
                         "process_name": svc.executables,
                         "network": "udp",
@@ -256,9 +299,22 @@ fn dns_config(
     split: bool,
 ) -> Value {
     let (doh_server, doh_path) = parse_doh(&settings.remote_dns);
+    // The bootstrap resolver must be a bare IP: it answers lookups for the
+    // proxy server's own domain and the DoH server address without touching
+    // the tunnel. On Windows TUN + strict_route every system DNS query is
+    // funneled back into the TUN (its resolver address wins by metric), so a
+    // "local" resolver here would recurse into the DNS module and the whole
+    // stack deadlocks — Full mode opened no sites at all. (v2rayN's
+    // bootstrap-DNS pattern.)
+    let bootstrap_server = if doh_server.parse::<std::net::IpAddr>().is_ok() {
+        doh_server.clone()
+    } else {
+        "1.1.1.1".to_string()
+    };
     let mut dns = json!({
         "servers": [
-            {"type": "https", "tag": "remote", "server": doh_server, "path": doh_path, "detour": tag},
+            {"type": "https", "tag": "bootstrap", "server": bootstrap_server, "path": doh_path.clone()},
+            {"type": "https", "tag": "remote", "server": doh_server, "path": doh_path, "detour": tag, "domain_resolver": "bootstrap"},
             {"type": "local", "tag": "local"},
         ],
         "strategy": "prefer_ipv4",
@@ -272,13 +328,20 @@ fn dns_config(
         }
         return dns;
     }
+    // TUN mode: "local" (system resolver) queries re-enter the TUN and loop,
+    // so the direct side answers from the pure-IP bootstrap instead.
+    let mut dns_rules: Vec<Value> = Vec::new();
+    if settings.ipv6_protection {
+        // Global IPv6 is blocked at the route level; do not hand apps AAAA
+        // records they can only waste time on (Windows dials v6 first).
+        dns_rules.push(json!({"query_type": [28], "action": "predefined", "rcode": "NOERROR"}));
+    }
     match settings.dns_mode {
         DnsMode::RemoteDns => dns["final"] = json!("remote"),
-        DnsMode::DirectDns => {}
+        DnsMode::DirectDns => dns["final"] = json!("bootstrap"),
         DnsMode::SplitDns => {
-            if !split {
-                dns["final"] = json!("remote");
-            } else {
+            dns["final"] = if split { json!("bootstrap") } else { json!("remote") };
+            if split {
                 let mut exes: Vec<String> = Vec::new();
                 for svc in catalog {
                     let Some(rule) = store.app_rules.get(&svc.id) else { continue };
@@ -289,10 +352,13 @@ fn dns_config(
                 if !exes.is_empty() {
                     exes.sort();
                     exes.dedup();
-                    dns["rules"] = json!([{"process_name": exes, "server": "remote"}]);
+                    dns_rules.push(json!({"process_name": exes, "server": "remote"}));
                 }
             }
         }
+    }
+    if !dns_rules.is_empty() {
+        dns["rules"] = json!(dns_rules);
     }
     dns
 }
@@ -604,7 +670,8 @@ mod tests {
     #[test]
     fn tun_split_process_rules() {
         use crate::models::AppRuleState;
-        let node = parse_uri("vless://abc@1.2.3.4:443#X").unwrap().unwrap();
+        // Hysteria2 carries UDP, so the udp_boost rule is emitted.
+        let node = parse_uri("hysteria2://pass@1.2.3.4:443#X").unwrap().unwrap();
         let catalog = vec![
             svc("overwatch2", &["Overwatch.exe"]),
             svc("discord", &["Discord.exe"]),
@@ -636,6 +703,48 @@ mod tests {
         assert!(has("Discord.exe", None, "direct"));
         // IPv6 protection must not wipe the other rules (old bug).
         assert!(rules.iter().any(|r| r["ip_cidr"][0] == "2000::/3"));
+        // TUN self-address guard against the #4455 packet loop.
+        assert!(rules.iter().any(|r| r["action"] == "reject" && r["method"] == "drop"
+            && r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|c| c == "172.19.0.1/32"))));
         assert!(rules.len() > 5);
+    }
+
+    #[test]
+    fn tun_tcp_only_node_sends_udp_direct() {
+        use crate::models::AppRuleState;
+        // VLESS is TCP-only: no UDP may be routed into the tunnel outbound,
+        // and udp_boost must not emit a rule that black-holes the packets.
+        let node = parse_uri("vless://abc@1.2.3.4:443#X").unwrap().unwrap();
+        let catalog = vec![svc("discord", &["Discord.exe"])];
+        let mut store = Store::default();
+        store.app_rules.insert(
+            "discord".into(),
+            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0 },
+        );
+        let cfg = config(&node, &ProxySettings::default(), 2080, true, &store, &catalog).unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.iter().all(|r| !(r["network"] == "udp" && r["outbound"] == "user-out")));
+        assert!(rules.iter().any(|r| r["network"] == "udp" && r["outbound"] == "direct"));
+    }
+
+    #[test]
+    fn tun_dns_bootstrap_does_not_loop() {
+        // The whole DNS stack must bootstrap without depending on the tunnel,
+        // otherwise Full mode deadlocks (system resolver -> TUN -> hijack ->
+        // remote DoH -> proxy dial -> resolve proxy domain -> system resolver).
+        let node = parse_uri("vless://abc@1.2.3.4:443#X").unwrap().unwrap();
+        let cfg = config(&node, &ProxySettings::default(), 2080, true, &Store::default(), &[]).unwrap();
+        let dns = &cfg["dns"];
+        let bootstrap = &dns["servers"][0];
+        assert_eq!(bootstrap["tag"], "bootstrap");
+        assert!(bootstrap["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok());
+        assert!(bootstrap.get("detour").is_none());
+        assert_eq!(dns["servers"][1]["domain_resolver"], "bootstrap");
+        assert_eq!(cfg["route"]["default_domain_resolver"], "bootstrap");
+        // Split mode default: DNS final must not be the looping "local" server.
+        assert_eq!(dns["final"], "bootstrap");
+        // ipv6_protection is on by default: AAAA queries get an empty answer.
+        let rules = dns["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| r["query_type"][0] == 28 && r["action"] == "predefined"));
     }
 }

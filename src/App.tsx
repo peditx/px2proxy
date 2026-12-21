@@ -825,6 +825,7 @@ export default function App() {
                 services={allServices}
                 appRules={appRules}
                 favorites={favorites}
+                udpCapable={activeNode.protocol === 'Hysteria 2' || activeNode.protocol === 'WireGuard'}
                 onSetAction={handleSetAppAction}
                 onToggleUdp={handleToggleUdp}
                 onBulkAction={handleBulkAction}
