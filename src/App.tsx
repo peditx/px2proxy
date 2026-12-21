@@ -363,12 +363,15 @@ export default function App() {
   const handleSetAppAction = useCallback(
     async (id: string, action: RoutingAction) => {
       try {
-        applyFull(await api.setAppRule(id, action, null));
+        // Auto-enable UDP for services that recommend it (games, voice chat, etc.).
+        const svc = allServices.find((s) => s.id === id);
+        const udpBoost = action === 'proxy' && svc?.udpRecommended ? true : null;
+        applyFull(await api.setAppRule(id, action, udpBoost));
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, showWindowHint, allServices],
   );
 
   const handleToggleAppQuick = useCallback(
