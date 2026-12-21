@@ -238,6 +238,11 @@ impl RuleSet {
             Mode::Split => Action::Direct,
         }
     }
+
+    /// Check if a process matches any per-app rule (for process-tree inheritance).
+    pub fn matches_exe(&self, name: &str) -> bool {
+        self.exes.contains_key(name)
+    }
 }
 
 /// Builds the live rule set from the persisted store + the catalog pushed by

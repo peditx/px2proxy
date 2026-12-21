@@ -46,6 +46,7 @@ pub struct ProcessMap {
 struct State {
     owners: HashMap<(u8, u16), u32>,
     names: HashMap<u32, (Option<String>, Instant)>,
+    parents: HashMap<u32, u32>,
     last_snapshot: HashMap<u8, Instant>,
     last_recheck: HashMap<u8, Instant>,
 }
@@ -129,9 +130,26 @@ impl ProcessMap {
                 return name.clone();
             }
         }
-        let name = process_name(pid).or_else(|| snapshot_name(pid));
+        let name = process_name(pid);
+        let parent = if name.is_none() {
+            // Fallback to snapshot: also capture parent PID for process-tree tracking.
+            let (snap_name, snap_parent) = snapshot_name_and_parent(pid);
+            if snap_parent.is_some() {
+                st.parents.insert(pid, snap_parent.unwrap());
+            }
+            snap_name
+        } else {
+            None
+        };
+        let name = name.or(parent);
         st.names.insert(pid, (name.clone(), now));
         name
+    }
+
+    /// Parent process ID, for process-tree tracking.
+    pub fn parent(&self, pid: u32) -> Option<u32> {
+        let st = self.state.lock();
+        st.parents.get(&pid).copied()
     }
 }
 
@@ -259,5 +277,38 @@ fn snapshot_name(pid: u32) -> Option<String> {
         }
         CloseHandle(snap);
         found
+    }
+}
+
+/// Name and parent PID from the process list, for process-tree tracking.
+fn snapshot_name_and_parent(pid: u32) -> (Option<String>, Option<u32>) {
+    if pid == 0 || pid == 4 {
+        return (None, None);
+    }
+    // SAFETY: standard ToolHelp iteration; the snapshot handle is closed below.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap as isize == -1 {
+            return (None, None);
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found_name = None;
+        let mut found_parent = None;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            if e.th32ProcessID == pid {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                found_name = Some(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase());
+                let parent = e.th32ParentProcessID;
+                if parent > 0 {
+                    found_parent = Some(parent);
+                }
+                break;
+            }
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        (found_name, found_parent)
     }
 }

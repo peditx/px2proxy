@@ -15,21 +15,21 @@ pub fn engine_for_node(node: &ProxyNode) -> CoreEngine {
     if node.core == CoreEngine::Aether {
         return CoreEngine::Aether;
     }
-    let f = node.manual_fields.as_ref();
-    // ws and xhttp need xray's mature stream handling; reality likewise.
-    let xray_transport = matches!(
-        f.and_then(|f| f.transport),
-        Some(crate::models::TransportKind::Ws) | Some(crate::models::TransportKind::Xhttp)
-    );
-    let reality = matches!(f.and_then(|f| f.tls), Some(crate::models::TlsKind::Reality));
-    match node.protocol {
-        crate::models::ProtocolType::Hysteria2 | crate::models::ProtocolType::WireGuard => {
-            CoreEngine::SingBox
-        }
-        crate::models::ProtocolType::Vmess if xray_transport => CoreEngine::Xray,
-        crate::models::ProtocolType::Vless if xray_transport || reality => CoreEngine::Xray,
-        _ => node.core,
+    
+    // Respect the node's explicit core choice (e.g., from subscription import).
+    // sing-box now supports XHTTP, WS, and Reality, so we don't need to force Xray.
+    if node.core != CoreEngine::Xray {
+        return node.core;
     }
+    
+    let f = node.manual_fields.as_ref();
+    // Reality still needs xray's mature handling.
+    let reality = matches!(f.and_then(|f| f.tls), Some(crate::models::TlsKind::Reality));
+    if reality {
+        return CoreEngine::Xray;
+    }
+    
+    node.core
 }
 
 /// Generate the full config JSON for the engine that fits `node`.
