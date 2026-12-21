@@ -263,6 +263,8 @@ pub struct ProxyNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UserAgentKind {
+    /// The UI sends "sing-box"; old stores persisted "singbox". Accept both.
+    #[serde(alias = "sing-box")]
     SingBox,
     Xray,
     Clash,

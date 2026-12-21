@@ -1,6 +1,6 @@
 [package]
 name = "px2proxy"
-version = "0.3.16"
+version = "0.3.18"
 description = "px2proxy — Windows split-tunnel proxy client with per-app routing and UDP forwarding"
 authors = ["PeDitX"]
 edition = "2021"
