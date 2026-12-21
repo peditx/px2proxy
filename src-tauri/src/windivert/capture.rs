@@ -243,6 +243,11 @@ impl RuleSet {
     pub fn matches_exe(&self, name: &str) -> bool {
         self.exes.contains_key(name)
     }
+
+    /// Get the routing action for an exe, if it has a per-app rule.
+    pub fn exe_action(&self, name: &str, udp: bool) -> Option<Action> {
+        self.exes.get(name).map(|r| if udp { r.udp } else { r.tcp })
+    }
 }
 
 /// Builds the live rule set from the persisted store + the catalog pushed by
@@ -677,7 +682,32 @@ impl Shared {
         if self.excluded_name(&name) {
             return (Action::Direct, None);
         }
-        let action = self.rules.read().decide(Some(&name), dst_ip, false);
+        let mut action = self.rules.read().decide(Some(&name), dst_ip, false);
+        // Process-tree inheritance: if this exe has no rule, check parent processes.
+        if action == Action::Direct {
+            let rules = self.rules.read();
+            let mut current_pid = pid;
+            for _ in 0..5 {
+                // Max 5 levels to avoid infinite loops
+                let Some(parent_pid) = self.procs.parent(current_pid) else {
+                    break;
+                };
+                if self.is_excluded(parent_pid) {
+                    break;
+                }
+                let Some(parent_name) = self.procs.name(parent_pid) else {
+                    break;
+                };
+                if self.excluded_name(&parent_name) {
+                    break;
+                }
+                if let Some(parent_action) = rules.exe_action(&parent_name, false) {
+                    action = parent_action;
+                    break;
+                }
+                current_pid = parent_pid;
+            }
+        }
         (action, Some(name))
     }
 
@@ -772,7 +802,33 @@ impl Shared {
         }
         let (kill_switch, action) = {
             let rules = self.rules.read();
-            (rules.kill_switch, rules.decide(Some(&name), udp.dst.ip(), true))
+            let mut action = rules.decide(Some(&name), udp.dst.ip(), true);
+            // Process-tree inheritance: if this exe has no rule, check parent processes.
+            // This allows Update.exe (Discord helper) to inherit Discord's routing.
+            if action == Action::Direct {
+                let mut current_pid = pid;
+                for _ in 0..5 {
+                    // Max 5 levels to avoid infinite loops
+                    let Some(parent_pid) = self.procs.parent(current_pid) else {
+                        break;
+                    };
+                    if self.is_excluded(parent_pid) {
+                        break;
+                    }
+                    let Some(parent_name) = self.procs.name(parent_pid) else {
+                        break;
+                    };
+                    if self.excluded_name(&parent_name) {
+                        break;
+                    }
+                    if let Some(parent_action) = rules.exe_action(&parent_name, true) {
+                        action = parent_action;
+                        break;
+                    }
+                    current_pid = parent_pid;
+                }
+            }
+            (rules.kill_switch, action)
         };
         match action {
             Action::Direct => {
