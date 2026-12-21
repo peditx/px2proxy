@@ -1300,6 +1300,18 @@ pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Valu
             "engine",
             "per-app engine enabled — connect (or reconnect) to activate it",
         );
+    } else if old_tun == TunMode::Wintun && new_tun != TunMode::Wintun {
+        logs::record(
+            LogLevel::Info,
+            "engine",
+            "TUN mode changed — reconnect to apply new tunnel settings",
+        );
+    } else if old_tun != TunMode::Wintun && new_tun == TunMode::Wintun {
+        logs::record(
+            LogLevel::Info,
+            "engine",
+            "Wintun TUN enabled — reconnect to activate virtual adapter",
+        );
     }
     full_state(&state).await
 }
