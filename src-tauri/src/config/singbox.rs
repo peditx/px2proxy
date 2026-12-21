@@ -30,14 +30,13 @@ pub fn config(
         }));
     }
 
-    // Mixed inbound: SOCKS5 + HTTP on one port, UDP enabled.
+    // Mixed inbound: SOCKS5 + HTTP on one port.
+    // Note: sing-box mixed inbounds support UDP by default; no explicit "udp" field needed.
     inbounds.push(json!({
         "type": "mixed",
         "tag": "mixed-in",
         "listen": "127.0.0.1",
         "listen_port": mixed_port,
-        "udp": true,
-        "udp_disable_ecn": false,
     }));
 
     let mut outbounds = vec![outbound(node, tag)?];
