@@ -2,7 +2,7 @@
 pub mod singbox;
 pub mod xray;
 
-use crate::models::{CoreEngine, ProxyNode, ProxySettings};
+use crate::models::{CoreEngine, ProxyNode, ProxySettings, ServiceApp, Store};
 use anyhow::Result;
 
 /// Decide which core engine a node needs.
@@ -39,11 +39,13 @@ pub fn generate(
     settings: &ProxySettings,
     mixed_port: u16,
     tun: bool,
+    store: &Store,
+    catalog: &[ServiceApp],
 ) -> Result<String> {
     let value = match engine {
         // PattN is a patched Xray-core — same config format as Xray.
         CoreEngine::Xray | CoreEngine::PattN => xray::config(node, settings, mixed_port)?,
-        _ => singbox::config(node, settings, mixed_port, tun)?,
+        _ => singbox::config(node, settings, mixed_port, tun, store, catalog)?,
     };
     Ok(serde_json::to_string_pretty(&value)?)
 }

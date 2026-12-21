@@ -783,14 +783,15 @@ pub async fn connect(
     }
     stop_wd_engine(&state).await;
 
-    let (node, settings) = {
+    let (node, settings, store_snapshot, catalog_snapshot) = {
         let store = state.store.read().await;
+        let catalog = state.catalog.read().await;
         let node = match &node_id {
             Some(id) => store.nodes.iter().find(|n| n.id == *id).cloned(),
             None => store.nodes.iter().find(|n| n.id == store.active_node_id).cloned().or_else(|| store.nodes.first().cloned()),
         };
         let node = node.ok_or_else(|| "no node to connect".to_string())?;
-        (node, store.settings.clone())
+        (node, store.settings.clone(), store.clone(), catalog.clone())
     };
 
     *state.status.write().await = ConnStatusPayload {
@@ -833,7 +834,7 @@ pub async fn connect(
         }
         _ => {
             let rdir = resource_dir(&app);
-            match engine::start_core(&node, &settings, &state.data_dir, rdir.as_deref()).await {
+            match engine::start_core(&node, &settings, &state.data_dir, rdir.as_deref(), &store_snapshot, &catalog_snapshot).await {
                 Ok(started) => {
                     let engine_name = format!("{:?}", started.engine);
                     set_core_pid(started.child.id());

@@ -1,7 +1,7 @@
 //! Core engine lifecycle: locate/install xray & sing-box, generate config,
 //! spawn the managed child process, wait for its local port, and tear it down.
 use crate::config;
-use crate::models::{CoreEngine, ProxyNode, ProxySettings};
+use crate::models::{CoreEngine, ProxyNode, ProxySettings, ServiceApp, Store};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -233,6 +233,8 @@ pub async fn start_core(
     settings: &ProxySettings,
     data_dir: &Path,
     resource_dir: Option<&Path>,
+    store: &Store,
+    catalog: &[ServiceApp],
 ) -> Result<StartedCore> {
     let engine = config::engine_for_node(node);
     let spec = spec_for(engine).context("this protocol needs an external core not yet wired")?;
@@ -243,6 +245,21 @@ pub async fn start_core(
             spec.bin_name,
             engine_label(engine)
         ))?;
+
+    // Wintun TUN mode: copy wintun.dll next to the core binary. sing-box looks
+    // for wintun.dll in the same directory as its executable.
+    if matches!(settings.tun_mode, crate::models::TunMode::Wintun) {
+        if let Some(rd) = resource_dir {
+            let src = rd.join("wintun").join("wintun.dll");
+            if let Some(parent) = bin.parent() {
+                let dst = parent.join("wintun.dll");
+                if src.is_file() && !dst.is_file() {
+                    std::fs::copy(&src, &dst).context("copying wintun.dll next to core")?;
+                    log::info!("wintun.dll copied to {}", dst.display());
+                }
+            }
+        }
+    }
 
     // The app's mixed proxy already owns `settings.local_port`; the core gets
     // its own internal port so the two listeners never collide. (They used to
@@ -365,15 +382,11 @@ pub async fn start_core(
             (identity, args, 60)
         } else {
             // WinDivert mode does the interception itself; the core is a plain
-            // upstream proxy there. Only Wintun mode gives the core a TUN.
-            let tun = matches!(
-                settings.tun_mode,
-                crate::models::TunMode::Wintun
-            ) && matches!(
-                settings.routing_mode,
-                crate::models::RoutingMode::Full | crate::models::RoutingMode::SystemProxy
-            );
-            let cfg = config::generate(node, engine, settings, socks_port, tun)?;
+            // upstream proxy there. Wintun mode gives the core a TUN in every
+            // routing mode: Split is expressed as process_name rules with a
+            // direct final, Full as a tunnel final (see config::singbox).
+            let tun = matches!(settings.tun_mode, crate::models::TunMode::Wintun);
+            let cfg = config::generate(node, engine, settings, socks_port, tun, store, catalog)?;
             let config_path = cfg_dir.join(format!("{}.json", node.id));
             std::fs::write(&config_path, &cfg)?;
             let path_str = config_path.to_string_lossy().to_string();
