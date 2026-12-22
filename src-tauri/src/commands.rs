@@ -1271,7 +1271,13 @@ pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Valu
         let s = state.store.read().await;
         (s.settings.local_port, s.settings.tun_mode)
     };
-    if old_tun != TunMode::SystemProxy && (old_tun == TunMode::Windivert || state.engine.lock().await.is_some()) {
+    // The WinDivert session only exists on Windows; keep the condition
+    // compiling (and false) elsewhere.
+    #[cfg(windows)]
+    let engine_running = state.engine.lock().await.is_some();
+    #[cfg(not(windows))]
+    let engine_running = false;
+    if old_tun != TunMode::SystemProxy && (old_tun == TunMode::Windivert || engine_running) {
         if new_tun == old_tun && new_port == old_port {
             refresh_engine_rules(&state).await;
         } else {
