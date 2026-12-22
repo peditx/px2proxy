@@ -29,7 +29,6 @@ pub fn config(
 ) -> Result<Value> {
     let tag = "user-out";
     let split = matches!(settings.routing_mode, RoutingMode::Split | RoutingMode::Direct);
-    let udp_capable = node_supports_udp(node.protocol);
     let mut inbounds = Vec::new();
     let mut tun_addrs: Vec<String> = Vec::new();
 
@@ -88,7 +87,7 @@ pub fn config(
     outbounds.push(json!({"type": "block", "tag": "block"}));
 
     let rules = if tun {
-        tun_rules(settings, store, catalog, tag, split, &tun_addrs, udp_capable)
+        tun_rules(settings, store, catalog, tag, split, &tun_addrs)
     } else {
         Vec::new()
     };
@@ -126,14 +125,6 @@ fn list_outbound<'a>(list_type: RuleListType, tag: &'a str) -> &'a str {
     }
 }
 
-/// Only these relay protocols can carry UDP through the tunnel. Everything
-/// else (VLESS/VMess/Trojan/SS/SOCKS/HTTP) is TCP-only: routing UDP into such
-/// an outbound is a black hole, which is what killed games, Discord voice and
-/// QUIC in Full mode.
-fn node_supports_udp(protocol: ProtocolType) -> bool {
-    matches!(protocol, ProtocolType::Hysteria2 | ProtocolType::WireGuard)
-}
-
 /// Route rules for Wintun mode, mirroring `capture::RuleSet::decide` order:
 /// custom process rules, custom CIDRs, per-app rules, domain services,
 /// then the mode default (`final`).
@@ -144,7 +135,6 @@ fn tun_rules(
     tag: &str,
     split: bool,
     tun_addrs: &[String],
-    udp_capable: bool,
 ) -> Vec<Value> {
     let mut rules: Vec<Value> = vec![
         json!({"action": "sniff"}),
@@ -225,19 +215,18 @@ fn tun_rules(
         rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
     }
 
-    // TCP-only node: the tunnel outbound cannot carry UDP at all, so any UDP
-    // (games, Discord voice, QUIC) routed into it is silently dropped. Send
-    // non-DNS UDP direct instead — the only thing that can work. Proxied UDP
-    // requires a Hysteria2/WireGuard node. Placed before the per-app rules so
-    // an app marked Proxy does not steal its UDP into the black hole.
-    if !udp_capable {
-        rules.push(json!({"network": "udp", "outbound": "direct"}));
-    }
-
     // 3b. Per-app proxy/direct rules, with udp_boost as a UDP-only rule
-    //     placed before the app's main rule (only when the node can carry UDP).
+    //     placed before the app's main rule.
+    // First match wins, so for an exe shared by several services the order is
+    // proxy, then udp_boost, then direct (same ranking as `ExeRule::rank`).
+    let mut ordered: Vec<&ServiceApp> = catalog.iter().collect();
+    ordered.sort_by_key(|svc| match store.app_rules.get(&svc.id) {
+        Some(r) if r.action == RoutingAction::Proxy => 0,
+        Some(r) if r.udp_boost => 1,
+        _ => 2,
+    });
     let mut proxied_domains: Vec<String> = Vec::new();
-    for svc in catalog {
+    for svc in ordered {
         let Some(rule) = store.app_rules.get(&svc.id) else { continue };
         if svc.executables.is_empty() {
             // Domain-only service: handled by domain rules below.
@@ -253,7 +242,7 @@ fn tun_rules(
                 proxied_domains.extend(svc.domains.iter().cloned());
             }
             RoutingAction::Direct => {
-                if rule.udp_boost && udp_capable {
+                if rule.udp_boost {
                     rules.push(json!({
                         "process_name": svc.executables,
                         "network": "udp",
@@ -670,7 +659,6 @@ mod tests {
     #[test]
     fn tun_split_process_rules() {
         use crate::models::AppRuleState;
-        // Hysteria2 carries UDP, so the udp_boost rule is emitted.
         let node = parse_uri("hysteria2://pass@1.2.3.4:443#X").unwrap().unwrap();
         let catalog = vec![
             svc("overwatch2", &["Overwatch.exe"]),
@@ -710,21 +698,34 @@ mod tests {
     }
 
     #[test]
-    fn tun_tcp_only_node_sends_udp_direct() {
+    fn tun_stream_protocols_carry_udp_through_the_node() {
         use crate::models::AppRuleState;
-        // VLESS is TCP-only: no UDP may be routed into the tunnel outbound,
-        // and udp_boost must not emit a rule that black-holes the packets.
-        let node = parse_uri("vless://abc@1.2.3.4:443#X").unwrap().unwrap();
-        let catalog = vec![svc("discord", &["Discord.exe"])];
+        let catalog = vec![svc("discord", &["Discord.exe"]), svc("overwatch2", &["Overwatch.exe"])];
         let mut store = Store::default();
         store.app_rules.insert(
             "discord".into(),
             AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0 },
         );
-        let cfg = config(&node, &ProxySettings::default(), 2080, true, &store, &catalog).unwrap();
-        let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert!(rules.iter().all(|r| !(r["network"] == "udp" && r["outbound"] == "user-out")));
-        assert!(rules.iter().any(|r| r["network"] == "udp" && r["outbound"] == "direct"));
+        store.app_rules.insert(
+            "overwatch2".into(),
+            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0 },
+        );
+        // VLESS, VMess, Trojan and Shadowsocks all relay UDP (over their TCP
+        // stream or natively), so nothing may force UDP around the node.
+        for uri in [
+            "vless://abc@1.2.3.4:443#X",
+            "trojan://pass@1.2.3.4:443#X",
+            "ss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:443#X",
+        ] {
+            let node = parse_uri(uri).unwrap().unwrap();
+            let cfg = config(&node, &ProxySettings::default(), 2080, true, &store, &catalog).unwrap();
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            assert!(rules.iter().all(|r| !(r["network"] == "udp" && r["outbound"] == "direct")), "{uri}");
+            assert!(rules.iter().any(|r| r["network"] == "udp" && r["outbound"] == "user-out"), "{uri}");
+            assert!(rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe"
+                && r.get("network").is_none()
+                && r["outbound"] == "user-out"), "{uri}");
+        }
     }
 
     #[test]

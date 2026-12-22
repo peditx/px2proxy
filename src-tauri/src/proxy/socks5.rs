@@ -399,6 +399,9 @@ async fn handle_udp_associate(
             loop {
                 let n = match reader_sock.recv_from(&mut buf).await {
                     Ok((n, _)) => n,
+                    // Windows reports an ICMP port-unreachable as a reset on
+                    // the next read; the socket is still good.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                     Err(e) => {
                         log::debug!("udp chain recv: {e}");
                         break;
@@ -445,6 +448,7 @@ async fn handle_udp_associate(
             received = relay.recv_from(&mut buf) => {
                 let (n, src) = match received {
                     Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                     Err(e) => { log::debug!("udp relay recv: {e}"); break; }
                 };
                 let packet = &buf[..n];
@@ -654,4 +658,52 @@ fn resolve_cached(domain: &str) -> Result<IpAddr> {
         .next()
         .map(|a| a.ip())
         .context("cannot resolve udp domain")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::windivert::socks;
+
+    /// Stands in for the core: accepts UDP ASSOCIATE and echoes each datagram.
+    async fn fake_core() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut ctrl, _) = listener.accept().await.unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut hello = [0u8; 3];
+            ctrl.read_exact(&mut hello).await.unwrap();
+            ctrl.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            ctrl.read_exact(&mut req).await.unwrap();
+            let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+            reply.extend_from_slice(&udp.local_addr().unwrap().port().to_be_bytes());
+            ctrl.write_all(&reply).await.unwrap();
+            let mut buf = [0u8; 2048];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                udp.send_to(&buf[..n], from).await.unwrap();
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn udp_round_trip_through_the_mixed_proxy_to_the_core() {
+        let core = Upstream::Core { host: "127.0.0.1".into(), port: fake_core().await };
+        let cfg = ProxyConfig { port: 0, ..ProxyConfig::default() };
+        let proxy = crate::proxy::start(cfg, crate::proxy::new_upstream_ref(core)).await.unwrap();
+        let assoc = socks::Association::open(proxy.addr().parse().unwrap()).await.unwrap();
+        let dst: SocketAddr = "203.0.113.7:50000".parse().unwrap();
+        let mut out = Vec::new();
+        socks::encode(dst, b"voice", &mut out);
+        assoc.udp.send(&out).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), assoc.udp.recv(&mut buf))
+            .await
+            .expect("no reply came back")
+            .unwrap();
+        assert_eq!(socks::decode(&buf[..n]).unwrap(), (dst, &b"voice"[..]));
+    }
 }

@@ -122,39 +122,35 @@ async fn stop_wd_engine(state: &State<'_, AppState>) {
 #[cfg(not(windows))]
 async fn stop_wd_engine(_state: &State<'_, AppState>) {}
 
-/// Starts the WinDivert per-app engine when the settings ask for it, wires
-/// the traffic-flush task and stores the session. No-op elsewhere.
+/// Starts the WinDivert per-app engine unless something else captures the
+/// traffic (system proxy, or a core with its own TUN), wires the traffic-flush
+/// task and stores the session. No-op elsewhere.
 #[cfg(windows)]
 async fn maybe_start_wd_engine(
     app: &tauri::AppHandle,
     state: &State<'_, AppState>,
     settings: &ProxySettings,
     core_pid: Option<u32>,
+    core_has_tun: bool,
 ) -> Result<(), anyhow::Error> {
     use crate::windivert::capture;
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
-    if settings.tun_mode != TunMode::Windivert {
+    if settings.tun_mode == TunMode::SystemProxy || core_has_tun {
         return Ok(());
     }
 
-    let (mut rules, exe_to_service, baseline) = {
+    let (mut rules, baseline) = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
         let rules = capture::build_rule_set(&store, &catalog);
-        let mut exe_to_service = HashMap::new();
-        for svc in catalog.iter() {
-            for exe in &svc.executables {
-                exe_to_service.insert(exe.to_lowercase(), svc.id.clone());
-            }
-        }
         let baseline = store
             .app_rules
             .iter()
             .map(|(id, r)| (id.clone(), (r.bytes_up, r.bytes_down)))
             .collect();
-        (rules, exe_to_service, baseline)
+        (rules, baseline)
     };
 
     // The core/upstream is already up here, so resolve the domain-based
@@ -201,34 +197,24 @@ async fn maybe_start_wd_engine(
                 break; // engine gone: disconnected
             };
             let stats = session.engine.stats();
+            let baseline = &session.baseline;
+            let mut store = state.store.write().await;
+            // Count against the service whose rule is routing the exe.
+            let rules = capture::build_rule_set(&store, &*state.catalog.read().await);
             let mut by_service: HashMap<String, (u64, u64)> = HashMap::new();
             for pt in &stats.per_process {
-                if let Some(sid) = session.exe_to_service.get(&pt.exe) {
+                if let Some(sid) = rules.exes.get(&pt.exe).and_then(|r| r.service.as_ref()) {
                     let e = by_service.entry(sid.clone()).or_default();
                     e.0 += pt.bytes_up;
                     e.1 += pt.bytes_down;
                 }
             }
-            let baseline = &session.baseline;
-            let mut store = state.store.write().await;
             for (sid, (up, down)) in by_service {
                 let (bu, bd) = baseline.get(&sid).copied().unwrap_or((0, 0));
-                match store.app_rules.get_mut(&sid) {
-                    Some(rule) => {
-                        rule.bytes_up = bu + up;
-                        rule.bytes_down = bd + down;
-                    }
-                    None => {
-                        store.app_rules.insert(
-                            sid,
-                            AppRuleState {
-                                action: RoutingAction::Direct,
-                                udp_boost: false,
-                                bytes_up: bu + up,
-                                bytes_down: bd + down,
-                            },
-                        );
-                    }
+                // Never create a rule here: a byte counter must not change routing.
+                if let Some(rule) = store.app_rules.get_mut(&sid) {
+                    rule.bytes_up = bu + up;
+                    rule.bytes_down = bd + down;
                 }
             }
         }
@@ -236,7 +222,6 @@ async fn maybe_start_wd_engine(
 
     *state.engine.lock().await = Some(crate::state::EngineSession {
         engine,
-        exe_to_service,
         baseline,
         flush_task,
     });
@@ -254,6 +239,7 @@ async fn maybe_start_wd_engine(
     _state: &State<'_, AppState>,
     _settings: &ProxySettings,
     _core_pid: Option<u32>,
+    _core_has_tun: bool,
 ) -> Result<(), anyhow::Error> {
     Ok(())
 }
@@ -880,7 +866,8 @@ pub async fn connect(
         .as_ref()
         .and_then(|s| s.child.as_ref())
         .and_then(|c| c.id());
-    if let Err(e) = maybe_start_wd_engine(&app, &state, &settings, core_pid).await {
+    let core_has_tun = crate::config::core_owns_tun(&node, settings.tun_mode);
+    if let Err(e) = maybe_start_wd_engine(&app, &state, &settings, core_pid, core_has_tun).await {
         if let Some(s) = session.take() {
             if let Some(child) = s.child {
                 engine::stop_core(child).await;
@@ -1284,8 +1271,8 @@ pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Valu
         let s = state.store.read().await;
         (s.settings.local_port, s.settings.tun_mode)
     };
-    if old_tun == TunMode::Windivert {
-        if new_tun == TunMode::Windivert && new_port == old_port {
+    if old_tun != TunMode::SystemProxy && (old_tun == TunMode::Windivert || state.engine.lock().await.is_some()) {
+        if new_tun == old_tun && new_port == old_port {
             refresh_engine_rules(&state).await;
         } else {
             stop_wd_engine(&state).await;

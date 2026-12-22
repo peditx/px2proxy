@@ -24,8 +24,6 @@ pub struct TunnelSession {
 #[cfg(windows)]
 pub struct EngineSession {
     pub engine: crate::windivert::capture::WdEngine,
-    /// Lower-case exe name -> catalog service id.
-    pub exe_to_service: std::collections::HashMap<String, String>,
     /// Service id -> (bytes_up, bytes_down) when the engine started, so the
     /// flushed totals add to the user's historical counters instead of
     /// replacing them.
@@ -40,8 +38,7 @@ pub struct AppState {
     pub proxy: Mutex<Option<RunningProxy>>,
     pub upstream: UpstreamRef,
     pub tunnel: Mutex<Option<TunnelSession>>,
-    /// Catalog pushed by the UI (built-in services + custom ones), for the
-    /// WinDivert engine's exe -> service mapping.
+    /// Catalog pushed by the UI (built-in services + custom ones).
     pub catalog: RwLock<Vec<ServiceApp>>,
     #[cfg(windows)]
     pub engine: Mutex<Option<EngineSession>>,
