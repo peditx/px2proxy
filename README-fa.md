@@ -25,7 +25,7 @@
 
 ### پروتکل‌ها و موتورهای تانل
 - VLESS (شامل Reality)، VMess، Trojan-GFW، Shadowsocks، Hysteria2، WireGuard، SOCKS5، HTTP.
-- موتورهای تانل **sing-box** و **Xray-core** به‌صورت child process مدیریت می‌شوند — کانفیگ به‌صورت خودکار از نود شما تولید می‌شود. هسته‌ها در صورت نیاز دانلود می‌شوند (یک کلیک در Settings → Tunnel Cores) یا از پوشه برنامه / PATH برداشته می‌شوند.
+- موتورهای تانل **sing-box** (نسخه [sing-box-extended](https://github.com/shtorm-7/sing-box-extended) برای XHTTP) و **Xray-core** به‌صورت child process مدیریت می‌شوند — کانفیگ به‌صورت خودکار از نود شما تولید می‌شود. هسته‌ها در صورت نیاز دانلود می‌شوند (یک کلیک در Settings → Tunnel Cores) یا از پوشه برنامه / PATH برداشته می‌شوند.
 
 ### اشتراک‌ها و ایمپورت
 - آدرس اشتراک با پروفایل‌های User-Agent (‏`sing-box` / `Xray` / `Clash Meta`)، هدرهای عنوان و سهمیه ترافیک، و sync زمان‌بندی‌شده با تطبیق پایدار نودها (شناسه و تأخیر اندازه‌گیری‌شده بعد از آپدیت‌ها حفظ می‌شوند).

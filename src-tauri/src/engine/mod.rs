@@ -31,10 +31,11 @@ pub const XRAY: CoreSpec = CoreSpec {
 
 pub const SINGBOX: CoreSpec = CoreSpec {
     engine: CoreEngine::SingBox,
-    bin_name: "sing-box.exe",
+    // sing-box-extended: upstream sing-box has no XHTTP transport. Stored
+    // under its own name so an already installed stock core is not reused.
+    bin_name: "sing-box-extended.exe",
     archive_name: "sing-box.exe",
-    // The canonical repo is SagerNet/sing-box (Sing-Box/sing-box 404s).
-    repo: "SagerNet/sing-box",
+    repo: "shtorm-7/sing-box-extended",
     asset_hint: "windows-amd64.zip",
 };
 

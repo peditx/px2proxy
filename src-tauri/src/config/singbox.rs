@@ -160,9 +160,16 @@ fn tun_rules(
         rules.push(json!({"ip_cidr": self_cidrs, "action": "reject", "method": "drop"}));
     }
 
+    // Whatever connects to the local proxy asked for the tunnel. It arrives
+    // from our own process, so this must precede the self-process rule below,
+    // which would otherwise send all of it direct.
+    rules.push(json!({"inbound": ["mixed-in"], "outbound": tag}));
+
     // Never capture ourselves or the core: loop prevention on top of
     // auto_detect_interface.
-    let mut self_names = vec!["sing-box.exe".to_string(), "xray.exe".to_string()];
+    let mut self_names = ["sing-box-extended.exe", "sing-box.exe", "xray.exe", "xray-pattn.exe", "aether.exe"]
+        .map(String::from)
+        .to_vec();
     if let Some(name) = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -343,6 +350,20 @@ fn dns_config(
                     exes.dedup();
                     dns_rules.push(json!({"process_name": exes, "server": "remote"}));
                 }
+                // Windows resolves most names in svchost, which no process
+                // rule matches, so also match the selected services' domains.
+                let mut domains: Vec<String> = catalog
+                    .iter()
+                    .filter(|svc| {
+                        store.app_rules.get(&svc.id).is_some_and(|r| r.action == RoutingAction::Proxy)
+                    })
+                    .flat_map(|svc| svc.domains.iter().cloned())
+                    .collect();
+                if !domains.is_empty() {
+                    domains.sort();
+                    domains.dedup();
+                    dns_rules.push(json!({"domain_suffix": domains, "server": "remote"}));
+                }
             }
         }
     }
@@ -439,6 +460,10 @@ fn tls_block(f: &ManualProtocolFields) -> Value {
             reality["short_id"] = json!(sid);
         }
         tls["reality"] = reality;
+        // sing-box refuses to start a reality client without uTLS.
+        if f.fingerprint.as_deref().unwrap_or("").is_empty() {
+            tls["utls"] = json!({"enabled": true, "fingerprint": "chrome"});
+        }
     }
     tls
 }
@@ -464,7 +489,9 @@ fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
         }
         Some(crate::models::TransportKind::H2) => Some(json!({"type": "http"})),
         Some(crate::models::TransportKind::Xhttp) => {
-            let mut t = json!({"type": "xhttp"});
+            // XHTTP needs sing-box-extended, which rejects an unset padding
+            // range. 100-1000 is Xray's default.
+            let mut t = json!({"type": "xhttp", "x_padding_bytes": "100-1000"});
             if let Some(path) = &f.obfs_password {
                 t["path"] = json!(path);
             }

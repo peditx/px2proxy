@@ -1,4 +1,6 @@
 //! Core config generation (sing-box & xray) from a `ProxyNode`.
+#[cfg(all(test, windows))]
+mod e2e;
 pub mod singbox;
 pub mod xray;
 
