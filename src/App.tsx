@@ -549,6 +549,38 @@ export default function App() {
     [applyFull, showWindowHint],
   );
 
+  // A Wintun core has its routing rules baked into its config, so a change made
+  // while connected only takes effect once the core is restarted.
+  const routingKey = JSON.stringify([
+    settings.routingMode,
+    settings.dnsMode,
+    settings.lanBypass,
+    settings.ipv6Protection,
+    customRules,
+    Object.keys(appRules).sort().map((id) => [id, appRules[id].action, appRules[id].udpBoost]),
+  ]);
+  const appliedRoutingKey = useRef(routingKey);
+  useEffect(() => {
+    // Keep a change made mid-connect pending until the connection is up.
+    if (appliedRoutingKey.current === routingKey || status.status === 'connecting') return;
+    appliedRoutingKey.current = routingKey;
+    const node = nodes.find((n) => n.id === status.nodeId);
+    // Only sing-box owns the TUN; other cores use WinDivert, which hot-swaps.
+    const coreOwnsTun =
+      !!node &&
+      ['sing-box', 'wireguard', 'hysteria2'].includes(node.core) &&
+      node.protocol !== 'SOCKS5' &&
+      node.protocol !== 'HTTP';
+    if (settings.tunMode !== 'wintun' || status.status !== 'connected' || !coreOwnsTun) return;
+    void api
+      .connect(status.nodeId ?? null)
+      .then(setStatus)
+      .catch((e) => {
+        showWindowHint(String(e));
+        void reload();
+      });
+  }, [routingKey, settings.tunMode, status.status, status.nodeId, nodes, showWindowHint, reload]);
+
   const handleRestartAdmin = useCallback(() => {
     void api.restartAsAdmin().catch((e) => showWindowHint(String(e)));
   }, [showWindowHint]);

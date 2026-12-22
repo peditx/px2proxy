@@ -26,7 +26,7 @@ Designed by [PeDitX](https://peditx.ir)
 
 ### Protocols & engines
 - VLESS (incl. Reality), VMess, Trojan-GFW, Shadowsocks, Hysteria2, WireGuard, SOCKS5, HTTP.
-- Tunnel engines **sing-box** and **Xray-core** are managed as child processes — configs are
+- Tunnel engines **sing-box** ([sing-box-extended](https://github.com/shtorm-7/sing-box-extended), for XHTTP) and **Xray-core** are managed as child processes — configs are
   generated from your node automatically. Cores are downloaded on demand (one click in
   Settings → Engines) or picked up from the app directory / PATH.
 

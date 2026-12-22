@@ -361,6 +361,20 @@ pub struct FlowKey {
     pub remote: SocketAddr,
 }
 
+/// One association per program socket, so every server it talks to sees the
+/// same exit port (games and voice chat depend on that). Port 53 stays per
+/// server: those flows are relayed as DNS-over-TCP.
+fn flow_key(local: SocketAddr, dst: SocketAddr) -> FlowKey {
+    let remote = if dst.port() == DNS_PORT {
+        dst
+    } else if dst.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    FlowKey { local, remote }
+}
+
 struct FlowState {
     if_idx: u32,
     sub_if_idx: u32,
@@ -443,7 +457,7 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
         .unwrap_or_else(|| "px2proxy.exe".to_string());
     let mut exclude_names: HashSet<String> = HashSet::new();
     exclude_names.insert(own_name.clone());
-    for n in ["sing-box.exe", "xray.exe", "aether.exe", "xray-pattn.exe"] {
+    for n in ["sing-box-extended.exe", "sing-box.exe", "xray.exe", "aether.exe", "xray-pattn.exe"] {
         exclude_names.insert(n.to_string());
     }
 
@@ -804,7 +818,14 @@ impl Shared {
         if is_local_scope(udp.dst.ip()) {
             return false;
         }
-        let Some(pid) = self.procs.pid_for_port(UDP, udp.src.port()) else {
+        // A socket's first datagram can beat its bind event, and the cached
+        // snapshot may be too fresh to rescan; unattributed means direct.
+        let port = udp.src.port();
+        let Some(pid) = self
+            .procs
+            .pid_for_port(UDP, port)
+            .or_else(|| self.procs.recheck(UDP, port))
+        else {
             return false;
         };
         if self.is_excluded(pid) {
@@ -856,10 +877,7 @@ impl Shared {
                 true
             }
             Action::Proxy => {
-                let key = FlowKey {
-                    local: udp.src,
-                    remote: udp.dst,
-                };
+                let key = flow_key(udp.src, udp.dst);
                 let now = Instant::now();
                 let tx = {
                     let mut flows = self.flows.lock();
@@ -1295,6 +1313,14 @@ async fn udp_flow_task(
 mod tests {
     use super::*;
     use crate::models::{AppRuleState, ServiceCategory};
+
+    #[test]
+    fn a_socket_keeps_one_flow_across_servers() {
+        let local: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let key = |dst: &str| flow_key(local, dst.parse().unwrap());
+        assert_eq!(key("1.2.3.4:3478"), key("5.6.7.8:27015"));
+        assert_ne!(key("1.2.3.4:53"), key("5.6.7.8:53"));
+    }
 
     #[test]
     fn a_direct_sibling_does_not_undo_proxy_on_a_shared_exe() {

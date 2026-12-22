@@ -242,9 +242,9 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
     if let Some(enc) = q.get("encryption") {
         f.cipher = Some(enc.clone());
     }
-    let core = if network.as_deref() == Some("ws")
-        || network.as_deref() == Some("xhttp")
-        || security == "reality"
+    // XHTTP runs on sing-box (extended build), with or without reality.
+    let core = if network.as_deref() != Some("xhttp")
+        && (network.as_deref() == Some("ws") || security == "reality")
     {
         CoreEngine::Xray
     } else {
@@ -308,7 +308,7 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
     } else {
         format!("{host}:{port}")
     };
-    let core = if net == "ws" || net == "xhttp" || tls == "reality" {
+    let core = if net != "xhttp" && (net == "ws" || tls == "reality") {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -644,7 +644,6 @@ mod tests {
         assert_eq!(f.xhttp_mode.as_deref(), Some("packet-up"));
         assert_eq!(f.obfs.as_deref(), Some("cdn.example.com"));
         assert_eq!(f.obfs_password.as_deref(), Some("/xhttp"));
-        // xhttp (like ws/reality) must prefer the xray engine.
-        assert_eq!(node.core, CoreEngine::Xray);
+        assert_eq!(node.core, CoreEngine::SingBox);
     }
 }
