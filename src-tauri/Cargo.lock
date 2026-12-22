@@ -2706,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "px2proxy"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
