@@ -70,20 +70,20 @@ async fn real_core_carries_tcp_and_udp_through_the_node() {
     let udp_addr2 = port_echo().await;
 
     let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
-    for transport in ["tcp", "xhttp", "xhttp-tls"] {
+    for transport in ["tcp", "tcp-tls", "xhttp", "xhttp-tls"] {
         for tun in [false, true] {
             let case = format!("{transport} tun={tun}");
             let (server_port, core_port) = (free_port().await, free_port().await);
             let mut inbound = json!({"type": "vless", "listen": "127.0.0.1",
                 "listen_port": server_port, "users": [{"uuid": id}]});
-            if transport != "tcp" {
+            if transport.starts_with("xhttp") {
                 inbound["transport"] = json!({"type": "xhttp", "path": "/x", "x_padding_bytes": "100-1000"});
             }
             let mut query = "type=tcp".to_string();
-            if transport != "tcp" {
+            if transport.starts_with("xhttp") {
                 query = "type=xhttp&path=%2Fx".into();
             }
-            if transport == "xhttp-tls" {
+            if transport.ends_with("-tls") {
                 let (key, certificate) = tls_keypair(&bin).await;
                 inbound["tls"] = json!({"enabled": true, "key": key, "certificate": certificate});
                 query.push_str("&security=tls&sni=localhost&allowInsecure=1&fp=chrome");
@@ -94,7 +94,7 @@ async fn real_core_carries_tcp_and_udp_through_the_node() {
             let uri = format!("vless://{id}@127.0.0.1:{server_port}?{query}#X");
             let node = parse_uri(&uri).unwrap().unwrap();
             let mut node = node;
-            if transport == "xhttp-tls" {
+            if transport.ends_with("-tls") {
                 node.manual_fields.as_mut().unwrap().allow_insecure = Some(true);
             }
             let mut cfg = singbox::config(&node, &ProxySettings::default(), core_port, tun, &Store::default(), &[]).unwrap();

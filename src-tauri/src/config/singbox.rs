@@ -444,7 +444,8 @@ fn outbound(node: &ProxyNode, tag: &str) -> Result<Value> {
 }
 
 fn tls_block(f: &ManualProtocolFields) -> Value {
-    let mut tls = json!({"enabled": true});
+    // Split the ClientHello so SNI filters cannot read it in one piece.
+    let mut tls = json!({"enabled": true, "fragment": true, "record_fragment": true});
     if let Some(sni) = &f.sni {
         tls["server_name"] = json!(sni);
     }
@@ -752,6 +753,16 @@ mod tests {
             assert!(rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe"
                 && r.get("network").is_none()
                 && r["outbound"] == "user-out"), "{uri}");
+        }
+    }
+
+    #[test]
+    fn tls_outbounds_are_fragmented() {
+        for uri in ["vless://abc@a.com:443?security=tls#X", "trojan://pass@a.com:443#X"] {
+            let node = parse_uri(uri).unwrap().unwrap();
+            let cfg = config(&node, &ProxySettings::default(), 2080, false, &Store::default(), &[]).unwrap();
+            assert_eq!(cfg["outbounds"][0]["tls"]["fragment"], true, "{uri}");
+            assert_eq!(cfg["outbounds"][0]["tls"]["record_fragment"], true, "{uri}");
         }
     }
 
