@@ -28,6 +28,8 @@ export interface ConnStatusPayload {
   localHttp: number | null;
   /** SOCKS5 port per running node id (only nodes currently up are present). */
   nodeSocks: Record<string, number>;
+  /** Real gate-probe latency; null until verified end-to-end. */
+  latencyMs: number | null;
 }
 
 export interface HealthSnapshot {
@@ -122,6 +124,7 @@ export interface UpdateInfo {
 export const api = {
   getState: () => invoke<FullState>('get_state'),
   getLogs: () => invoke<LogEntry[]>('get_logs'),
+  getStatus: () => invoke<ConnStatusPayload>('get_status'),
   clearLogs: () => invoke<void>('clear_logs'),
 
   saveNode: (node: ProxyNode) => invoke<FullState>('save_node', { node }),

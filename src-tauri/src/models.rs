@@ -371,6 +371,33 @@ pub struct AppRuleState {
     pub udp_node_id: Option<String>,
 }
 
+impl AppRuleState {
+    /// Precedence when several catalog services list the same exe (e.g.
+    /// `cod.exe` for four Call of Duty titles; generic names like
+    /// `Agent.exe`/`javaw.exe`/`Launcher.exe` are unique in the catalog but
+    /// a custom service can collide). Both engines MUST use this ranking,
+    /// and ties go to the FIRST service in catalog order in both engines
+    /// (WinDivert keeps the first entry, sing-box emits in this order and
+    /// first match wins). Strongest wins: block > TCP-via-config proxy >
+    /// shunt (selective) > UDP-only proxy > direct.
+    pub fn shared_exe_rank(&self) -> u8 {
+        match self.action {
+            RoutingAction::Block => 4,
+            RoutingAction::Proxy => match self.routing_mode {
+                AppRoutingMode::Shunt => 2,
+                AppRoutingMode::Custom => match (self.tcp_route, self.udp_route) {
+                    (ProtocolRoute::Config, _) => 3,
+                    (_, ProtocolRoute::Config) => 1,
+                    _ => 0,
+                },
+                AppRoutingMode::Full | AppRoutingMode::GameplayDirect => 3,
+            },
+            RoutingAction::Direct if self.udp_boost => 1,
+            RoutingAction::Direct => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleListType {
@@ -583,6 +610,68 @@ impl Store {
         self.node_socks_ports != before
     }
 
+    /// Merge retired catalog ids into their replacement. Discord used to be
+    /// three services (discord / discord-voice / discord-media) sharing
+    /// Discord.exe, so their rules fought: update/check TCP and voice UDP
+    /// could follow different assignments per engine. It is one service
+    /// now; fold any stored voice/media rule into `discord`, keeping the
+    /// strongest action (block > proxy > direct; ties prefer `discord`,
+    /// then voice, then media) with that rule's mode/node choices,
+    /// OR-ing udp_boost and summing byte counters. Favorites and custom
+    /// services referencing the retired ids are folded/dropped the same
+    /// way. Idempotent; returns true when anything changed.
+    pub fn migrate_legacy_service_ids(&mut self) -> bool {
+        const RETIRED: [&str; 2] = ["discord-voice", "discord-media"];
+        let mut changed = false;
+        let mut candidates: Vec<AppRuleState> = Vec::new();
+        if let Some(r) = self.app_rules.remove("discord") {
+            candidates.push(r);
+        }
+        for id in RETIRED {
+            if let Some(r) = self.app_rules.remove(id) {
+                candidates.push(r);
+                changed = true;
+            }
+        }
+        if !candidates.is_empty() {
+            let rank = |r: &AppRuleState| match r.action {
+                RoutingAction::Block => 2,
+                RoutingAction::Proxy => 1,
+                RoutingAction::Direct => 0,
+            };
+            // max_by_key returns the LAST maximum; iterate reversed so the
+            // earliest candidate (discord > voice > media) wins ties.
+            let mut merged = candidates
+                .iter()
+                .rev()
+                .max_by_key(|r| rank(r))
+                .unwrap()
+                .clone();
+            merged.udp_boost = candidates.iter().any(|r| r.udp_boost);
+            merged.bytes_down = candidates.iter().map(|r| r.bytes_down).sum();
+            merged.bytes_up = candidates.iter().map(|r| r.bytes_up).sum();
+            if self.app_rules.insert("discord".into(), merged).is_none() && candidates.len() > 1 {
+                changed = true;
+            }
+        }
+        let fav_before = self.favorites.clone();
+        for f in self.favorites.iter_mut() {
+            if RETIRED.contains(&f.as_str()) {
+                *f = "discord".into();
+            }
+        }
+        self.favorites.dedup();
+        // dedup only removes consecutive dupes; do a stable unique pass.
+        let mut seen = std::collections::HashSet::new();
+        self.favorites.retain(|f| seen.insert(f.clone()));
+        changed |= self.favorites != fav_before;
+        let cs_before = self.custom_services.len();
+        self.custom_services
+            .retain(|svc| !RETIRED.contains(&svc.id.as_str()));
+        changed |= self.custom_services.len() != cs_before;
+        changed
+    }
+
     /// Drop per-node ports and app node assignments that point at nodes
     /// which no longer exist. Returns true when anything changed.
     pub fn prune_node_refs(&mut self) -> bool {
@@ -635,6 +724,11 @@ pub struct ConnStatusPayload {
     /// (node id -> 127.0.0.1 port). Empty when disconnected.
     #[serde(default)]
     pub node_socks: HashMap<String, u16>,
+    /// Real end-to-end latency (ms) measured by the post-connect gate probe
+    /// through the active node's SOCKS. None until the probe passes — the
+    /// UI must not show a ping before then.
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
 }
 
 /// Result of a subscription/URI/file import.
@@ -787,6 +881,86 @@ mod tests {
         assert_ne!(store.node_socks_ports["a"], 2280);
         assert_ne!(store.node_socks_ports["a"], store.node_socks_ports["b"]);
         assert_eq!(store.node_socks_ports["b"], 2282);
+    }
+
+    fn app_rule(action: RoutingAction, node: Option<&str>, mode: AppRoutingMode) -> AppRuleState {
+        AppRuleState {
+            action,
+            node_id: node.map(str::to_string),
+            routing_mode: mode,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn discord_voice_media_rules_merge_into_discord() {
+        let mut store = Store::default();
+        // User had app=direct, voice=proxy on node-b (custom), media=proxy.
+        // Strongest action wins; voice beats media on tie, keeping its
+        // mode/node; counters sum; favorites fold and dedupe.
+        let mut voice = app_rule(RoutingAction::Proxy, Some("node-b"), AppRoutingMode::Custom);
+        voice.udp_boost = true;
+        voice.bytes_down = 10;
+        let mut media = app_rule(RoutingAction::Proxy, Some("node-c"), AppRoutingMode::Full);
+        media.bytes_down = 5;
+        store.app_rules.insert(
+            "discord".into(),
+            app_rule(RoutingAction::Direct, None, AppRoutingMode::Full),
+        );
+        store.app_rules.insert("discord-voice".into(), voice);
+        store.app_rules.insert("discord-media".into(), media);
+        store.favorites = vec!["discord-voice".into(), "steam".into(), "discord".into()];
+        assert!(store.migrate_legacy_service_ids());
+        assert!(!store.app_rules.contains_key("discord-voice"));
+        assert!(!store.app_rules.contains_key("discord-media"));
+        let d = &store.app_rules["discord"];
+        assert_eq!(d.action, RoutingAction::Proxy);
+        assert_eq!(d.node_id.as_deref(), Some("node-b"));
+        assert_eq!(d.routing_mode, AppRoutingMode::Custom);
+        assert!(d.udp_boost);
+        assert_eq!(d.bytes_down, 15);
+        assert_eq!(store.favorites, vec!["discord".to_string(), "steam".into()]);
+        // Idempotent.
+        assert!(!store.migrate_legacy_service_ids());
+    }
+
+    #[test]
+    fn discord_rule_alone_is_untouched_by_migration() {
+        let mut store = Store::default();
+        store.app_rules.insert(
+            "discord".into(),
+            app_rule(RoutingAction::Proxy, Some("n1"), AppRoutingMode::Full),
+        );
+        assert!(!store.migrate_legacy_service_ids());
+        assert_eq!(store.app_rules["discord"].node_id.as_deref(), Some("n1"));
+    }
+
+    #[test]
+    fn shared_exe_rank_orders_block_full_shunt_udp_direct() {
+        let r = |a, m| app_rule(a, None, m);
+        assert_eq!(
+            r(RoutingAction::Block, AppRoutingMode::Full).shared_exe_rank(),
+            4
+        );
+        assert_eq!(
+            r(RoutingAction::Proxy, AppRoutingMode::Full).shared_exe_rank(),
+            3
+        );
+        assert_eq!(
+            r(RoutingAction::Proxy, AppRoutingMode::GameplayDirect).shared_exe_rank(),
+            3
+        );
+        assert_eq!(
+            r(RoutingAction::Proxy, AppRoutingMode::Shunt).shared_exe_rank(),
+            2
+        );
+        let mut boost = r(RoutingAction::Direct, AppRoutingMode::Full);
+        boost.udp_boost = true;
+        assert_eq!(boost.shared_exe_rank(), 1);
+        assert_eq!(
+            r(RoutingAction::Direct, AppRoutingMode::Full).shared_exe_rank(),
+            0
+        );
     }
 
     #[test]

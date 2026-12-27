@@ -435,11 +435,12 @@ impl RuleSet {
 /// the UI.
 ///
 /// Exe names listed by several catalog services share one entry: the engine
-/// attributes traffic by exe name, so the highest [`ExeRule::rank`] wins (a
-/// Direct entry for "Discord CDN" must not undo Proxy on "Discord").
-/// ponytail: per-service disambiguation of a shared exe (e.g. `cod.exe`) is
-/// impossible from socket events alone; upgrade path = per-connection
-/// attribution if it ever matters.
+/// attributes traffic by exe name, so the highest rank wins and ties go to
+/// the FIRST service in catalog order — the same precedence sing-box TUN
+/// uses (`AppRuleState::shared_exe_rank`, first match wins), so a shared
+/// exe (e.g. `cod.exe`) follows the same rule in both engines.
+/// ponytail: per-service disambiguation of a shared exe is impossible from
+/// socket events alone; upgrade path = per-connection attribution.
 ///
 /// `node_socks` maps node id -> local SOCKS5 port for the nodes that are
 /// currently running; `active_node_id` is the node unassigned programs and
@@ -531,7 +532,7 @@ pub fn build_rule_set(
             let exe = exe.to_lowercase();
             if exes
                 .get(&exe)
-                .is_none_or(|cur| exe_rule.rank() >= cur.rank())
+                .is_none_or(|cur| exe_rule.rank() > cur.rank())
             {
                 exes.insert(exe, exe_rule.clone());
             }
@@ -1784,6 +1785,34 @@ mod tests {
         assert_eq!(
             rules.exes["discord.exe"].service.as_deref(),
             Some("discord")
+        );
+    }
+
+    #[test]
+    fn shared_exe_tie_goes_to_first_catalog_service() {
+        // cod.exe is listed by four CoD titles: equal rank -> first in
+        // catalog order wins, matching sing-box first-match emission.
+        let mut store = Store::default();
+        let mut catalog = Vec::new();
+        for (id, node) in [("cod-warzone", "node-a"), ("cod-bo6", "node-b")] {
+            store
+                .app_rules
+                .insert(id.into(), rule(RoutingAction::Proxy, Some(node)));
+            catalog.push(app(id, "cod.exe"));
+        }
+        let node_socks = HashMap::from([
+            ("node-a".to_string(), 1081u16),
+            ("node-b".to_string(), 1082u16),
+        ]);
+        let rules = build_rule_set(&store, &catalog, &node_socks, "node-a");
+        assert_eq!(
+            rules.exes["cod.exe"].service.as_deref(),
+            Some("cod-warzone")
+        );
+        let dst = "8.8.8.8".parse().unwrap();
+        assert_eq!(
+            rules.decide(Some("cod.exe"), dst, true).socks,
+            Some("127.0.0.1:1081".parse().unwrap())
         );
     }
 

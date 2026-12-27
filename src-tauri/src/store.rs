@@ -34,6 +34,8 @@ impl StoreFile {
     /// changed (and must be re-saved).
     fn migrate(&self, store: &mut Store) -> bool {
         let mut changed = false;
+        // v0.3.25: Discord merged into one catalog service.
+        changed |= store.migrate_legacy_service_ids();
         let n0 = store.nodes.len();
         // v0.3.0 shipped preset nodes/subscriptions pointing at
         // `px2proxy.net` — a domain that never resolved. Connecting to them

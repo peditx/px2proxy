@@ -673,47 +673,48 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     udpRecommended: false,
   },
 
-  // ===== DISCORD & VOICE (5) =====
+  // ===== DISCORD & VOICE (3) =====
+  // Discord is ONE service: the update/check (updater_bootstrap /
+  // updater_launcher, TCP) and voice/media (Discord.exe, UDP) are the same
+  // app, so they share one rule. Splitting it into app/voice/CDN entries
+  // made the three rules fight over Discord.exe. Default Full: update TCP
+  // and voice UDP both need the config; the user can change mode/routes.
   {
     id: 'discord',
-    name: 'Discord App',
+    name: 'Discord',
     category: 'discord',
     logoKey: 'discord',
     brandColor: '#5865F2',
-    executables: ['Discord.exe', 'updater_bootstrap.exe', 'updater_launcher.exe'],
-    domains: ['discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net', 'discord.media'],
+    executables: [
+      'Discord.exe',
+      'DiscordPTB.exe',
+      'DiscordCanary.exe',
+      'updater_bootstrap.exe',
+      'updater_launcher.exe',
+    ],
+    domains: [
+      'discord.com',
+      'discord.gg',
+      'discordapp.com',
+      'discordapp.net',
+      'discord.media',
+      'rtc.discord.gg',
+      'cdn.discordapp.com',
+      'media.discordapp.net',
+    ],
     iconSlug: 'discord',
     udpRecommended: true,
+    defaultRoutingMode: 'full',
   },
   {
-    id: 'discord-voice',
-    name: 'Discord Voice (UDP)',
-    category: 'discord',
-    logoKey: 'discord',
-    brandColor: '#4752C4',
-    executables: ['Discord.exe'],
-    domains: ['discord.media', 'rtc.discord.gg'],
-    iconSlug: 'discord',
-    udpRecommended: true,
-  },
-  {
-    id: 'discord-media',
-    name: 'Discord CDN & Stream',
-    category: 'discord',
-    logoKey: 'discord',
-    brandColor: '#3B45A8',
-    executables: ['Discord.exe'],
-    domains: ['cdn.discordapp.com', 'media.discordapp.net'],
-    iconSlug: 'discord',
-    udpRecommended: false,
-  },
-  {
+    // BetterDiscord is a mod injected into Discord itself; it has no exe of
+    // its own, so it is domain-only (Discord's exes belong to `discord`).
     id: 'betterdiscord',
     name: 'BetterDiscord',
     category: 'discord',
     logoKey: 'betterdiscord',
     brandColor: '#3A71C1',
-    executables: ['DiscordPTB.exe', 'DiscordCanary.exe'],
+    executables: [],
     domains: ['betterdiscord.app'],
     iconSlug: 'betterdiscord',
     udpRecommended: false,
@@ -1452,8 +1453,6 @@ export function getInitialAppRules(): Record<string, AppRuleState> {
     'apex',
     'minecraft',
     'discord',
-    'discord-voice',
-    'discord-media',
     'steam',
     'epic',
     'battlenet',

@@ -87,6 +87,7 @@ const IDLE_STATUS: ConnStatusPayload = {
   localSocks: null,
   localHttp: null,
   nodeSocks: {},
+  latencyMs: null,
 };
 
 // Display-only node shown until the user imports their first profile.
@@ -143,6 +144,8 @@ export default function App() {
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [isProbing, setIsProbing] = useState(false);
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
+  // Persistent connection error (never a silent failure / tiny toast).
+  const [connectError, setConnectError] = useState<string | null>(null);
 
   const showWindowHint = useCallback((msg: string) => {
     setWindowNotice(msg);
@@ -177,7 +180,23 @@ export default function App() {
     const t = window.setInterval(() => {
       void api.getLogs().then(setLogs).catch(() => undefined);
     }, 2500);
-    return () => window.clearInterval(t);
+    // Live connection status: the backend gate flips Connecting ->
+    // Connected/Error asynchronously and a core can die later; without
+    // polling the UI would keep showing a stale Connected forever.
+    const st = window.setInterval(() => {
+      void api
+        .getStatus()
+        .then((s) => {
+          setStatus(s);
+          if (s.status === 'error' && s.error) setConnectError(s.error);
+          if (s.status === 'connected') setConnectError(null);
+        })
+        .catch(() => undefined);
+    }, 1000);
+    return () => {
+      window.clearInterval(t);
+      window.clearInterval(st);
+    };
   }, [reload]);
 
   const allServices = useMemo(
@@ -288,28 +307,46 @@ export default function App() {
   const handleToggleConnection = useCallback(async () => {
     if (busy || status.status === 'connecting') return;
     setBusy(true);
+    setConnectError(null);
     try {
       if (status.status === 'connected') {
         setStatus(await api.disconnect());
         setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false });
       } else {
-        setStatus(await api.connect(activeNode.id || null));
-        if (settings.healthCheckEnabled) void handleRunHealthCheck();
+        // Immediate visible reaction, before the backend even answers.
+        setStatus((prev) => ({
+          ...prev,
+          status: 'connecting',
+          nodeId: activeNode.id || null,
+          nodeName: activeNode.name || null,
+          error: null,
+          latencyMs: null,
+        }));
+        const st = await api.connect(activeNode.id || null);
+        setStatus(st);
+        if (st.status === 'error') {
+          setConnectError(st.error ?? t.connectFailed);
+        } else if (settings.healthCheckEnabled) {
+          void handleRunHealthCheck();
+        }
       }
     } catch (e) {
-      showWindowHint(String(e));
+      // Clear, persistent error with the backend's reason — never silent.
+      setConnectError(String(e));
+      setStatus((prev) => ({ ...prev, status: 'error', error: String(e) }));
       void reload();
     } finally {
       setBusy(false);
     }
   }, [
     activeNode.id,
+    activeNode.name,
     busy,
     handleRunHealthCheck,
     reload,
     settings.healthCheckEnabled,
-    showWindowHint,
     status.status,
+    t.connectFailed,
   ]);
 
   useEffect(() => {
@@ -622,7 +659,7 @@ export default function App() {
       .connect(status.nodeId ?? null)
       .then(setStatus)
       .catch((e) => {
-        showWindowHint(String(e));
+        setConnectError(String(e));
         void reload();
       });
   }, [routingKey, settings.tunMode, status.status, status.nodeId, showWindowHint, reload]);
@@ -889,7 +926,8 @@ export default function App() {
                 appRules={appRules}
                 favorites={favorites}
                 healthStatus={healthStatus}
-                pingMs={pingMs}
+                pingMs={pingMs ?? (status.latencyMs !== null ? Math.round(status.latencyMs) : null)}
+                connectError={connectError ?? (status.status === 'error' ? status.error : null)}
                 onToggleConnection={handleToggleConnection}
                 onChangeMode={(mode: RoutingMode) => void handleUpdateSettings({ routingMode: mode })}
                 onRunHealthCheck={handleRunHealthCheck}

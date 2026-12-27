@@ -1192,8 +1192,14 @@ pub async fn connect(
     });
     drop(tunnel);
 
+    // NOT Connected yet: cores being up (or a SOCKS port accepting a
+    // handshake — Aether binds before WARP registration finishes) does not
+    // mean traffic flows. Stay in Connecting until the gate probe passes
+    // end-to-end through the active node's own SOCKS; the UI polls
+    // get_status and shows Connecting, then Connected with the real
+    // latency, or Error with the reason. Never a silent/fake Connected.
     let status = ConnStatusPayload {
-        status: ConnStatus::Connected,
+        status: ConnStatus::Connecting,
         node_id: Some(node.id.clone()),
         node_name: Some(node.name.clone()),
         core: Some(format!("{:?}", node.core)),
@@ -1204,48 +1210,45 @@ pub async fn connect(
         local_socks: Some(settings.local_port),
         local_http: Some(settings.local_port),
         node_socks: node_socks.clone(),
+        latency_ms: None,
     };
     *state.status.write().await = status.clone();
     logs::record(
         LogLevel::Info,
         "tunnel",
         format!(
-            "connected — active {} via {}, {} config(s) running with their own SOCKS port",
+            "cores up — active {} via {}, {} config(s) running; verifying the tunnel actually carries traffic…",
             node.name,
             node.protocol,
             node_socks.len()
         ),
     );
 
-    // Honest gate: "Connected" must mean the tunnel actually carries traffic.
-    // Aether binds its SOCKS port while WARP registration is still running and
-    // can die mid-registration, so watch the relevant core children and probe
-    // through the tunnel on a retry window; on failure flip to Error with the
-    // core's own last words and tear down, instead of showing a silently
-    // dead tunnel. Once TCP passes, verify UDP through the active node's own
-    // SOCKS port and log honestly if it does not carry (a TCP-only config
-    // stays connected, but the user is told games will not work on it).
     {
         let app2 = app.clone();
         let active_port_gate = active_port;
         tauri::async_runtime::spawn(async move {
             let state = app2.state::<AppState>();
-            let local_port = {
-                let s = state.store.read().await;
-                s.settings.local_port
-            };
-            let proxy = format!("http://127.0.0.1:{local_port}");
             let timeout = std::time::Duration::from_secs(8);
-            // Honest probe: a real HTTPS request through the tunnel (not the
-            // optimistic SOCKS CONNECT). generate_204 is the reliable target.
-            let probe_url = "https://www.google.com/generate_204";
-            // Checkpoints in seconds from connect: early ones catch dead
-            // cores, the tail covers slow WARP registration on filtered nets.
-            let checkpoints = [2.0f64, 6.0, 15.0, 30.0, 60.0, 90.0];
+            // Early checkpoints catch dead cores; the tail covers slow
+            // Aether/WARP registration on filtered networks.
+            let checkpoints = [0.0f64, 2.0, 6.0, 15.0, 30.0, 60.0, 90.0];
             let mut prev = 0.0;
+            let mut passed_ms: Option<f64> = None;
             for cp in checkpoints {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(cp - prev)).await;
-                prev = cp;
+                if cp > prev {
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(cp - prev)).await;
+                    prev = cp;
+                }
+                // User disconnected / reconnected meanwhile: abandon.
+                {
+                    let st = state.status.read().await;
+                    if st.started_at_ms != Some(started_at)
+                        || !matches!(st.status, ConnStatus::Connecting)
+                    {
+                        return;
+                    }
+                }
                 if core_died(&state).await {
                     let words = core_last_words(&state).await;
                     gate_fail(
@@ -1256,41 +1259,93 @@ pub async fn connect(
                     .await;
                     return;
                 }
-                match crate::health::probe_real(&proxy, probe_url, timeout).await {
+                match crate::health::probe_via_socks(active_port_gate, timeout).await {
                     Ok(ms) => {
-                        logs::record(
-                            LogLevel::Info,
-                            "health",
-                            format!("post-connect check ok — {ms:.0} ms through the tunnel"),
-                        );
-                        match crate::proxy::socks5::udp_probe(active_port_gate, std::time::Duration::from_secs(5)).await {
-                            Ok(d) => logs::record(
-                                LogLevel::Info,
-                                "health",
-                                format!("UDP check ok — DNS round-trip through the active config in {:.0} ms", d.as_secs_f64() * 1000.0),
-                            ),
-                            Err(e) => logs::record(
-                                LogLevel::Warn,
-                                "health",
-                                format!("UDP is NOT carrying through the active config ({e:#}) — TCP works, but games/voice on this config will not"),
-                            ),
-                        }
-                        return;
+                        passed_ms = Some(ms);
+                        break;
                     }
                     Err(e) => logs::record(
                         LogLevel::Warn,
                         "health",
-                        format!("post-connect check at {cp:.0}s — not through yet: {e:#}"),
+                        format!("connect check at {cp:.0}s — not through yet: {e:#}"),
                     ),
                 }
             }
-            let words = core_last_words(&state).await;
-            gate_fail(
-                &state,
-                started_at,
-                format!("connected, but the tunnel is not carrying traffic{words}"),
+            let Some(ms) = passed_ms else {
+                let words = core_last_words(&state).await;
+                gate_fail(
+                    &state,
+                    started_at,
+                    format!(
+                        "connection failed: the tunnel is not carrying traffic (no answer through the active config's SOCKS){words}"
+                    ),
+                )
+                .await;
+                return;
+            };
+            // Flip to Connected only if this is still the same session.
+            {
+                let mut st = state.status.write().await;
+                if st.started_at_ms != Some(started_at)
+                    || !matches!(st.status, ConnStatus::Connecting)
+                {
+                    return;
+                }
+                st.status = ConnStatus::Connected;
+                st.latency_ms = Some(ms);
+                st.error = None;
+            }
+            logs::record(
+                LogLevel::Info,
+                "health",
+                format!("connected — verified end-to-end through the active config, {ms:.0} ms"),
+            );
+            match crate::proxy::socks5::udp_probe(
+                active_port_gate,
+                std::time::Duration::from_secs(5),
             )
-            .await;
+            .await
+            {
+                Ok(d) => logs::record(
+                    LogLevel::Info,
+                    "health",
+                    format!(
+                        "UDP check ok — DNS round-trip through the active config in {:.0} ms",
+                        d.as_secs_f64() * 1000.0
+                    ),
+                ),
+                Err(e) => logs::record(
+                    LogLevel::Warn,
+                    "health",
+                    format!("UDP is NOT carrying through the active config ({e:#}) — TCP works, but games/voice on this config will not"),
+                ),
+            }
+            // Core-death watcher for the life of this session: if a core
+            // the connection depends on dies later, flip to Error and tear
+            // down instead of leaving a fake Connected; dead non-active
+            // cores are pruned from the advertised SOCKS map.
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                {
+                    let st = state.status.read().await;
+                    if st.started_at_ms != Some(started_at)
+                        || !matches!(st.status, ConnStatus::Connected)
+                    {
+                        return;
+                    }
+                }
+                if core_died(&state).await {
+                    let words = core_last_words(&state).await;
+                    gate_fail(
+                        &state,
+                        started_at,
+                        format!("connection lost: the core exited{words}"),
+                    )
+                    .await;
+                    return;
+                }
+                prune_dead_sessions(&state).await;
+            }
         });
     }
 
@@ -1346,12 +1401,59 @@ async fn core_last_words(state: &State<'_, AppState>) -> String {
     }
 }
 
+/// Remove dead non-active core sessions and stop advertising their SOCKS
+/// ports, so the UI never shows an endpoint that no longer exists.
+async fn prune_dead_sessions(state: &State<'_, AppState>) {
+    let mut dead: Vec<String> = Vec::new();
+    {
+        let mut tunnel = state.tunnel.lock().await;
+        let Some(t) = tunnel.as_mut() else { return };
+        let active = t.active_node_id.clone();
+        t.sessions.retain_mut(|s| {
+            let is_active = s.node_id.as_deref() == Some(active.as_str());
+            if is_active || s.is_main() {
+                return true;
+            }
+            let exited = s
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+            if exited {
+                if let Some(id) = &s.node_id {
+                    dead.push(id.clone());
+                    t.node_socks.remove(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if !dead.is_empty() {
+        let mut st = state.status.write().await;
+        for id in &dead {
+            st.node_socks.remove(id);
+        }
+        drop(st);
+        logs::record(
+            LogLevel::Warn,
+            "tunnel",
+            format!(
+                "non-active core(s) exited and were removed: {}",
+                dead.join(", ")
+            ),
+        );
+    }
+}
+
 /// Flip a Connected session to Error and tear it down — but only while it is
 /// still the same session (the user may have disconnected or reconnected).
 async fn gate_fail(state: &State<'_, AppState>, started_at: i64, msg: String) {
     {
         let st = state.status.read().await;
-        if !matches!(st.status, ConnStatus::Connected) || st.started_at_ms != Some(started_at) {
+        if !matches!(st.status, ConnStatus::Connected | ConnStatus::Connecting)
+            || st.started_at_ms != Some(started_at)
+        {
             return;
         }
     }

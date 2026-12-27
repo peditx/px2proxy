@@ -28,7 +28,15 @@ pub async fn probe_real(proxy: &str, url: &str, timeout: Duration) -> Result<f64
         .build()
         .context("proxy client build failed")?;
     let start = Instant::now();
-    let resp = client.get(url).send().await.context("tunnel probe failed")?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .context("tunnel probe failed")?;
+    let status = resp.status();
+    if status.as_u16() >= 400 {
+        anyhow::bail!("tunnel probe got HTTP {status}");
+    }
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     drop(resp);
     Ok(ms)
@@ -58,9 +66,15 @@ async fn http_get_via(
 
 /// Resolve the public exit IP + country through the tunnel.
 pub async fn exit_info(upstream: &Upstream) -> Result<(String, Option<String>)> {
-    let ip_body = http_get_via(upstream, "api.ipify.org", 80, "/?format=json", "api.ipify.org")
-        .await
-        .context("exit ip fetch failed")?;
+    let ip_body = http_get_via(
+        upstream,
+        "api.ipify.org",
+        80,
+        "/?format=json",
+        "api.ipify.org",
+    )
+    .await
+    .context("exit ip fetch failed")?;
     let ip: Value = serde_json::from_str(&ip_body).context("exit ip not JSON")?;
     let ip = ip
         .get("ip")
@@ -127,7 +141,11 @@ pub async fn run_health_check(
     }
 
     // Custom targets from settings.health_check_host can be a comma list.
-    for extra in check_host.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    for extra in check_host
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         if extra == check_host {
             continue;
         }
@@ -150,4 +168,52 @@ pub async fn run_health_check(
 pub(crate) fn health_url(host: &str, port: u16) -> String {
     let scheme = if port == 80 { "http" } else { "https" };
     format!("{scheme}://{host}/")
+}
+/// End-to-end probe through one node's own SOCKS5 port: SOCKS CONNECT to
+/// www.google.com:80, plain-HTTP GET /generate_204, require HTTP 204.
+/// This is the gate that decides "Connected" — a core (notably Aether,
+/// which binds its SOCKS port before WARP registration finishes) is not
+/// connected just because its port accepts a handshake.
+pub async fn probe_via_socks(socks_port: u16, timeout: Duration) -> Result<f64> {
+    let upstream = Upstream::Core {
+        host: "127.0.0.1".into(),
+        port: socks_port,
+    };
+    let start = Instant::now();
+    let fut = async {
+        let mut stream =
+            socks5::dial_upstream(&upstream, &("www.google.com".to_string(), 80)).await?;
+        stream
+            .write_all(
+                b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await?;
+        let head = String::from_utf8_lossy(&buf[..n]).to_string();
+        let code: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .context("probe response had no HTTP status")?;
+        if code != 204 {
+            anyhow::bail!("probe through SOCKS got HTTP {code}, expected 204");
+        }
+        Ok::<f64, anyhow::Error>(start.elapsed().as_secs_f64() * 1000.0)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .context("probe through SOCKS timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_via_socks_fails_on_dead_port() {
+        // Nothing listens here: must error, never report a fake latency.
+        let r = probe_via_socks(9, Duration::from_secs(2)).await;
+        assert!(r.is_err());
+    }
 }

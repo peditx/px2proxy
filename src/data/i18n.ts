@@ -5,6 +5,7 @@ export interface TranslationDict {
   connect: string;
   disconnect: string;
   connecting: string;
+  connectFailed: string;
   connected: string;
   disconnected: string;
   protected: string;
@@ -209,6 +210,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     connect: 'Connect',
     disconnect: 'Disconnect',
     connecting: 'Connecting...',
+    connectFailed: 'Connection failed',
     connected: 'Connected',
     disconnected: 'Disconnected',
     protected: 'Tunnel Active',
@@ -420,6 +422,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     connect: 'اتصال',
     disconnect: 'قطع اتصال',
     connecting: 'در حال اتصال...',
+    connectFailed: 'اتصال ناموفق بود',
     connected: 'متصل',
     disconnected: 'قطع',
     protected: 'تونل فعال است',
@@ -631,6 +634,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     connect: 'Подключить',
     disconnect: 'Отключить',
     connecting: 'Подключение...',
+    connectFailed: 'Не удалось подключиться',
     connected: 'Подключено',
     disconnected: 'Отключено',
     protected: 'Туннель активен',
@@ -842,6 +846,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     connect: '连接',
     disconnect: '断开',
     connecting: '连接中...',
+    connectFailed: '连接失败',
     connected: '已连接',
     disconnected: '未连接',
     protected: '隧道已激活',

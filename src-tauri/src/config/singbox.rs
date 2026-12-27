@@ -453,13 +453,19 @@ fn tun_rules(
 
     // 3b. Per-app proxy/direct rules, with udp_boost as a UDP-only rule
     //     placed before the app's main rule.
-    // First match wins, so for an exe shared by several services the order is
-    // proxy, then udp_boost, then direct (same ranking as `ExeRule::rank`).
+    // First match wins, so emit strongest first using the shared ranking
+    // (`AppRuleState::shared_exe_rank`): block (above) > TCP-via-config
+    // proxy > shunt > UDP-only proxy > direct. The sort is stable, so ties
+    // keep catalog order — exactly WinDivert's tie-break for a shared exe.
     let mut ordered: Vec<&ServiceApp> = catalog.iter().collect();
-    ordered.sort_by_key(|svc| match store.app_rules.get(&svc.id) {
-        Some(r) if r.action == RoutingAction::Proxy => 0,
-        Some(r) if r.udp_boost => 1,
-        _ => 2,
+    ordered.sort_by_key(|svc| {
+        std::cmp::Reverse(
+            store
+                .app_rules
+                .get(&svc.id)
+                .map(|r| r.shared_exe_rank())
+                .unwrap_or(0),
+        )
     });
     let mut proxied_domains: Vec<String> = Vec::new();
     for svc in ordered {

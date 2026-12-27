@@ -41,6 +41,8 @@ interface OverviewViewProps {
   healthStatus: { googleMs: number | null; cloudflareMs: number | null; checking: boolean };
   /** Live reference ping (ms), polled by App — never a stored value. */
   pingMs: number | null;
+  /** Persistent connection error with reason; null when fine. */
+  connectError: string | null;
   onToggleConnection: () => void;
   onChangeMode: (mode: RoutingMode) => void;
   onRunHealthCheck: () => void;
@@ -117,7 +119,6 @@ const STREAM_DECK_IDS = [
   'fortnite',
   'minecraft',
   'discord',
-  'discord-voice',
   'steam',
   'epic',
   'chatgpt',
@@ -139,6 +140,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   favorites,
   healthStatus,
   pingMs,
+  connectError,
   onToggleConnection,
   onChangeMode,
   onRunHealthCheck,
@@ -224,12 +226,22 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               ) : (
                 <ShieldOff className="h-4 w-4 text-[#6C7787]" />
               )}
-              <span className={isConnected ? 'text-[#A3E635]' : 'text-[#9BA6B6]'}>
+              <span
+                className={
+                  connectError && !isConnecting && !isConnected
+                    ? 'text-[#F87171]'
+                    : isConnected
+                      ? 'text-[#A3E635]'
+                      : 'text-[#9BA6B6]'
+                }
+              >
                 {isConnecting
                   ? t.connecting
                   : isConnected
                     ? t.protected
-                    : t.unprotected}
+                    : connectError
+                      ? t.connectFailed
+                      : t.unprotected}
               </span>
             </div>
 
@@ -305,7 +317,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       : 'border-[#334155] bg-gradient-to-b from-[#1A2230] to-[#0D1219] text-[#F1F5F9] shadow-[inset_0_2px_0_rgba(255,255,255,0.08),0_12px_32px_rgba(0,0,0,0.65)] hover:border-[#A3E635] hover:text-[#A3E635] hover:scale-[1.03]'
                 }`}
               >
-                <Power className="h-10 w-10 transition-transform duration-150 group-active:scale-95" strokeWidth={2.4} />
+                <Power className={`h-10 w-10 transition-transform duration-150 group-active:scale-95 ${isConnecting ? 'animate-spin' : ''}`} strokeWidth={2.4} />
                 <span className="font-display text-sm font-bold uppercase tracking-widest">
                   {isConnecting
                     ? 'SYNC'
@@ -315,6 +327,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </span>
               </button>
             </div>
+
+            {connectError && !isConnecting && !isConnected && (
+              <div
+                role="alert"
+                className="relative z-10 mx-auto mt-1 max-w-md rounded-lg border border-[#7F1D1D] bg-[#2A0E0E]/90 px-3 py-2 text-center text-xs leading-snug text-[#FCA5A5]"
+              >
+                <span className="font-semibold">{t.connectFailed}: </span>
+                <span className="break-words">{connectError}</span>
+              </div>
+            )}
 
             {/* Esports Readout Bar */}
             <div className="mt-1 flex items-center gap-6">
