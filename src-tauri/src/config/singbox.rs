@@ -6,19 +6,71 @@ use crate::models::{
 use anyhow::Result;
 use serde_json::{json, Value};
 
-/// Build the sing-box config.
+/// Outbound tag for a node id inside the main sing-box process.
+pub fn node_tag(node_id: &str) -> String {
+    let clean: String = node_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("out-{clean}")
+}
+
+fn inbound_tag(node_id: &str) -> String {
+    let clean: String = node_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("in-{clean}")
+}
+
+/// Result of building the multi-node sing-box config: which nodes made it in
+/// and which were skipped (with the reason), so one bad config can never
+/// take the others down with it.
+pub struct MultiConfig {
+    pub value: Value,
+    pub included: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Build the sing-box config for ALL sing-box-family nodes at once.
+///
+/// Every node gets its own outbound (tag `out-<id>`) and its own mixed
+/// SOCKS5+HTTP inbound on its assigned port, with a route rule pinning that
+/// inbound to that outbound — so `127.0.0.1:<port>` always exits through
+/// exactly that config, TCP and UDP alike.
+///
+/// `external` lists Xray/PattN/Aether nodes that already run as their own
+/// process on the given SOCKS port. In TUN mode they also get a `socks`
+/// outbound here, so TUN per-app rules can route a game to them; the port
+/// exposed to the user stays the external core's own (no double chain).
+/// Outside TUN mode they are not referenced at all.
 ///
 /// When `tun` is on (Wintun mode), per-app split routing is expressed as
 /// sing-box `process_name` route rules built from the same store + catalog
-/// the WinDivert engine uses (`capture::build_rule_set`), so both engines
-/// honour identical app rules:
-///   - action Proxy  -> all of the app's traffic via the tunnel
+/// the WinDivert engine uses, so both engines honour identical app rules:
+///   - action Proxy  -> all of the app's traffic via its assigned node
+///     (or the active node when unassigned; blocked when the assigned
+///     node is not running, never silently rerouted)
 ///   - action Direct -> direct (explicit, so Full mode still excludes it)
 ///   - action Block  -> blocked
-///   - udp_boost     -> only the app's UDP via the tunnel, TCP per action
-/// In Split mode the route final is `direct`; in Full/SystemProxy it is the
-/// tunnel. Requires sing-box >= 1.12 (new DNS server format, rule actions,
-/// WireGuard as an endpoint).
+///   - udp_boost     -> only the app's UDP via its assigned node
+/// Domain services, custom include rules and the Full-mode final use the
+/// active node; the Split final stays direct. DNS detours via the active
+/// node. Requires sing-box >= 1.12.
+pub fn config_multi(
+    nodes: &[(ProxyNode, u16)],
+    external: &[(String, u16)],
+    active_id: &str,
+    settings: &ProxySettings,
+    tun: bool,
+    store: &Store,
+    catalog: &[ServiceApp],
+) -> MultiConfig {
+    config_multi_inner(nodes, external, active_id, settings, tun, store, catalog, None)
+}
+
+/// Single-node wrapper kept for existing callers/tests: one node, one mixed
+/// inbound, tags `user-out`/`mixed-in` as before.
 pub fn config(
     node: &ProxyNode,
     settings: &ProxySettings,
@@ -27,7 +79,33 @@ pub fn config(
     store: &Store,
     catalog: &[ServiceApp],
 ) -> Result<Value> {
-    let tag = "user-out";
+    let multi = config_multi_inner(
+        &[(node.clone(), mixed_port)],
+        &[],
+        &node.id,
+        settings,
+        tun,
+        store,
+        catalog,
+        Some(("user-out", "mixed-in")),
+    );
+    if let Some((_, why)) = multi.skipped.into_iter().next() {
+        anyhow::bail!(why);
+    }
+    Ok(multi.value)
+}
+
+fn config_multi_inner(
+    nodes: &[(ProxyNode, u16)],
+    external: &[(String, u16)],
+    active_id: &str,
+    settings: &ProxySettings,
+    tun: bool,
+    store: &Store,
+    catalog: &[ServiceApp],
+    tag_override: Option<(&str, &str)>,
+) -> MultiConfig {
+    use std::collections::HashMap;
     let split = matches!(settings.routing_mode, RoutingMode::Split | RoutingMode::Direct);
     let mut inbounds = Vec::new();
     let mut tun_addrs: Vec<String> = Vec::new();
@@ -65,36 +143,104 @@ pub fn config(
         }));
     }
 
-    // Mixed inbound: SOCKS5 + HTTP on one port.
-    // Note: sing-box mixed inbounds support UDP by default; no explicit "udp" field needed.
-    inbounds.push(json!({
-        "type": "mixed",
-        "tag": "mixed-in",
-        "listen": "127.0.0.1",
-        "listen_port": mixed_port,
-    }));
-
-    // WireGuard is an endpoint in modern sing-box, not an outbound. The tag
-    // stays the same, so route rules do not care which kind it is.
     let mut outbounds = Vec::new();
     let mut endpoints = Vec::new();
-    if node.protocol == ProtocolType::WireGuard {
-        endpoints.push(wireguard_endpoint(node, tag)?);
-    } else {
-        outbounds.push(outbound(node, tag)?);
+    let mut inbound_rules: Vec<Value> = Vec::new();
+    let mut tag_map: HashMap<String, String> = HashMap::new();
+    let mut included: Vec<String> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    let mut used_ports: Vec<u16> = Vec::new();
+
+    for (node, port) in nodes {
+        if used_ports.contains(port) {
+            skipped.push((node.id.clone(), format!("SOCKS port {port} already assigned")));
+            continue;
+        }
+        if node.host.trim().is_empty() || node.port == 0 {
+            skipped.push((node.id.clone(), "missing server host/port".to_string()));
+            continue;
+        }
+        let (tag, in_tag) = match tag_override {
+            Some((t, i)) => (t.to_string(), i.to_string()),
+            None => (node_tag(&node.id), inbound_tag(&node.id)),
+        };
+        // WireGuard is an endpoint in modern sing-box, not an outbound. The
+        // tag stays the same, so route rules do not care which kind it is.
+        let built = if node.protocol == ProtocolType::WireGuard {
+            wireguard_endpoint(node, &tag).map(|ep| {
+                endpoints.push(ep);
+            })
+        } else {
+            outbound(node, &tag).map(|ob| {
+                outbounds.push(ob);
+            })
+        };
+        if let Err(e) = built {
+            skipped.push((node.id.clone(), format!("{e:#}")));
+            continue;
+        }
+        used_ports.push(*port);
+        // Mixed inbound: SOCKS5 + HTTP on one port. sing-box mixed inbounds
+        // support UDP by default; no explicit "udp" field needed.
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": in_tag,
+            "listen": "127.0.0.1",
+            "listen_port": port,
+        }));
+        inbound_rules.push(json!({"inbound": [in_tag], "outbound": tag}));
+        tag_map.insert(node.id.clone(), tag);
+        included.push(node.id.clone());
     }
+
+    // External cores (Xray/PattN/Aether) as socks outbounds for TUN routing.
+    if tun {
+        for (node_id, port) in external {
+            if tag_map.contains_key(node_id) {
+                continue;
+            }
+            let tag = node_tag(node_id);
+            outbounds.push(json!({
+                "type": "socks",
+                "tag": tag,
+                "server": "127.0.0.1",
+                "server_port": port,
+                "version": "5",
+            }));
+            tag_map.insert(node_id.clone(), tag);
+        }
+    }
+
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
     outbounds.push(json!({"type": "block", "tag": "block"}));
 
-    let rules = if tun {
-        tun_rules(settings, store, catalog, tag, split, &tun_addrs)
-    } else {
-        Vec::new()
-    };
+    let active_tag = tag_map.get(active_id).cloned();
+
+    // Inbound rules first: whatever connects to a node's SOCKS port asked
+    // for that node — before sniff/DNS-hijack (so a DNS query through a
+    // node's SOCKS really travels through that node, which the UDP probe
+    // relies on) and before the self-process rule (it arrives from our own
+    // process and would otherwise go direct).
+    let mut rules = inbound_rules;
+    if tun {
+        rules.extend(tun_rules(
+            settings,
+            store,
+            catalog,
+            &tag_map,
+            active_tag.as_deref(),
+            split,
+            &tun_addrs,
+        ));
+    }
 
     let route = json!({
         "rules": rules,
-        "final": if tun && split { "direct" } else { tag },
+        "final": if tun && !split {
+            active_tag.clone().unwrap_or_else(|| "block".to_string())
+        } else {
+            "direct".to_string()
+        },
         "auto_detect_interface": true,
         // In TUN mode the system resolver is a loop: strict_route funnels every
         // DNS query into the TUN, so "local" resolves through the tunnel it is
@@ -103,9 +249,10 @@ pub fn config(
         "default_domain_resolver": if tun { "bootstrap" } else { "local" },
     });
 
+    let dns_tag = active_tag.as_deref().unwrap_or("direct");
     let mut root = json!({
         "log": {"disabled": false, "level": "warn", "timestamp": true},
-        "dns": dns_config(settings, store, catalog, tag, tun, split),
+        "dns": dns_config(settings, store, catalog, dns_tag, tun, split),
         "inbounds": inbounds,
         "outbounds": outbounds,
         "route": route,
@@ -114,7 +261,7 @@ pub fn config(
         root["endpoints"] = json!(endpoints);
     }
 
-    Ok(root)
+    MultiConfig { value: root, included, skipped }
 }
 
 fn list_outbound<'a>(list_type: RuleListType, tag: &'a str) -> &'a str {
@@ -132,10 +279,21 @@ fn tun_rules(
     settings: &ProxySettings,
     store: &Store,
     catalog: &[ServiceApp],
-    tag: &str,
+    tag_map: &std::collections::HashMap<String, String>,
+    active_tag: Option<&str>,
     split: bool,
     tun_addrs: &[String],
 ) -> Vec<Value> {
+    // Outbound for an app rule: its assigned node's tag, the active node's
+    // tag when unassigned, and "block" when the assigned node is not
+    // running — proxied traffic must never leak direct or exit elsewhere.
+    let app_outbound = |rule: &crate::models::AppRuleState| -> String {
+        match &rule.node_id {
+            Some(id) => tag_map.get(id).cloned().unwrap_or_else(|| "block".to_string()),
+            None => active_tag.unwrap_or("block").to_string(),
+        }
+    };
+    let tag = active_tag.unwrap_or("block");
     let mut rules: Vec<Value> = vec![
         json!({"action": "sniff"}),
         // All DNS goes through sing-box's DNS module (see dns_config), never
@@ -160,10 +318,8 @@ fn tun_rules(
         rules.push(json!({"ip_cidr": self_cidrs, "action": "reject", "method": "drop"}));
     }
 
-    // Whatever connects to the local proxy asked for the tunnel. It arrives
-    // from our own process, so this must precede the self-process rule below,
-    // which would otherwise send all of it direct.
-    rules.push(json!({"inbound": ["mixed-in"], "outbound": tag}));
+    // Per-node SOCKS inbound rules were emitted before these TUN rules (see
+    // config_multi_inner), so they win over the self-process rule below.
 
     // Never capture ourselves or the core: loop prevention on top of
     // auto_detect_interface.
@@ -245,7 +401,7 @@ fn tun_rules(
         match rule.action {
             RoutingAction::Block => {} // already emitted above
             RoutingAction::Proxy => {
-                rules.push(json!({"process_name": svc.executables, "outbound": tag}));
+                rules.push(json!({"process_name": svc.executables, "outbound": app_outbound(rule)}));
                 proxied_domains.extend(svc.domains.iter().cloned());
             }
             RoutingAction::Direct => {
@@ -253,7 +409,7 @@ fn tun_rules(
                     rules.push(json!({
                         "process_name": svc.executables,
                         "network": "udp",
-                        "outbound": tag,
+                        "outbound": app_outbound(rule),
                     }));
                 }
                 rules.push(json!({"process_name": svc.executables, "outbound": "direct"}));
@@ -695,11 +851,11 @@ mod tests {
         let mut store = Store::default();
         store.app_rules.insert(
             "overwatch2".into(),
-            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0 },
+            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0, node_id: None },
         );
         store.app_rules.insert(
             "discord".into(),
-            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0 },
+            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0, node_id: None },
         );
         let cfg = config(&node, &ProxySettings::default(), 2080, true, &store, &catalog).unwrap();
         assert_eq!(cfg["inbounds"][0]["stack"], "system");
@@ -732,11 +888,11 @@ mod tests {
         let mut store = Store::default();
         store.app_rules.insert(
             "discord".into(),
-            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0 },
+            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0, node_id: None },
         );
         store.app_rules.insert(
             "overwatch2".into(),
-            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0 },
+            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0, node_id: None },
         );
         // VLESS, VMess, Trojan and Shadowsocks all relay UDP (over their TCP
         // stream or natively), so nothing may force UDP around the node.
@@ -785,5 +941,62 @@ mod tests {
         // ipv6_protection is on by default: AAAA queries get an empty answer.
         let rules = dns["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| r["query_type"][0] == 28 && r["action"] == "predefined"));
+    }
+
+    #[test]
+    fn multi_node_config_gives_each_node_its_own_socks() {
+        use crate::models::AppRuleState;
+        let mut a = parse_uri("vless://abc@1.2.3.4:443#DE").unwrap().unwrap();
+        a.id = "node-de".into();
+        let mut b = parse_uri("hysteria2://pass@5.6.7.8:443#FI").unwrap().unwrap();
+        b.id = "node-fi".into();
+        // A broken node (no uuid) must be skipped, not kill the others.
+        let mut broken = a.clone();
+        broken.id = "node-broken".into();
+        broken.manual_fields.as_mut().unwrap().uuid = None;
+
+        let catalog = vec![svc("overwatch2", &["Overwatch.exe"]), svc("discord", &["Discord.exe"])];
+        let mut store = Store::default();
+        store.app_rules.insert(
+            "overwatch2".into(),
+            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0, node_id: Some("node-fi".into()) },
+        );
+        store.app_rules.insert(
+            "discord".into(),
+            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0, node_id: Some("node-gone".into()) },
+        );
+
+        let multi = config_multi(
+            &[(a, 2280), (b, 2282), (broken, 2284)],
+            &[("node-xray".to_string(), 2286)],
+            "node-de",
+            &ProxySettings::default(),
+            true,
+            &store,
+            &catalog,
+        );
+        assert_eq!(multi.included, vec!["node-de".to_string(), "node-fi".to_string()]);
+        assert_eq!(multi.skipped.len(), 1);
+        assert_eq!(multi.skipped[0].0, "node-broken");
+        let cfg = &multi.value;
+        // Distinct mixed inbounds on the assigned ports.
+        let inbounds = cfg["inbounds"].as_array().unwrap();
+        let ports: Vec<u64> = inbounds.iter().filter(|i| i["type"] == "mixed").map(|i| i["listen_port"].as_u64().unwrap()).collect();
+        assert_eq!(ports, vec![2280, 2282]);
+        // Inbound -> own outbound routes come before TUN process rules.
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["inbound"][0], "in-node-de");
+        assert_eq!(rules[0]["outbound"], "out-node-de");
+        assert_eq!(rules[1]["inbound"][0], "in-node-fi");
+        assert_eq!(rules[1]["outbound"], "out-node-fi");
+        // External Xray node is a socks outbound for TUN routing.
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        assert!(outbounds.iter().any(|o| o["tag"] == "out-node-xray" && o["type"] == "socks" && o["server_port"] == 2286));
+        // Per-app assigned node wins over the active node.
+        assert!(rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe" && r["outbound"] == "out-node-fi"));
+        // Assigned-but-not-running node blocks instead of leaking.
+        assert!(rules.iter().any(|r| r["process_name"][0] == "Discord.exe" && r["network"] == "udp" && r["outbound"] == "block"));
+        // Split final stays direct.
+        assert_eq!(cfg["route"]["final"], "direct");
     }
 }

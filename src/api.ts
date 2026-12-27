@@ -24,6 +24,8 @@ export interface ConnStatusPayload {
   exitCountry: string | null;
   localSocks: number | null;
   localHttp: number | null;
+  /** SOCKS5 port per running node id (only nodes currently up are present). */
+  nodeSocks: Record<string, number>;
 }
 
 export interface HealthSnapshot {
@@ -41,6 +43,7 @@ export interface ProbeResult {
   latencyMs: number;
   lossPercent: number;
   ok: boolean;
+  udpOk: boolean;
   error: string | null;
 }
 
@@ -71,6 +74,8 @@ export interface StoreShape {
   settings: ProxySettings;
   activeNodeId: string;
   favorites: string[];
+  /** Persisted SOCKS5 port assignment per node id. */
+  nodeSocksPorts: Record<string, number>;
 }
 
 export interface FullState {
@@ -134,8 +139,15 @@ export const api = {
   pingReference: () => invoke<number | null>('ping_reference'),
   probeAll: () => invoke<ProbeResult[]>('probe_all'),
 
-  setAppRule: (id: string, action: RoutingAction, udpBoost: boolean | null) =>
-    invoke<FullState>('set_app_rule', { id, action, udpBoost }),
+  // nodeId null/omitted clears the per-app config assignment (default/active
+  // node); callers that only change action/udpBoost must pass the app's
+  // current nodeId through so the assignment is preserved.
+  setAppRule: (
+    id: string,
+    action: RoutingAction,
+    udpBoost: boolean | null,
+    nodeId?: string | null,
+  ) => invoke<FullState>('set_app_rule', { id, action, udpBoost, nodeId: nodeId ?? null }),
   bulkAppRule: (ids: string[], action: RoutingAction) =>
     invoke<FullState>('bulk_app_rule', { ids, action }),
   addCustomApp: (app: ServiceApp) => invoke<FullState>('add_custom_app', { app }),

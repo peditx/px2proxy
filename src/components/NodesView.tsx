@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { Activity, Cloud, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
+import { Activity, Check, Cloud, Copy, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
 import type { AetherOptions, CoreEngine, ProxyNode, SubscriptionSource } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ImportProfileModal } from './ImportProfileModal';
 import { parseProxyUri } from '../data/nodes';
-import { api } from '../api';
+import { api, type ConnStatusPayload } from '../api';
 
 const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'hysteria2', 'aether'];
 
@@ -15,6 +15,7 @@ interface NodesViewProps {
   nodes: ProxyNode[];
   subscriptions: SubscriptionSource[];
   activeNodeId: string;
+  status: ConnStatusPayload;
   onSelectNode: (id: string) => void;
   onImportNodes: (nodes?: ProxyNode[], subscription?: SubscriptionSource) => void;
   onDeleteNode: (id: string) => void;
@@ -610,6 +611,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   nodes,
   subscriptions,
   activeNodeId,
+  status,
   onSelectNode,
   onImportNodes,
   onDeleteNode,
@@ -622,6 +624,20 @@ export const NodesView: React.FC<NodesViewProps> = ({
   const [showImportModal, setShowImportModal] = useState(false);
   const [showAetherModal, setShowAetherModal] = useState(false);
   const [editingNode, setEditingNode] = useState<ProxyNode | null>(null);
+  const [copiedSocksNodeId, setCopiedSocksNodeId] = useState<string | null>(null);
+
+  const handleCopySocks = async (nodeId: string, port: number) => {
+    try {
+      await navigator.clipboard.writeText(`127.0.0.1:${port}`);
+    } catch {
+      return;
+    }
+    setCopiedSocksNodeId(nodeId);
+    window.setTimeout(
+      () => setCopiedSocksNodeId((cur) => (cur === nodeId ? null : cur)),
+      1500,
+    );
+  };
 
   const visibleNodes = useMemo(
     () =>
@@ -796,6 +812,35 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
                       {node.gamingReady ? ` · ${t.profiles.gamingReady}` : ''}
                     </div>
+                    {status.nodeSocks?.[node.id] !== undefined && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
+                          {t.profiles.socksEndpoint}
+                        </span>
+                        <span dir="ltr" className="font-mono text-[11px] tnum text-[#A3E635]">
+                          127.0.0.1:{status.nodeSocks[node.id]}
+                        </span>
+                        <button
+                          onClick={() =>
+                            void handleCopySocks(node.id, status.nodeSocks[node.id])
+                          }
+                          aria-label={`${t.profiles.copySocksEndpoint}: 127.0.0.1:${status.nodeSocks[node.id]}`}
+                          title={t.profiles.copySocksEndpoint}
+                          className="inline-flex items-center gap-1 rounded border border-[#242E3F] bg-[#07090D] px-1.5 py-0.5 text-[10px] font-medium text-[#9BA6B6] hover:border-[#A3E635]/60 hover:text-[#A3E635]"
+                        >
+                          {copiedSocksNodeId === node.id ? (
+                            <Check className="h-3 w-3 text-[#A3E635]" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {copiedSocksNodeId === node.id
+                              ? t.profiles.socksCopied
+                              : t.profiles.socksCopy}
+                          </span>
+                        </button>
+                      </div>
+                    )}
                   </td>
                   <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1]">
                     {node.core === 'aether'

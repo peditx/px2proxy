@@ -30,8 +30,7 @@ const CLOSED_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) struct Entry {
     pub orig: SocketAddr,
-    pub client: SocketAddr,
-    #[allow(dead_code)]
+    /// The per-node SOCKS5 endpoint chosen for this connection's program.
     pub socks: SocketAddr,
     created: Instant,
     accepted: bool,
@@ -52,7 +51,6 @@ impl Table {
             client.port(),
             Entry {
                 orig,
-                client,
                 socks,
                 created: Instant::now(),
                 accepted: false,
@@ -96,9 +94,11 @@ impl Table {
         self.map.lock().get(&client_port).map(|e| e.orig)
     }
 
-    /// Client (app) address of the connection on `client_port`, if still mapped.
-    pub fn client_of(&self, client_port: u16) -> Option<SocketAddr> {
-        self.map.lock().get(&client_port).map(|e| e.client)
+    /// SOCKS5 endpoint this connection was opened through, if still mapped.
+    /// Rule updates compare it against the newly desired endpoint and cut
+    /// connections whose program moved to another node.
+    pub fn socks_of(&self, client_port: u16) -> Option<SocketAddr> {
+        self.map.lock().get(&client_port).map(|e| e.socks)
     }
 
     pub fn sweep(&self) {
@@ -122,10 +122,13 @@ pub async fn bind() -> Result<(TcpListener, u16)> {
     Ok((l, port))
 }
 
+/// Accepts redirected connections and opens each through the SOCKS5 endpoint
+/// stored in its redirect entry — the node chosen for that program, which may
+/// differ per program. There is no global fallback: a connection without an
+/// entry was not redirected by the capture layer and is dropped.
 pub async fn accept_loop(
     listener: TcpListener,
     table: Arc<Table>,
-    socks_addr: SocketAddr,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
     loop {
@@ -140,21 +143,20 @@ pub async fn accept_loop(
                     }
                 };
                 let table2 = table.clone();
-                let socks2 = socks_addr;
                 let task: JoinHandle<()> = tokio::spawn(async move {
                     let found = {
                         let mut map = table2.map.lock();
                         map.get_mut(&peer.port()).map(|e| {
                             e.accepted = true;
-                            (e.orig, e.client)
+                            (e.orig, e.socks)
                         })
                     };
-                    let Some((orig, _client)) = found else {
+                    let Some((orig, socks)) = found else {
                         log::debug!("tcp from {peer}: no redirect entry");
                         return;
                     };
                     let _ = inbound.set_nodelay(true);
-                    match socks::connect(socks2, orig).await {
+                    match socks::connect(socks, orig).await {
                         Ok(outbound) => {
                             let _ = outbound.set_nodelay(true);
                             pump(inbound, outbound).await

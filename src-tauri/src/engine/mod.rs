@@ -228,55 +228,171 @@ pub struct StartedCore {
     pub log_tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
-/// Spawn the core for `node` with a generated config.
-pub async fn start_core(
-    node: &ProxyNode,
+/// Locate a core binary or fail with the install hint.
+fn require_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) -> Result<PathBuf> {
+    find_core(spec, data_dir, resource_dir).context(format!(
+        "{} is not installed — install the {} core first",
+        spec.bin_name,
+        engine_label(spec.engine)
+    ))
+}
+
+/// Wintun TUN mode: copy wintun.dll next to the sing-box binary. sing-box
+/// looks for wintun.dll in the same directory as its executable.
+fn ensure_wintun_dll(bin: &Path, resource_dir: Option<&Path>) -> Result<()> {
+    if let Some(rd) = resource_dir {
+        let src = rd.join("wintun").join("wintun.dll");
+        if let Some(parent) = bin.parent() {
+            let dst = parent.join("wintun.dll");
+            if src.is_file() && !dst.is_file() {
+                std::fs::copy(&src, &dst).context("copying wintun.dll next to core")?;
+                log::info!("wintun.dll copied to {}", dst.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Spawn a core process and wait until it serves (or dies trying).
+async fn spawn_core(
+    bin: &Path,
+    engine: CoreEngine,
+    cmd_args: Vec<String>,
+    config_path: PathBuf,
+    socks_port: u16,
+    http_port: u16,
+    wait_secs: u64,
+) -> Result<StartedCore> {
+    let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let tail = log_tail.clone();
+
+    let mut cmd = Command::new(bin);
+    cmd.args(cmd_args);
+    cmd.current_dir(dest_parent(bin));
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
+
+    // Drain stdout/stderr into the tail buffer + app log.
+    if let Some(stderr) = child.stderr.take() {
+        spawn_drain(stderr, tail.clone(), "stderr");
+    }
+    if let Some(stdout) = child.stdout.take() {
+        spawn_drain(stdout, tail.clone(), "stdout");
+    }
+
+    // Wait for the socks port to accept connections. Fail fast (with the
+    // core's last log lines) if the child dies instead of hanging.
+    // socks_port 0 = no inbound to poll (TUN-only sing-box): just make sure
+    // the process survives its first moments.
+    if socks_port == 0 {
+        wait_child_alive(&mut child, std::time::Duration::from_secs(2), &log_tail).await?;
+    } else {
+        wait_for_port(
+            socks_port,
+            std::time::Duration::from_secs(wait_secs),
+            &mut child,
+            &log_tail,
+        )
+        .await?;
+    }
+
+    Ok(StartedCore {
+        child,
+        engine,
+        socks_port,
+        http_port,
+        config_path,
+        log_tail,
+    })
+}
+
+/// Start the ONE main sing-box process: every sing-box-family node gets its
+/// own outbound + mixed SOCKS inbound on its assigned port, external
+/// (Xray/Aether) nodes get socks outbounds for TUN routing, and in Wintun
+/// mode this process owns the TUN. Returns the started core plus which
+/// nodes were included/skipped while generating the config.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_singbox_multi(
+    nodes: &[(ProxyNode, u16)],
+    external: &[(String, u16)],
+    active_id: &str,
     settings: &ProxySettings,
     data_dir: &Path,
     resource_dir: Option<&Path>,
     store: &Store,
     catalog: &[ServiceApp],
+) -> Result<(StartedCore, Vec<String>, Vec<(String, String)>)> {
+    let spec = SINGBOX;
+    let bin = require_core(&spec, data_dir, resource_dir)?;
+    let tun = matches!(settings.tun_mode, crate::models::TunMode::Wintun);
+    if tun {
+        ensure_wintun_dll(&bin, resource_dir)?;
+    }
+    let multi = config::singbox::config_multi(nodes, external, active_id, settings, tun, store, catalog);
+    let cfg_dir = data_dir.join("configs");
+    std::fs::create_dir_all(&cfg_dir)?;
+    let config_path = cfg_dir.join("singbox-multi.json");
+    std::fs::write(&config_path, serde_json::to_string_pretty(&multi.value)?)?;
+    // Poll the first included node's SOCKS port; TUN-only has none.
+    let wait_port = nodes
+        .iter()
+        .find(|(n, _)| multi.included.contains(&n.id))
+        .map(|(_, p)| *p)
+        .unwrap_or(0);
+    let started = spawn_core(
+        &bin,
+        CoreEngine::SingBox,
+        vec!["run".into(), "-c".into(), config_path.to_string_lossy().to_string()],
+        config_path,
+        wait_port,
+        wait_port,
+        20,
+    )
+    .await?;
+    Ok((started, multi.included, multi.skipped))
+}
+
+/// Start one external-core node (Xray/PattN/Aether) as its own process on
+/// its assigned SOCKS port (HTTP neighbour at socks+1, reserved by the
+/// port allocator). Safe to run concurrently for several nodes.
+pub async fn start_external_node(
+    node: &ProxyNode,
+    settings: &ProxySettings,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+    socks_port: u16,
 ) -> Result<StartedCore> {
     let engine = config::engine_for_node(node);
     let spec = spec_for(engine).context("this protocol needs an external core not yet wired")?;
-
-    let bin = find_core(&spec, data_dir, resource_dir)
-        .context(format!(
-            "{} is not installed — install the {} core first",
-            spec.bin_name,
-            engine_label(engine)
-        ))?;
-
-    // Wintun TUN mode: copy wintun.dll next to the core binary. sing-box looks
-    // for wintun.dll in the same directory as its executable.
-    if matches!(settings.tun_mode, crate::models::TunMode::Wintun) {
-        if let Some(rd) = resource_dir {
-            let src = rd.join("wintun").join("wintun.dll");
-            if let Some(parent) = bin.parent() {
-                let dst = parent.join("wintun.dll");
-                if src.is_file() && !dst.is_file() {
-                    std::fs::copy(&src, &dst).context("copying wintun.dll next to core")?;
-                    log::info!("wintun.dll copied to {}", dst.display());
-                }
-            }
-        }
-    }
-
-    // The app's mixed proxy already owns `settings.local_port`; the core gets
-    // its own internal port so the two listeners never collide. (They used to
-    // share one port — the core died on bind and the tunnel never came up.)
-    let socks_port = settings.local_port.saturating_add(100);
+    let bin = require_core(&spec, data_dir, resource_dir)?;
     let http_port = socks_port.saturating_add(1);
-
     let cfg_dir = data_dir.join("configs");
     std::fs::create_dir_all(&cfg_dir)?;
 
-    // Aether is a standalone WARP client: no JSON config to generate — it
-    // registers its own identity and serves SOCKS5 on `--bind`. First run also
-    // registers with Cloudflare, so it gets a longer wait.
     let (config_path, cmd_args, wait_secs): (PathBuf, Vec<String>, u64) =
         if engine == CoreEngine::Aether {
-            let identity = cfg_dir.join("aether.toml");
+            // One identity per Aether node, so several Aether configs can run
+            // side by side. Migrate the old single identity on first use.
+            let safe_id: String = node
+                .id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                .collect();
+            let identity = cfg_dir.join(format!("aether-{safe_id}.toml"));
+            let legacy = cfg_dir.join("aether.toml");
+            if !identity.is_file() && legacy.is_file() {
+                // Move (not copy) so a second Aether node does not clone the
+                // same WARP identity and fight over it.
+                if std::fs::rename(&legacy, &identity).is_err() {
+                    let _ = std::fs::copy(&legacy, &identity);
+                }
+            }
             let a = node.aether.clone().unwrap_or_default();
             fn nonempty(s: &Option<String>) -> Option<&str> {
                 s.as_deref().map(str::trim).filter(|t| !t.is_empty())
@@ -382,63 +498,54 @@ pub async fn start_core(
             args.push(identity.to_string_lossy().to_string());
             (identity, args, 60)
         } else {
-            // WinDivert mode does the interception itself; the core is a plain
-            // upstream proxy there. Wintun mode gives the core a TUN in every
-            // routing mode: Split is expressed as process_name rules with a
-            // direct final, Full as a tunnel final (see config::singbox).
-            let tun = matches!(settings.tun_mode, crate::models::TunMode::Wintun);
-            let cfg = config::generate(node, engine, settings, socks_port, tun, store, catalog)?;
+            let cfg = config::xray::config(node, settings, socks_port)?;
             let config_path = cfg_dir.join(format!("{}.json", node.id));
-            std::fs::write(&config_path, &cfg)?;
-            let path_str = config_path.to_string_lossy().to_string();
+            std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)?;
             (
-                config_path,
-                vec!["run".into(), "-c".into(), path_str],
+                config_path.clone(),
+                vec!["run".into(), "-c".into(), config_path.to_string_lossy().to_string()],
                 20,
             )
         };
 
-    let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let tail = log_tail.clone();
+    spawn_core(&bin, engine, cmd_args, config_path, socks_port, http_port, wait_secs).await
+}
 
-    let mut cmd = Command::new(&bin);
-    cmd.args(cmd_args);
-    cmd.current_dir(&dest_parent(&bin));
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+/// Legacy single-node start, kept for compatibility: the node on the old
+/// internal core port (local+100).
+pub async fn start_core(
+    node: &ProxyNode,
+    settings: &ProxySettings,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+    store: &Store,
+    catalog: &[ServiceApp],
+) -> Result<StartedCore> {
+    let socks_port = settings.local_port.saturating_add(100);
+    if config::is_singbox_family(node) {
+        let (started, included, skipped) = start_singbox_multi(
+            &[(node.clone(), socks_port)],
+            &[],
+            &node.id,
+            settings,
+            data_dir,
+            resource_dir,
+            store,
+            catalog,
+        )
+        .await?;
+        if !included.contains(&node.id) {
+            let why = skipped
+                .into_iter()
+                .find(|(id, _)| id == &node.id)
+                .map(|(_, w)| w)
+                .unwrap_or_else(|| "node was skipped".to_string());
+            bail!(why);
+        }
+        Ok(started)
+    } else {
+        start_external_node(node, settings, data_dir, resource_dir, socks_port).await
     }
-
-    let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
-
-    // Drain stdout/stderr into the tail buffer + app log.
-    if let Some(stderr) = child.stderr.take() {
-        spawn_drain(stderr, tail.clone(), "stderr");
-    }
-    if let Some(stdout) = child.stdout.take() {
-        spawn_drain(stdout, tail.clone(), "stdout");
-    }
-
-    // Wait for the socks port to accept connections. Fail fast (with the
-    // core's last log lines) if the child dies instead of hanging.
-    wait_for_port(
-        socks_port,
-        std::time::Duration::from_secs(wait_secs),
-        &mut child,
-        &log_tail,
-    )
-    .await?;
-
-    Ok(StartedCore {
-        child,
-        engine,
-        socks_port,
-        http_port,
-        config_path,
-        log_tail,
-    })
 }
 
 fn dest_parent(p: &Path) -> PathBuf {
@@ -507,6 +614,34 @@ pub async fn wait_for_port(
             Ok(_) => return Ok(()),
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(150)).await,
         }
+    }
+}
+
+/// For cores with no inbound to poll (TUN-only sing-box): fail fast if the
+/// process dies in its first moments, with its last log lines.
+pub async fn wait_child_alive(
+    child: &mut Child,
+    window: std::time::Duration,
+    tail: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let lines = tail.lock().await;
+            let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
+            bail!(
+                "core exited early ({status}){}",
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", last.join(" | "))
+                }
+            );
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 }
 

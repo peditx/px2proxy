@@ -1,33 +1,55 @@
 //! Node latency probing + running/installed app detection.
 use crate::models::{DetectedApp, ProbeResult, ProxyNode, ServiceApp};
+use crate::proxy::{socks5, Upstream};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Probe one node. Connected node → honest tunnel latency through the mixed
-/// proxy (a real HTTPS round trip, not the optimistic SOCKS CONNECT); others →
-/// TCP connect latency to the server (reachability + base RTT).
+fn round_ms(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
+}
+
+/// Probe one node.
+///
+/// Running node (`running_socks_port` = its own core SOCKS inbound): latency
+/// is measured *through the tunnel* — a SOCKS5 CONNECT via that inbound to
+/// 1.1.1.1:443. (reqwest here has no `socks` feature and the core inbound is
+/// SOCKS, not HTTP, so an HTTPS-through-proxy probe isn't available; a
+/// CONNECT the core completes only after dialing the outbound is the honest
+/// through-tunnel TCP measure.) In parallel, `udp_ok` is a real UDP datagram
+/// round trip through the same port ([`socks5::udp_probe`]: DNS query to
+/// 1.1.1.1:53, validated reply). `ok` reflects TCP only; UDP readiness is
+/// reported separately in `udp_ok` (the caller drives `gaming_ready` from
+/// it). Both legs share the same `timeout` and run concurrently, so a probe
+/// takes at most ~`timeout`, not 2×.
+///
+/// Non-running node: direct TCP connect latency to the server (reachability
+/// + base RTT), `udp_ok = false` — UDP can't be tested without the core up.
 pub async fn probe_node(
     node: &ProxyNode,
-    connected_node_id: Option<&str>,
-    proxy: &str,
+    running_socks_port: Option<u16>,
     timeout: Duration,
 ) -> ProbeResult {
-    if connected_node_id == Some(node.id.as_str()) {
-        // The connected node's latency is the tunnel's: measure a real request
-        // through the mixed proxy so a dead tunnel reports failure, not a fake ping.
-        return match crate::health::probe_real(
-            proxy,
-            "https://www.google.com/generate_204",
-            timeout,
-        )
-        .await
-        {
+    if let Some(port) = running_socks_port {
+        let upstream = Upstream::Core { host: "127.0.0.1".into(), port };
+        let target = ("1.1.1.1".to_string(), 443);
+        let tcp = async {
+            let start = Instant::now();
+            match tokio::time::timeout(timeout, socks5::dial_upstream(&upstream, &target)).await {
+                Ok(Ok(_stream)) => Ok(start.elapsed().as_secs_f64() * 1000.0),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(anyhow::anyhow!("timeout")),
+            }
+        };
+        let udp = async { socks5::udp_probe(port, timeout).await.is_ok() };
+        let (tcp, udp_ok) = tokio::join!(tcp, udp);
+        return match tcp {
             Ok(ms) => ProbeResult {
                 node_id: node.id.clone(),
-                latency_ms: (ms * 10.0).round() / 10.0,
+                latency_ms: round_ms(ms),
                 loss_percent: 0.0,
                 ok: true,
                 error: None,
+                udp_ok,
             },
             Err(e) => ProbeResult {
                 node_id: node.id.clone(),
@@ -35,6 +57,7 @@ pub async fn probe_node(
                 loss_percent: 100.0,
                 ok: false,
                 error: Some(e.to_string()),
+                udp_ok,
             },
         };
     }
@@ -47,10 +70,11 @@ pub async fn probe_node(
     match outcome {
         Ok(()) => ProbeResult {
             node_id: node.id.clone(),
-            latency_ms: (start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+            latency_ms: round_ms(start.elapsed().as_secs_f64() * 1000.0),
             loss_percent: 0.0,
             ok: true,
             error: None,
+            udp_ok: false,
         },
         Err(e) => ProbeResult {
             node_id: node.id.clone(),
@@ -58,33 +82,36 @@ pub async fn probe_node(
             loss_percent: 100.0,
             ok: false,
             error: Some(e.to_string()),
+            udp_ok: false,
         },
     }
 }
 
-/// Probe many nodes with bounded parallelism.
+/// Probe many nodes with bounded parallelism. `node_socks_map` maps node id →
+/// its running core SOCKS port; nodes absent from the map get the direct
+/// probe. Results are returned in input order. This only measures — writing
+/// results (including `gaming_ready = udp_ok`) into the store is the
+/// caller's job.
 pub async fn probe_all(
     nodes: &[ProxyNode],
-    connected_node_id: Option<&str>,
-    proxy: &str,
+    node_socks_map: &HashMap<String, u16>,
     timeout: Duration,
     concurrency: usize,
 ) -> Vec<ProbeResult> {
     use tokio::sync::Semaphore;
     let sem = std::sync::Arc::new(Semaphore::new(concurrency.max(1)));
-    let proxy = proxy.to_string();
-    let mut handles = Vec::new();
+    let mut handles = Vec::with_capacity(nodes.len());
     for node in nodes {
         let node = node.clone();
-        let cid = connected_node_id.map(String::from);
-        let proxy = proxy.clone();
-        let permit = sem.clone().acquire_owned().await.ok();
+        let running_port = node_socks_map.get(&node.id).copied();
+        let sem = sem.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            probe_node(&node, cid.as_deref(), &proxy, timeout).await
+            // Acquire inside the task so spawning never blocks on a permit.
+            let _permit = sem.acquire_owned().await.ok();
+            probe_node(&node, running_port, timeout).await
         }));
     }
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(handles.len());
     for h in handles {
         if let Ok(r) = h.await {
             results.push(r);

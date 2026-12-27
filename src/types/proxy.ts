@@ -56,6 +56,8 @@ export interface AppRuleState {
   udpBoost: boolean;
   bytesDown: number;
   bytesUp: number;
+  /** Per-app config assignment; null/absent = follow the active/default node. */
+  nodeId?: string | null;
 }
 
 export interface ManualProtocolFields {

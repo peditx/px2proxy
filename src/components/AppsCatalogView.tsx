@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { LayoutGrid, List, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
 import type {
   AppRuleState,
+  ProxyNode,
   RoutingAction,
   ServiceApp,
   ServiceCategory,
@@ -39,8 +40,16 @@ interface AppsCatalogViewProps {
   services: ServiceApp[];
   appRules: Record<string, AppRuleState>;
   favorites: string[];
+  nodes: ProxyNode[];
+  activeNodeId: string;
   udpCapable: boolean;
   onSetAction: (id: string, action: RoutingAction) => void;
+  onSetAppRule: (
+    id: string,
+    action: RoutingAction,
+    udpBoost: boolean,
+    nodeId: string | null,
+  ) => void;
   onToggleUdp: (id: string) => void;
   onBulkAction: (ids: string[], action: RoutingAction) => void;
   onAddCustomApp: (app: ServiceApp) => void;
@@ -66,13 +75,55 @@ function formatBytes(bytes: number): string {
   return `${mb.toFixed(0)} MB`;
 }
 
+/** Per-app config picker: "" = default/active config, otherwise a node id.
+ *  Only rendered for apps that actually send traffic through a config
+ *  (action is proxy, or UDP boost is on). */
+const AppNodeConfigSelect: React.FC<{
+  t: TranslationDict;
+  appName: string;
+  rule: AppRuleState;
+  nodes: ProxyNode[];
+  activeNodeId: string;
+  onSelect: (nodeId: string | null) => void;
+}> = ({ t, appName, rule, nodes, activeNodeId, onSelect }) => {
+  const activeNode = nodes.find((n) => n.id === activeNodeId);
+  const assignedId = rule.nodeId ?? '';
+  // An assignment to a since-deleted node would otherwise silently display as
+  // "default" while still being stored — surface it as its own option.
+  const orphanId =
+    assignedId && !nodes.some((n) => n.id === assignedId) ? assignedId : null;
+  return (
+    <select
+      value={assignedId}
+      onChange={(e) => onSelect(e.target.value || null)}
+      aria-label={`${t.apps.configLabel}: ${appName}`}
+      title={t.apps.configLabel}
+      className="h-7 min-w-0 flex-1 truncate rounded border border-[#232B36] bg-[#0B0D10] px-1.5 text-[11px] text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+    >
+      <option value="">
+        {t.apps.defaultConfig}
+        {activeNode ? `: ${activeNode.name}` : ''}
+      </option>
+      {nodes.map((node) => (
+        <option key={node.id} value={node.id}>
+          {node.name}
+        </option>
+      ))}
+      {orphanId && <option value={orphanId}>{orphanId}</option>}
+    </select>
+  );
+};
+
 export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   t,
   services,
   appRules,
   favorites,
+  nodes,
+  activeNodeId,
   udpCapable,
   onSetAction,
+  onSetAppRule,
   onToggleUdp,
   onBulkAction,
   onAddCustomApp,
@@ -454,13 +505,31 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     {t.apps.udp}
                   </button>
                 </div>
+
+                {(isProxied || rule.udpBoost) && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
+                      {t.apps.configLabel}
+                    </span>
+                    <AppNodeConfigSelect
+                      t={t}
+                      appName={app.name}
+                      rule={rule}
+                      nodes={nodes}
+                      activeNodeId={activeNodeId}
+                      onSelect={(nodeId) =>
+                        onSetAppRule(app.id, rule.action, rule.udpBoost, nodeId)
+                      }
+                    />
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-[#232B36] bg-[#11151B]">
-          <table className="w-full min-w-[700px] border-collapse text-xs">
+          <table className="w-full min-w-[860px] border-collapse text-xs">
             <thead>
               <tr className="border-b border-[#232B36] text-[11px] font-medium text-[#9BA6B6]">
                 <th className="px-3.5 py-2.5 text-start">{t.apps.colApp}</th>
@@ -468,6 +537,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                 <th className="px-3.5 py-2.5 text-start">{t.apps.colProcess}</th>
                 <th className="px-3.5 py-2.5 text-end">{t.apps.colTraffic}</th>
                 <th className="px-3.5 py-2.5 text-start">{t.apps.colAction}</th>
+                <th className="px-3.5 py-2.5 text-start">{t.apps.configLabel}</th>
                 <th className="px-3.5 py-2.5 text-end">{t.apps.colUdp}</th>
               </tr>
             </thead>
@@ -540,6 +610,24 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                           );
                         })}
                       </div>
+                    </td>
+                    <td className="px-3.5 py-2">
+                      {rule.action === 'proxy' || rule.udpBoost ? (
+                        <div className="flex w-44 max-w-full">
+                          <AppNodeConfigSelect
+                            t={t}
+                            appName={app.name}
+                            rule={rule}
+                            nodes={nodes}
+                            activeNodeId={activeNodeId}
+                            onSelect={(nodeId) =>
+                              onSetAppRule(app.id, rule.action, rule.udpBoost, nodeId)
+                            }
+                          />
+                        </div>
+                      ) : (
+                        <span className="text-[#6C7787]">—</span>
+                      )}
                     </td>
                     <td className="px-3.5 py-2 text-end">
                       <button

@@ -313,6 +313,10 @@ pub struct AppRuleState {
     pub udp_boost: bool,
     pub bytes_down: u64,
     pub bytes_up: u64,
+    /// Node (config) this app's proxied traffic must exit through.
+    /// None = the active/default node. Old store.json has no such field.
+    #[serde(default)]
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,19 +462,102 @@ pub struct Store {
     /// old store.json files loadable.
     #[serde(default)]
     pub favorites: Vec<String>,
+    /// Stable local SOCKS5 port per node id (see `ensure_node_socks_ports`).
+    /// Persisted so a node's endpoint survives restarts and subscription
+    /// syncs; pruned when its node is deleted.
+    #[serde(default)]
+    pub node_socks_ports: HashMap<String, u16>,
+}
+
+impl Store {
+    /// Allocate (or repair) the stable per-node SOCKS port of every node.
+    ///
+    /// Ports start at `local_port + 200` and step by 2: the odd neighbour is
+    /// reserved for cores that also bind an HTTP inbound at socks+1
+    /// (Xray/Aether), so two nodes can never collide. Existing assignments
+    /// are kept unless they collide with the mixed proxy port, the legacy
+    /// core ports (local+100/+101), another node's port, or another node's
+    /// reserved neighbour — e.g. after `local_port` changed. Assignments of
+    /// deleted nodes are dropped. Returns true when anything changed.
+    pub fn ensure_node_socks_ports(&mut self) -> bool {
+        let local = self.settings.local_port;
+        let reserved_base: Vec<u16> = [local, local.saturating_add(100), local.saturating_add(101)]
+            .into_iter()
+            .collect();
+        let ids: Vec<String> = self.nodes.iter().map(|n| n.id.clone()).collect();
+        let before = self.node_socks_ports.clone();
+        self.node_socks_ports.retain(|id, _| ids.contains(id));
+
+        // First pass: keep assignments that are still collision-free, in
+        // node order so the outcome is deterministic.
+        let mut taken: Vec<u16> = reserved_base.clone();
+        let mut keep: HashMap<String, u16> = HashMap::new();
+        for id in &ids {
+            if let Some(&port) = self.node_socks_ports.get(id) {
+                if port >= 1024 && !taken.contains(&port) && !taken.contains(&port.saturating_add(1)) {
+                    taken.push(port);
+                    taken.push(port.saturating_add(1));
+                    keep.insert(id.clone(), port);
+                }
+            }
+        }
+        // Second pass: allocate the rest from local+200, stepping by 2 and
+        // wrapping to a low range if local_port sits near the top.
+        let start = local.checked_add(200).unwrap_or(12_200);
+        let mut candidate = start;
+        for id in &ids {
+            if keep.contains_key(id) {
+                continue;
+            }
+            loop {
+                if candidate < 1024 {
+                    candidate = 12_200;
+                }
+                let next = candidate.saturating_add(1);
+                if !taken.contains(&candidate) && !taken.contains(&next) && next > candidate {
+                    break;
+                }
+                candidate = candidate.checked_add(2).unwrap_or(12_200);
+            }
+            taken.push(candidate);
+            taken.push(candidate.saturating_add(1));
+            keep.insert(id.clone(), candidate);
+            candidate = candidate.checked_add(2).unwrap_or(12_200);
+        }
+        self.node_socks_ports = keep;
+        self.node_socks_ports != before
+    }
+
+    /// Drop per-node ports and app node assignments that point at nodes
+    /// which no longer exist. Returns true when anything changed.
+    pub fn prune_node_refs(&mut self) -> bool {
+        let ids: Vec<String> = self.nodes.iter().map(|n| n.id.clone()).collect();
+        let mut changed = false;
+        let before = self.node_socks_ports.len();
+        self.node_socks_ports.retain(|id, _| ids.contains(id));
+        changed |= self.node_socks_ports.len() != before;
+        for rule in self.app_rules.values_mut() {
+            if rule.node_id.as_ref().is_some_and(|id| !ids.contains(id)) {
+                rule.node_id = None;
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 /// Live connection status pushed to the UI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ConnStatus {
+    #[default]
     Idle,
     Connecting,
     Connected,
     Error,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnStatusPayload {
     pub status: ConnStatus,
@@ -483,6 +570,10 @@ pub struct ConnStatusPayload {
     pub exit_country: Option<String>,
     pub local_socks: Option<u16>,
     pub local_http: Option<u16>,
+    /// SOCKS5 port of every node that is actually running right now
+    /// (node id -> 127.0.0.1 port). Empty when disconnected.
+    #[serde(default)]
+    pub node_socks: HashMap<String, u16>,
 }
 
 /// Result of a subscription/URI/file import.
@@ -504,6 +595,9 @@ pub struct ProbeResult {
     pub loss_percent: f64,
     pub ok: bool,
     pub error: Option<String>,
+    /// True only when a real UDP datagram round-tripped through the node's
+    /// own SOCKS port. This — not TCP reachability — drives gaming_ready.
+    pub udp_ok: bool,
 }
 
 /// Health-check / exit-IP snapshot.
@@ -569,4 +663,82 @@ pub fn now_ms() -> i64 {
 
 pub fn now_time() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(id: &str) -> ProxyNode {
+        ProxyNode {
+            id: id.into(),
+            name: id.into(),
+            country: String::new(),
+            city: String::new(),
+            region: Region::Other,
+            protocol: ProtocolType::Vless,
+            core: CoreEngine::SingBox,
+            host: "1.2.3.4".into(),
+            port: 443,
+            latency_ms: 0.0,
+            loss_percent: 0.0,
+            load_percent: 0.0,
+            gaming_ready: false,
+            source: None,
+            subscription_id: None,
+            uri: None,
+            raw_config: None,
+            manual_fields: None,
+            is_custom: false,
+            aether: None,
+        }
+    }
+
+    #[test]
+    fn node_socks_ports_are_stable_and_collision_free() {
+        let mut store = Store::default();
+        store.nodes = vec![node("a"), node("b"), node("c")];
+        assert!(store.ensure_node_socks_ports());
+        // local_port 2080 -> start 2280, step 2 (odd neighbour reserved).
+        assert_eq!(store.node_socks_ports["a"], 2280);
+        assert_eq!(store.node_socks_ports["b"], 2282);
+        assert_eq!(store.node_socks_ports["c"], 2284);
+        // Stable: a second pass changes nothing, even after reordering.
+        assert!(!store.ensure_node_socks_ports());
+        store.nodes.reverse();
+        assert!(!store.ensure_node_socks_ports());
+        assert_eq!(store.node_socks_ports["a"], 2280);
+        // Deleted node loses its port; a new node reuses the freed slot.
+        store.nodes.retain(|n| n.id != "b");
+        store.nodes.push(node("d"));
+        assert!(store.ensure_node_socks_ports());
+        assert!(!store.node_socks_ports.contains_key("b"));
+        assert_eq!(store.node_socks_ports["d"], 2282);
+    }
+
+    #[test]
+    fn node_socks_ports_repair_collisions_after_local_port_change() {
+        let mut store = Store::default();
+        store.nodes = vec![node("a"), node("b")];
+        store.ensure_node_socks_ports();
+        // Move the mixed proxy onto node a's port: a must move, b stays.
+        store.settings.local_port = 2280;
+        assert!(store.ensure_node_socks_ports());
+        assert_ne!(store.node_socks_ports["a"], 2280);
+        assert_ne!(store.node_socks_ports["a"], store.node_socks_ports["b"]);
+        assert_eq!(store.node_socks_ports["b"], 2282);
+    }
+
+    #[test]
+    fn old_store_json_still_loads() {
+        // Pre-per-node store.json: no nodeSocksPorts, app rules without nodeId.
+        let old = r#"{"nodes":[],"subscriptions":[],"customServices":[],
+            "appRules":{"overwatch2":{"action":"proxy","udpBoost":true,"bytesDown":1,"bytesUp":2}},
+            "customRules":[],"settings":null,"activeNodeId":""}"#;
+        // settings:null is not valid; build from a real default instead.
+        let mut v: serde_json::Value = serde_json::from_str(old).unwrap();
+        v["settings"] = serde_json::to_value(ProxySettings::default()).unwrap();
+        let store: Store = serde_json::from_value(v).unwrap();
+        assert!(store.node_socks_ports.is_empty());
+        assert_eq!(store.app_rules["overwatch2"].node_id, None);
+    }
 }

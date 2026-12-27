@@ -7,6 +7,147 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 const UDP: u8 = 17;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = UDP;
+
+/// Just enough of a packet to attribute it to a program: the upper-layer
+/// protocol, the source port when the L4 header is present, the destination,
+/// and whether this is an IP fragment. Used for packets the capture layer
+/// cannot redirect or relay (IPv6 TCP, fragments, IPv6 extension headers):
+/// those must be dropped when they belong to a proxied/blocked program
+/// instead of leaking out direct, which forces the program onto a path the
+/// engine can carry (usually IPv4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct L4Attribution {
+    pub proto: u8,
+    /// None for non-first fragments and anything without a readable L4 header.
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub dst: IpAddr,
+    pub fragmented: bool,
+}
+
+/// Minimal header walk for attribution. IPv6 extension headers (hop-by-hop,
+/// routing, fragment, destination options, AH) are skipped; ESP and anything
+/// truncated yield no source port. Returns None only when the IP header
+/// itself is unreadable.
+pub fn attribute_l4(pkt: &[u8]) -> Option<L4Attribution> {
+    match pkt.first()? >> 4 {
+        4 => {
+            let ihl = (pkt[0] & 0x0f) as usize * 4;
+            if ihl < 20 || pkt.len() < ihl {
+                return None;
+            }
+            let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
+            let offset = frag & 0x1fff;
+            let fragmented = frag & 0x2000 != 0 || offset != 0;
+            // Only the first fragment carries the L4 header.
+            let (src_port, dst_port) = if offset == 0 && pkt.len() >= ihl + 4 {
+                (
+                    Some(u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]])),
+                    Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]])),
+                )
+            } else if offset == 0 && pkt.len() >= ihl + 2 {
+                (Some(u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]])), None)
+            } else {
+                (None, None)
+            };
+            Some(L4Attribution {
+                proto: pkt[9],
+                src_port,
+                dst_port,
+                dst: Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]).into(),
+                fragmented,
+            })
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return None;
+            }
+            let plen = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+            let end = (40 + plen).min(pkt.len());
+            let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&pkt[24..40]).unwrap());
+            let mut proto = pkt[6];
+            let mut off = 40usize;
+            let mut fragmented = false;
+            // Walk extension headers (bounded; real chains are short).
+            for _ in 0..8 {
+                let hdr_len = match proto {
+                    // Hop-by-hop, routing, destination options: (len + 1) * 8.
+                    0 | 43 | 60 => {
+                        if off + 2 > end {
+                            break;
+                        }
+                        (pkt[off + 1] as usize + 1) * 8
+                    }
+                    // Fragment header: fixed 8 bytes. Offset/M flag decide
+                    // whether the L4 header follows in this fragment.
+                    44 => {
+                        if off + 8 > end {
+                            break;
+                        }
+                        let field = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+                        if field >> 3 != 0 {
+                            // Non-first fragment: no L4 header to read, but
+                            // the fragment header names the upper protocol.
+                            return Some(L4Attribution {
+                                proto: pkt[off],
+                                src_port: None,
+                                dst_port: None,
+                                dst: dst.into(),
+                                fragmented: true,
+                            });
+                        }
+                        fragmented = field & 0x1 != 0;
+                        8
+                    }
+                    // AH: (len + 2) * 4.
+                    51 => {
+                        if off + 2 > end {
+                            break;
+                        }
+                        (pkt[off + 1] as usize + 2) * 4
+                    }
+                    _ => {
+                        let (src_port, dst_port) =
+                            if proto == PROTO_TCP || proto == PROTO_UDP {
+                                (
+                                    (off + 2 <= end)
+                                        .then(|| u16::from_be_bytes([pkt[off], pkt[off + 1]])),
+                                    (off + 4 <= end).then(|| {
+                                        u16::from_be_bytes([pkt[off + 2], pkt[off + 3]])
+                                    }),
+                                )
+                            } else {
+                                (None, None)
+                            };
+                        return Some(L4Attribution {
+                            proto,
+                            src_port,
+                            dst_port,
+                            dst: dst.into(),
+                            fragmented,
+                        });
+                    }
+                };
+                if off + hdr_len > end {
+                    break;
+                }
+                proto = pkt[off];
+                off += hdr_len;
+            }
+            // Truncated or absurd chain: protocol unknown, unattributable.
+            Some(L4Attribution {
+                proto,
+                src_port: None,
+                dst_port: None,
+                dst: dst.into(),
+                fragmented,
+            })
+        }
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpPacket<'a> {
@@ -387,6 +528,67 @@ mod tests {
         assert_eq!(fold(sum(&rst[..20], 0)), 0, "IP checksum");
         let pseudo = sum(&rst[16..20], sum(&rst[12..16], 0)) + TCP as u32 + 20;
         assert_eq!(fold(sum(&rst[20..], pseudo)), 0, "TCP checksum");
+    }
+
+    #[test]
+    fn attribute_v6_tcp_ext_headers_and_fragments() {
+        // Plain IPv6 TCP: source port readable.
+        let mut pkt = vec![0x60, 0, 0, 0, 0, 20, TCP, 64];
+        pkt.extend_from_slice(&[0x20, 0x01, 0xdb, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt.extend_from_slice(&[0x20, 0x01, 0xdb, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        pkt.extend_from_slice(&50000u16.to_be_bytes());
+        pkt.extend_from_slice(&[0u8; 18]);
+        let a = attribute_l4(&pkt).unwrap();
+        assert_eq!(a.proto, PROTO_TCP);
+        assert_eq!(a.src_port, Some(50000));
+        assert_eq!(a.dst, "2001:db8::2".parse::<IpAddr>().unwrap());
+        assert!(!a.fragmented);
+
+        // Hop-by-hop header in front of UDP.
+        let mut pkt = vec![0x60, 0, 0, 0, 0, 16, 0, 64];
+        pkt.extend_from_slice(&[0u8; 32]);
+        pkt.extend_from_slice(&[UDP, 0, 0, 0, 0, 0, 0, 0]); // next=UDP, len 0 => 8 bytes
+        pkt.extend_from_slice(&50001u16.to_be_bytes());
+        pkt.extend_from_slice(&[0u8; 6]);
+        let a = attribute_l4(&pkt).unwrap();
+        assert_eq!((a.proto, a.src_port), (PROTO_UDP, Some(50001)));
+
+        // Non-first IPv6 fragment: protocol known, no source port.
+        let mut pkt = vec![0x60, 0, 0, 0, 0, 16, 44, 64];
+        pkt.extend_from_slice(&[0u8; 32]);
+        pkt.extend_from_slice(&[TCP, 0]);
+        pkt.extend_from_slice(&(1u16 << 3 | 1).to_be_bytes()); // offset 1, M=1
+        pkt.extend_from_slice(&[0, 0, 0, 7]); // identification
+        pkt.extend_from_slice(&[0u8; 8]);
+        let a = attribute_l4(&pkt).unwrap();
+        assert_eq!(a.proto, PROTO_TCP);
+        assert_eq!(a.src_port, None);
+        assert!(a.fragmented);
+    }
+
+    #[test]
+    fn attribute_v4_fragments() {
+        let mut out = Vec::new();
+        build_udp(
+            "10.0.0.2:50000".parse().unwrap(),
+            "8.8.8.8:53".parse().unwrap(),
+            b"x",
+            &mut out,
+        )
+        .unwrap();
+        // First fragment (MF set, offset 0) still carries the source port.
+        out[6] = 0x20;
+        out[7] = 0;
+        let a = attribute_l4(&out).unwrap();
+        assert_eq!((a.proto, a.src_port, a.fragmented), (PROTO_UDP, Some(50000), true));
+        // Non-first fragment: unattributable by port.
+        out[6] = 0x20;
+        out[7] = 1;
+        let a = attribute_l4(&out).unwrap();
+        assert_eq!(a.src_port, None);
+        assert!(a.fragmented);
+        assert!(attribute_l4(&[]).is_none());
+        assert!(attribute_l4(&[0x45, 0, 0]).is_none());
     }
 
     #[test]

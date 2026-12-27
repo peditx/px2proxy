@@ -1,22 +1,54 @@
 //! Shared application state.
-use crate::models::{ConnStatus, ConnStatusPayload, HealthSnapshot, ServiceApp, Store};
+use crate::models::{ConnStatusPayload, HealthSnapshot, ServiceApp, Store};
 use crate::proxy::{RunningProxy, UpstreamRef};
 use crate::store::StoreFile;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
-/// A live tunnel: the managed core child process + its local ports.
-pub struct TunnelSession {
-    pub node_id: String,
+/// One managed core child process.
+///
+/// The main sing-box process carries every sing-box-family node (plus the
+/// TUN in Wintun mode) and has `node_id: None`; each Xray/PattN/Aether node
+/// runs as its own process with `node_id: Some(id)`.
+pub struct CoreSession {
+    pub node_id: Option<String>,
     pub core: String,
     pub child: Option<tokio::process::Child>,
-    /// Core's local SOCKS5 inbound (TCP+UDP) the mixed proxy chains to.
+    /// This process's SOCKS5 inbound, when it serves exactly one node.
+    /// The main sing-box serves many; see `TunnelState::node_socks`.
     pub socks_port: Option<u16>,
-    /// Core's local HTTP inbound (TCP only).
     pub http_port: Option<u16>,
-    pub started_at_ms: i64,
     pub log_tail: Arc<Mutex<Vec<String>>>,
+}
+
+impl CoreSession {
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|c| c.id())
+    }
+    pub fn is_main(&self) -> bool {
+        self.node_id.is_none()
+    }
+}
+
+/// Everything live while connected: all core processes, the SOCKS port of
+/// every node that actually started, and which node is the active/default.
+pub struct TunnelState {
+    pub active_node_id: String,
+    /// Running nodes only: node id -> 127.0.0.1 SOCKS5 port.
+    pub node_socks: HashMap<String, u16>,
+    pub sessions: Vec<CoreSession>,
+    /// True when the active node lives in the main sing-box process, so its
+    /// death is fatal for the connection gate.
+    pub active_in_main: bool,
+    pub started_at_ms: i64,
+}
+
+impl TunnelState {
+    pub fn core_pids(&self) -> Vec<u32> {
+        self.sessions.iter().filter_map(|s| s.pid()).collect()
+    }
 }
 
 /// The running WinDivert per-app engine + everything needed to attribute its
@@ -37,7 +69,7 @@ pub struct AppState {
     pub store: RwLock<Store>,
     pub proxy: Mutex<Option<RunningProxy>>,
     pub upstream: UpstreamRef,
-    pub tunnel: Mutex<Option<TunnelSession>>,
+    pub tunnel: Mutex<Option<TunnelState>>,
     /// Catalog pushed by the UI (built-in services + custom ones).
     pub catalog: RwLock<Vec<ServiceApp>>,
     #[cfg(windows)]
@@ -63,18 +95,7 @@ impl AppState {
             catalog: RwLock::new(Vec::new()),
             #[cfg(windows)]
             engine: Mutex::new(None),
-            status: RwLock::new(ConnStatusPayload {
-                status: ConnStatus::Idle,
-                node_id: None,
-                node_name: None,
-                core: None,
-                started_at_ms: None,
-                error: None,
-                exit_ip: None,
-                exit_country: None,
-                local_socks: None,
-                local_http: None,
-            }),
+            status: RwLock::new(ConnStatusPayload::default()),
             health: RwLock::new(HealthSnapshot::default()),
             log_tx,
         }
@@ -83,5 +104,17 @@ impl AppState {
     pub async fn save_store(&self) -> anyhow::Result<()> {
         let store = self.store.read().await;
         self.store_file.save(&store)
+    }
+
+    /// Running node SOCKS ports + active node id, for rule building/probes.
+    /// Empty map when disconnected.
+    pub async fn running_node_socks(&self) -> (HashMap<String, u16>, String) {
+        match self.tunnel.lock().await.as_ref() {
+            Some(t) => (t.node_socks.clone(), t.active_node_id.clone()),
+            None => {
+                let active = self.store.read().await.active_node_id.clone();
+                (HashMap::new(), active)
+            }
+        }
     }
 }

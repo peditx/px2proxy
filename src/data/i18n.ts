@@ -65,6 +65,8 @@ export interface TranslationDict {
     refreshLogos: string;
     refreshing: string;
     favoritesEmpty: string;
+    configLabel: string;
+    defaultConfig: string;
   };
   profiles: {
     title: string;
@@ -81,6 +83,10 @@ export interface TranslationDict {
     importPlaceholder: string;
     importBtn: string;
     importError: string;
+    socksEndpoint: string;
+    copySocksEndpoint: string;
+    socksCopy: string;
+    socksCopied: string;
   };
   routes: {
     title: string;
@@ -262,6 +268,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       refreshLogos: 'Refresh logos',
       refreshing: 'Refreshing…',
       favoritesEmpty: 'No favorites yet — star an app to pin it here.',
+      configLabel: 'Config',
+      defaultConfig: 'Default (active)',
     },
     profiles: {
       title: 'Profiles & Configs',
@@ -278,6 +286,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       importPlaceholder: 'hysteria2://user@your-server.example:443?sni=your-server.example#Frankfurt-HY2',
       importBtn: 'Import Profile',
       importError: 'Invalid URI scheme. Supported: vless, vmess, hysteria2, hy2, trojan, ss, socks5, http, wg.',
+      socksEndpoint: 'SOCKS5 endpoint',
+      copySocksEndpoint: 'Copy SOCKS5 endpoint',
+      socksCopy: 'Copy',
+      socksCopied: 'Copied',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -457,6 +469,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       refreshLogos: 'نوسازی لوگوها',
       refreshing: 'در حال نوسازی…',
       favoritesEmpty: 'هنوز علاقه‌مندی نداری — یک برنامه را ستاره بزن تا اینجا سنجاق شود.',
+      configLabel: 'کانفیگ',
+      defaultConfig: 'پیش‌فرض (فعال)',
     },
     profiles: {
       title: 'پروفایل‌ها و سرورها',
@@ -473,6 +487,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       importPlaceholder: 'hysteria2://user@your-server.example:443?sni=your-server.example#Frankfurt-HY2',
       importBtn: 'افزودن',
       importError: 'لینک نامعتبر است.',
+      socksEndpoint: 'اندپوینت SOCKS5',
+      copySocksEndpoint: 'کپی اندپوینت SOCKS5',
+      socksCopy: 'کپی',
+      socksCopied: 'کپی شد',
     },
     routes: {
       title: 'مسیرهای اسپلیت و خروجی JSON',
@@ -652,6 +670,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       refreshLogos: 'Обновить логотипы',
       refreshing: 'Обновление…',
       favoritesEmpty: 'Пока нет избранного — отметьте приложение звёздочкой.',
+      configLabel: 'Config',
+      defaultConfig: 'Default (active)',
     },
     profiles: {
       title: 'Профили и серверы',
@@ -668,6 +688,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       importPlaceholder: 'hysteria2://user@your-server.example:443?sni=your-server.example#Frankfurt-HY2',
       importBtn: 'Импорт',
       importError: 'Неверный формат URI.',
+      socksEndpoint: 'SOCKS5 endpoint',
+      copySocksEndpoint: 'Copy SOCKS5 endpoint',
+      socksCopy: 'Copy',
+      socksCopied: 'Copied',
     },
     routes: {
       title: 'Маршруты и экспорт JSON',
@@ -847,6 +871,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       refreshLogos: '刷新图标',
       refreshing: '刷新中…',
       favoritesEmpty: '还没有收藏夹——给应用加星即可固定到这里。',
+      configLabel: 'Config',
+      defaultConfig: 'Default (active)',
     },
     profiles: {
       title: '节点配置',
@@ -863,6 +889,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       importPlaceholder: 'hysteria2://user@your-server.example:443?sni=your-server.example#Frankfurt-HY2',
       importBtn: '导入',
       importError: 'URI 格式无效。',
+      socksEndpoint: 'SOCKS5 endpoint',
+      copySocksEndpoint: 'Copy SOCKS5 endpoint',
+      socksCopy: 'Copy',
+      socksCopied: 'Copied',
     },
     routes: {
       title: '分流规则与 JSON 导出',

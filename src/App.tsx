@@ -84,6 +84,7 @@ const IDLE_STATUS: ConnStatusPayload = {
   exitCountry: null,
   localSocks: null,
   localHttp: null,
+  nodeSocks: {},
 };
 
 // Display-only node shown until the user imports their first profile.
@@ -366,12 +367,31 @@ export default function App() {
         // Auto-enable UDP for services that recommend it (games, voice chat, etc.).
         const svc = allServices.find((s) => s.id === id);
         const udpBoost = action === 'proxy' && svc?.udpRecommended ? true : null;
-        applyFull(await api.setAppRule(id, action, udpBoost));
+        // Preserve any per-app config assignment — only the action changes.
+        applyFull(await api.setAppRule(id, action, udpBoost, appRules[id]?.nodeId ?? null));
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [applyFull, showWindowHint, allServices],
+    [applyFull, showWindowHint, allServices, appRules],
+  );
+
+  // Per-app config assignment: keep the current action/udpBoost, swap nodeId
+  // (null = back to the default/active config).
+  const handleSetAppRule = useCallback(
+    async (
+      id: string,
+      action: RoutingAction,
+      udpBoost: boolean,
+      nodeId: string | null,
+    ) => {
+      try {
+        applyFull(await api.setAppRule(id, action, udpBoost, nodeId));
+      } catch (e) {
+        showWindowHint(String(e));
+      }
+    },
+    [applyFull, showWindowHint],
   );
 
   const handleToggleAppQuick = useCallback(
@@ -446,7 +466,12 @@ export default function App() {
       const cur = appRules[id];
       try {
         applyFull(
-          await api.setAppRule(id, cur?.action ?? 'direct', !(cur?.udpBoost ?? false)),
+          await api.setAppRule(
+            id,
+            cur?.action ?? 'direct',
+            !(cur?.udpBoost ?? false),
+            cur?.nodeId ?? null,
+          ),
         );
       } catch (e) {
         showWindowHint(String(e));
@@ -478,7 +503,8 @@ export default function App() {
     async (app: ServiceApp) => {
       try {
         applyFull(await api.addCustomApp(app));
-        applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended)));
+        // Brand-new app: no config assignment yet, so default/active (null).
+        applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended), null));
       } catch (e) {
         showWindowHint(String(e));
       }
@@ -549,29 +575,30 @@ export default function App() {
     [applyFull, showWindowHint],
   );
 
-  // A Wintun core has its routing rules baked into its config, so a change made
-  // while connected only takes effect once the core is restarted.
+  // Wintun mode always runs a sing-box TUN (whatever core the node uses), with
+  // the routing rules baked into its config, so a change made while connected
+  // only takes effect once the tunnel is restarted.
   const routingKey = JSON.stringify([
     settings.routingMode,
     settings.dnsMode,
     settings.lanBypass,
     settings.ipv6Protection,
     customRules,
-    Object.keys(appRules).sort().map((id) => [id, appRules[id].action, appRules[id].udpBoost]),
+    Object.keys(appRules)
+      .sort()
+      .map((id) => [
+        id,
+        appRules[id].action,
+        appRules[id].udpBoost,
+        appRules[id].nodeId ?? null,
+      ]),
   ]);
   const appliedRoutingKey = useRef(routingKey);
   useEffect(() => {
     // Keep a change made mid-connect pending until the connection is up.
     if (appliedRoutingKey.current === routingKey || status.status === 'connecting') return;
     appliedRoutingKey.current = routingKey;
-    const node = nodes.find((n) => n.id === status.nodeId);
-    // Only sing-box owns the TUN; other cores use WinDivert, which hot-swaps.
-    const coreOwnsTun =
-      !!node &&
-      ['sing-box', 'wireguard', 'hysteria2'].includes(node.core) &&
-      node.protocol !== 'SOCKS5' &&
-      node.protocol !== 'HTTP';
-    if (settings.tunMode !== 'wintun' || status.status !== 'connected' || !coreOwnsTun) return;
+    if (settings.tunMode !== 'wintun' || status.status !== 'connected') return;
     void api
       .connect(status.nodeId ?? null)
       .then(setStatus)
@@ -579,7 +606,7 @@ export default function App() {
         showWindowHint(String(e));
         void reload();
       });
-  }, [routingKey, settings.tunMode, status.status, status.nodeId, nodes, showWindowHint, reload]);
+  }, [routingKey, settings.tunMode, status.status, status.nodeId, showWindowHint, reload]);
 
   const handleRestartAdmin = useCallback(() => {
     void api.restartAsAdmin().catch((e) => showWindowHint(String(e)));
@@ -857,8 +884,11 @@ export default function App() {
                 services={allServices}
                 appRules={appRules}
                 favorites={favorites}
+                nodes={nodes}
+                activeNodeId={activeNode.id}
                 udpCapable={activeNode.protocol !== 'HTTP'}
                 onSetAction={handleSetAppAction}
+                onSetAppRule={handleSetAppRule}
                 onToggleUdp={handleToggleUdp}
                 onBulkAction={handleBulkAction}
                 onAddCustomApp={handleAddCustomApp}
@@ -881,6 +911,7 @@ export default function App() {
                 nodes={nodes}
                 subscriptions={subscriptions}
                 activeNodeId={activeNode.id}
+                status={status}
                 onSelectNode={handleSelectNode}
                 onImportNodes={handleImported}
                 onDeleteNode={handleDeleteNode}

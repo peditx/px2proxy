@@ -10,13 +10,30 @@ use anyhow::Result;
 use serde::Serialize;
 use tauri::{Manager, State};
 
-/// PID of the running core child process. Kept in a global so the elevation
-/// takeover watcher (a plain thread without tauri state access) can kill it
-/// when this instance is replaced by an elevated one. 0 = no core running.
-pub static CORE_CHILD_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// PIDs of ALL running core child processes (main sing-box + every
+/// external Xray/Aether node). Kept in a global so the elevation takeover
+/// watcher (a plain thread without tauri state access) can kill them all
+/// when this instance is replaced by an elevated one.
+static CORE_CHILD_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-fn set_core_pid(pid: Option<u32>) {
-    CORE_CHILD_PID.store(pid.unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+fn set_core_pids(pids: Vec<u32>) {
+    if let Ok(mut g) = CORE_CHILD_PIDS.lock() {
+        *g = pids;
+    }
+}
+
+pub fn core_child_pids() -> Vec<u32> {
+    CORE_CHILD_PIDS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Stop every core process in a tunnel state.
+async fn stop_sessions(sessions: Vec<crate::state::CoreSession>) {
+    for session in sessions {
+        if let Some(child) = session.child {
+            engine::stop_core(child).await;
+        }
+    }
+    set_core_pids(Vec::new());
 }
 
 #[derive(Serialize)]
@@ -122,29 +139,32 @@ async fn stop_wd_engine(state: &State<'_, AppState>) {
 #[cfg(not(windows))]
 async fn stop_wd_engine(_state: &State<'_, AppState>) {}
 
-/// Starts the WinDivert per-app engine unless something else captures the
-/// traffic (system proxy, or a core with its own TUN), wires the traffic-flush
-/// task and stores the session. No-op elsewhere.
+/// Starts the WinDivert per-app engine in Windivert mode (Wintun mode is
+/// captured by the main sing-box TUN, SystemProxy captures nothing), wires
+/// the traffic-flush task and stores the session. Captured game traffic
+/// goes DIRECTLY to each app's assigned node's SOCKS port — never through
+/// the internal mixed proxy on local_port. No-op elsewhere.
 #[cfg(windows)]
 async fn maybe_start_wd_engine(
     app: &tauri::AppHandle,
     state: &State<'_, AppState>,
     settings: &ProxySettings,
-    core_pid: Option<u32>,
-    core_has_tun: bool,
+    node_socks: &std::collections::HashMap<String, u16>,
+    active_node_id: &str,
+    exclude_pids: Vec<u32>,
 ) -> Result<(), anyhow::Error> {
     use crate::windivert::capture;
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
-    if settings.tun_mode == TunMode::SystemProxy || core_has_tun {
+    if settings.tun_mode != TunMode::Windivert {
         return Ok(());
     }
 
     let (mut rules, baseline) = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
-        let rules = capture::build_rule_set(&store, &catalog);
+        let rules = capture::build_rule_set(&store, &catalog, node_socks, active_node_id);
         let baseline = store
             .app_rules
             .iter()
@@ -153,13 +173,21 @@ async fn maybe_start_wd_engine(
         (rules, baseline)
     };
 
-    // The core/upstream is already up here, so resolve the domain-based
-    // services to real IPs through the tunnel before the engine starts.
+    // The cores are already up here, so resolve the domain-based services
+    // to real IPs through the tunnel before the engine starts.
     inject_domain_ips(&mut rules, &format!("http://127.0.0.1:{}", settings.local_port)).await;
 
-    // The engine always talks to the mixed proxy on loopback, whatever the
-    // listener binds to.
-    let socks_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, settings.local_port).into();
+    // Fallback SOCKS for unassigned/full-mode traffic: the active node's
+    // own port. Per-app rules carry their assigned node's address.
+    let active_port = node_socks
+        .get(active_node_id)
+        .copied()
+        .unwrap_or(settings.local_port);
+    let socks_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, active_port).into();
+    // Captured for the flush task's service attribution; rebuilding rules
+    // there must not take the tunnel lock (lock order engine -> store).
+    let flush_node_socks = node_socks.clone();
+    let flush_active = active_node_id.to_string();
 
     // WinDivert.dll + WinDivert64.sys: bundled resources first, then next to
     // the exe (portable installs / manual driver placement).
@@ -179,7 +207,7 @@ async fn maybe_start_wd_engine(
         rules,
         socks_addr,
         dll_dirs,
-        exclude_pids: core_pid.into_iter().collect(),
+        exclude_pids,
     })
     .await?;
 
@@ -200,7 +228,12 @@ async fn maybe_start_wd_engine(
             let baseline = &session.baseline;
             let mut store = state.store.write().await;
             // Count against the service whose rule is routing the exe.
-            let rules = capture::build_rule_set(&store, &*state.catalog.read().await);
+            let rules = capture::build_rule_set(
+                &store,
+                &*state.catalog.read().await,
+                &flush_node_socks,
+                &flush_active,
+            );
             let mut by_service: HashMap<String, (u64, u64)> = HashMap::new();
             for pt in &stats.per_process {
                 if let Some(sid) = rules.exes.get(&pt.exe).and_then(|r| r.service.as_ref()) {
@@ -238,8 +271,9 @@ async fn maybe_start_wd_engine(
     _app: &tauri::AppHandle,
     _state: &State<'_, AppState>,
     _settings: &ProxySettings,
-    _core_pid: Option<u32>,
-    _core_has_tun: bool,
+    _node_socks: &std::collections::HashMap<String, u16>,
+    _active_node_id: &str,
+    _exclude_pids: Vec<u32>,
 ) -> Result<(), anyhow::Error> {
     Ok(())
 }
@@ -280,10 +314,12 @@ async fn refresh_engine_rules(state: &State<'_, AppState>) {
             return;
         }
     }
+    // Read the running node map before taking the engine lock (lock order).
+    let (node_socks, active_id) = state.running_node_socks().await;
     let mut rules = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
-        capture::build_rule_set(&store, &catalog)
+        capture::build_rule_set(&store, &catalog, &node_socks, &active_id)
     };
     // Resolve domain-based services through the tunnel WITHOUT holding the
     // engine lock: the flush task locks it every 2s and DoH can take seconds.
@@ -534,6 +570,7 @@ pub async fn save_node(state: State<'_, AppState>, node: ProxyNode) -> Result<Fu
                 store.nodes.push(node);
             }
         }
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     full_state(&state).await
@@ -547,6 +584,8 @@ pub async fn delete_node(state: State<'_, AppState>, id: String) -> Result<FullS
         if store.active_node_id == id {
             store.active_node_id = store.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
         }
+        store.prune_node_refs();
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     full_state(&state).await
@@ -577,6 +616,7 @@ pub async fn import_text(state: State<'_, AppState>, text: String) -> Result<Imp
         if store.active_node_id.is_empty() && !store.nodes.is_empty() {
             store.active_node_id = store.nodes[0].id.clone();
         }
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "import", format!("imported {count} config(s)"));
@@ -608,6 +648,7 @@ pub async fn import_file(
             if store.active_node_id.is_empty() {
                 store.active_node_id = node.id.clone();
             }
+            store.ensure_node_socks_ports();
         }
         state.save_store().await.map_err(err)?;
         return Ok(ImportResult {
@@ -628,6 +669,7 @@ pub async fn import_file(
         if store.active_node_id.is_empty() && !store.nodes.is_empty() {
             store.active_node_id = store.nodes[0].id.clone();
         }
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "import", format!("imported {count} config(s) from file"));
@@ -659,6 +701,7 @@ pub async fn add_subscription(
         if store.active_node_id.is_empty() && !store.nodes.is_empty() {
             store.active_node_id = store.nodes[0].id.clone();
         }
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "sub", format!("added subscription \"{}\" ({count} nodes)", source.name));
@@ -715,6 +758,10 @@ pub async fn sync_subscription(state: State<'_, AppState>, sub_id: String) -> Re
         if store.nodes.iter().all(|n| n.id != store.active_node_id) {
             store.active_node_id = store.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
         }
+        // Surviving ids keep their SOCKS port; removed ids lose theirs and
+        // any app assignment pointing at them falls back to the active node.
+        store.prune_node_refs();
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "sub", format!("synced {sub_id}: +{new_count} nodes, -{removed} removed"));
@@ -744,6 +791,8 @@ pub async fn delete_subscription(state: State<'_, AppState>, sub_id: String) -> 
         if store.nodes.iter().all(|n| n.id != store.active_node_id) {
             store.active_node_id = store.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
         }
+        store.prune_node_refs();
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     full_state(&state).await
@@ -761,137 +810,273 @@ pub async fn connect(
 ) -> Result<ConnStatusPayload, String> {
     let mut tunnel = state.tunnel.lock().await;
 
-    // Tear down any existing session first.
-    if let Some(session) = tunnel.take() {
-        if let Some(child) = session.child {
-            engine::stop_core(child).await;
-        }
+    // Tear down any existing sessions first (main sing-box + external cores).
+    if let Some(old) = tunnel.take() {
+        stop_sessions(old.sessions).await;
     }
     stop_wd_engine(&state).await;
+    *state.upstream.write().await = Upstream::Direct;
 
+    // Resolve the active node, allocate stable per-node SOCKS ports for
+    // every config, and snapshot everything the cores need.
     let (node, settings, store_snapshot, catalog_snapshot) = {
-        let store = state.store.read().await;
+        let mut store = state.store.write().await;
         let catalog = state.catalog.read().await;
         let node = match &node_id {
             Some(id) => store.nodes.iter().find(|n| n.id == *id).cloned(),
-            None => store.nodes.iter().find(|n| n.id == store.active_node_id).cloned().or_else(|| store.nodes.first().cloned()),
+            None => store
+                .nodes
+                .iter()
+                .find(|n| n.id == store.active_node_id)
+                .cloned()
+                .or_else(|| store.nodes.first().cloned()),
         };
-        let node = node.ok_or_else(|| "no node to connect".to_string())?;
-        (node, store.settings.clone(), store.clone(), catalog.clone())
+        let Some(node) = node else {
+            *state.status.write().await = ConnStatusPayload {
+                status: ConnStatus::Error,
+                error: Some("no node to connect".to_string()),
+                ..Default::default()
+            };
+            return Err("no node to connect".to_string());
+        };
+        store.active_node_id = node.id.clone();
+        store.prune_node_refs();
+        store.ensure_node_socks_ports();
+        let snapshot = (node, store.settings.clone(), store.clone(), catalog.clone());
+        drop(catalog);
+        drop(store);
+        state.save_store().await.map_err(err)?;
+        snapshot
     };
+    let active_id = node.id.clone();
+    let ports = store_snapshot.node_socks_ports.clone();
 
     *state.status.write().await = ConnStatusPayload {
         status: ConnStatus::Connecting,
         node_id: Some(node.id.clone()),
         node_name: Some(node.name.clone()),
         core: Some(format!("{:?}", node.core)),
-        started_at_ms: None,
-        error: None,
-        exit_ip: None,
-        exit_country: None,
-        local_socks: None,
-        local_http: None,
+        ..Default::default()
     };
-    logs::record(LogLevel::Info, "tunnel", format!("connecting to {} ({})", node.name, node.protocol));
+    logs::record(
+        LogLevel::Info,
+        "tunnel",
+        format!(
+            "connecting — active {} ({}), starting {} config(s), each on its own SOCKS port",
+            node.name,
+            node.protocol,
+            store_snapshot.nodes.len()
+        ),
+    );
 
     ensure_proxy(&state).await?;
-
     let started_at = crate::models::now_ms();
-    let mut session = None;
+    let rdir = resource_dir(&app);
 
-    match node.protocol {
-        ProtocolType::Socks5 => {
-            let f = node.manual_fields.clone().unwrap_or_default();
-            *state.upstream.write().await = Upstream::Socks5 {
-                host: node.host.clone(),
-                port: node.port,
-                username: f.username,
-                password: f.password,
-            };
+    // Classify: sing-box-family nodes share one process; Xray/PattN/Aether
+    // each run as their own process on their assigned port.
+    let mut singbox_nodes: Vec<(ProxyNode, u16)> = Vec::new();
+    let mut external_nodes: Vec<(ProxyNode, u16)> = Vec::new();
+    for n in &store_snapshot.nodes {
+        let Some(&port) = ports.get(&n.id) else { continue };
+        if crate::config::is_singbox_family(n) {
+            singbox_nodes.push((n.clone(), port));
+        } else {
+            external_nodes.push((n.clone(), port));
         }
-        ProtocolType::Http => {
-            let f = node.manual_fields.clone().unwrap_or_default();
-            *state.upstream.write().await = Upstream::Http {
-                host: node.host.clone(),
-                port: node.port,
-                username: f.username,
-                password: f.password,
-            };
+    }
+
+    let mut sessions: Vec<crate::state::CoreSession> = Vec::new();
+    let mut node_socks: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+    let mut failures: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+    // External cores first, in parallel — sequential 20s waits per node
+    // would make connecting with several configs unusable. Individual
+    // failures are logged and excluded; only the active node's failure is
+    // fatal (checked below).
+    {
+        let mut handles = Vec::new();
+        for (n, port) in &external_nodes {
+            let (n, port) = (n.clone(), *port);
+            let settings = settings.clone();
+            let data_dir = state.data_dir.clone();
+            let rdir = rdir.clone();
+            handles.push(tokio::spawn(async move {
+                let r = engine::start_external_node(&n, &settings, &data_dir, rdir.as_deref(), port).await;
+                (n, port, r)
+            }));
         }
-        _ => {
-            let rdir = resource_dir(&app);
-            match engine::start_core(&node, &settings, &state.data_dir, rdir.as_deref(), &store_snapshot, &catalog_snapshot).await {
-                Ok(started) => {
-                    let engine_name = format!("{:?}", started.engine);
-                    set_core_pid(started.child.id());
-                    *state.upstream.write().await = Upstream::Core {
-                        host: "127.0.0.1".into(),
-                        port: started.socks_port,
-                    };
-                    session = Some(crate::state::TunnelSession {
-                        node_id: node.id.clone(),
-                        core: engine_name,
+        for h in handles {
+            match h.await {
+                Ok((n, port, Ok(started))) => {
+                    logs::record(
+                        LogLevel::Info,
+                        "tunnel",
+                        format!("{} ({:?}) SOCKS5 on 127.0.0.1:{port}", n.name, started.engine),
+                    );
+                    node_socks.insert(n.id.clone(), port);
+                    sessions.push(crate::state::CoreSession {
+                        node_id: Some(n.id.clone()),
+                        core: format!("{:?}", started.engine),
                         child: Some(started.child),
                         socks_port: Some(started.socks_port),
                         http_port: Some(started.http_port),
-                        started_at_ms: started_at,
                         log_tail: started.log_tail,
                     });
                 }
-                Err(e) => {
+                Ok((n, _, Err(e))) => {
                     let msg = err(e);
-                    set_core_pid(None);
-                    *state.status.write().await = ConnStatusPayload {
-                        status: ConnStatus::Error,
-                        node_id: Some(node.id.clone()),
-                        node_name: Some(node.name.clone()),
-                        core: None,
-                        started_at_ms: None,
-                        error: Some(msg.clone()),
-                        exit_ip: None,
-                        exit_country: None,
-                        local_socks: None,
-                        local_http: None,
-                    };
-                    return Err(msg);
+                    logs::record(LogLevel::Warn, "tunnel", format!("node {} failed to start: {msg}", n.name));
+                    failures.insert(n.id.clone(), msg);
+                }
+                Err(e) => {
+                    logs::record(LogLevel::Warn, "tunnel", format!("external core task failed: {e}"));
                 }
             }
         }
     }
 
-    // WinDivert per-app enforcement starts once the upstream is in place.
-    // Failure is honest and fatal: the app's promise is enforcement, so a
-    // tunnel without it is an error, not a silent downgrade.
-    let core_pid = session
-        .as_ref()
-        .and_then(|s| s.child.as_ref())
-        .and_then(|c| c.id());
-    let core_has_tun = crate::config::core_owns_tun(&node, settings.tun_mode);
-    if let Err(e) = maybe_start_wd_engine(&app, &state, &settings, core_pid, core_has_tun).await {
-        if let Some(s) = session.take() {
-            if let Some(child) = s.child {
-                engine::stop_core(child).await;
+    // The main sing-box: needed when there are sing-box nodes, and always in
+    // Wintun mode (it owns the TUN and reaches external cores via socks
+    // outbounds) — even with zero sing-box nodes.
+    let tun_mode = settings.tun_mode;
+    let mut active_in_main = false;
+    if !singbox_nodes.is_empty() || tun_mode == TunMode::Wintun {
+        let external_running: Vec<(String, u16)> = node_socks
+            .iter()
+            .filter(|(id, _)| external_nodes.iter().any(|(n, _)| &n.id == *id))
+            .map(|(id, p)| (id.clone(), *p))
+            .collect();
+        match engine::start_singbox_multi(
+            &singbox_nodes,
+            &external_running,
+            &active_id,
+            &settings,
+            &state.data_dir,
+            rdir.as_deref(),
+            &store_snapshot,
+            &catalog_snapshot,
+        )
+        .await
+        {
+            Ok((started, included, skipped)) => {
+                for (id, why) in skipped {
+                    let name = store_snapshot
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == id)
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    logs::record(LogLevel::Warn, "tunnel", format!("node {name} skipped: {why}"));
+                    failures.insert(id, why);
+                }
+                for id in &included {
+                    if let Some(&port) = ports.get(id) {
+                        node_socks.insert(id.clone(), port);
+                    }
+                }
+                active_in_main = included.contains(&active_id);
+                logs::record(
+                    LogLevel::Info,
+                    "tunnel",
+                    format!(
+                        "sing-box up — {} config(s) with their own SOCKS port{}",
+                        included.len(),
+                        if tun_mode == TunMode::Wintun { ", TUN active" } else { "" }
+                    ),
+                );
+                if included.is_empty() && tun_mode != TunMode::Wintun {
+                    // Nothing for sing-box to serve; don't keep it running.
+                    engine::stop_core(started.child).await;
+                } else {
+                    sessions.push(crate::state::CoreSession {
+                        node_id: None,
+                        core: "SingBox".to_string(),
+                        child: Some(started.child),
+                        socks_port: None,
+                        http_port: None,
+                        log_tail: started.log_tail,
+                    });
+                }
+            }
+            Err(e) => {
+                let msg = err(e);
+                let active_is_singbox = singbox_nodes.iter().any(|(n, _)| n.id == active_id);
+                if active_is_singbox || tun_mode == TunMode::Wintun {
+                    // The active node or the TUN capture itself is gone:
+                    // fail honestly instead of pretending to be connected.
+                    stop_sessions(sessions).await;
+                    *state.status.write().await = ConnStatusPayload {
+                        status: ConnStatus::Error,
+                        node_id: Some(node.id.clone()),
+                        node_name: Some(node.name.clone()),
+                        error: Some(msg.clone()),
+                        ..Default::default()
+                    };
+                    return Err(msg);
+                }
+                logs::record(LogLevel::Warn, "tunnel", format!("sing-box failed to start: {msg}"));
+                for (n, _) in &singbox_nodes {
+                    failures.insert(n.id.clone(), msg.clone());
+                }
             }
         }
-        set_core_pid(None);
+    }
+
+    // The active node must actually be running.
+    let Some(&active_port) = node_socks.get(&active_id) else {
+        let msg = failures
+            .get(&active_id)
+            .cloned()
+            .unwrap_or_else(|| format!("active node {} did not start", node.name));
+        stop_sessions(sessions).await;
+        *state.status.write().await = ConnStatusPayload {
+            status: ConnStatus::Error,
+            node_id: Some(node.id.clone()),
+            node_name: Some(node.name.clone()),
+            error: Some(msg.clone()),
+            ..Default::default()
+        };
+        return Err(msg);
+    };
+
+    // The internal mixed proxy (local_port) now chains to the ACTIVE node's
+    // own SOCKS port. It serves manually-configured apps only; captured
+    // game traffic bypasses it and goes straight to each app's node.
+    *state.upstream.write().await = Upstream::Core {
+        host: "127.0.0.1".into(),
+        port: active_port,
+    };
+    set_core_pids(sessions.iter().filter_map(|s| s.pid()).collect());
+
+    // WinDivert per-app enforcement (Windivert mode only; Wintun is captured
+    // by sing-box, SystemProxy captures nothing). Failure is honest and
+    // fatal: the app's promise is enforcement, so a tunnel without it is an
+    // error, not a silent downgrade.
+    let exclude_pids: Vec<u32> = sessions.iter().filter_map(|s| s.pid()).collect();
+    if let Err(e) = maybe_start_wd_engine(&app, &state, &settings, &node_socks, &active_id, exclude_pids).await {
+        stop_sessions(sessions).await;
+        *state.upstream.write().await = Upstream::Direct;
         let msg = err(e);
         *state.status.write().await = ConnStatusPayload {
             status: ConnStatus::Error,
             node_id: Some(node.id.clone()),
             node_name: Some(node.name.clone()),
-            core: None,
-            started_at_ms: None,
             error: Some(msg.clone()),
-            exit_ip: None,
-            exit_country: None,
-            local_socks: None,
-            local_http: None,
+            ..Default::default()
         };
         logs::record(LogLevel::Error, "engine", format!("per-app engine failed: {msg}"));
         return Err(msg);
     }
 
-    *tunnel = session;
+    *tunnel = Some(crate::state::TunnelState {
+        active_node_id: active_id.clone(),
+        node_socks: node_socks.clone(),
+        sessions,
+        active_in_main,
+        started_at_ms: started_at,
+    });
+    drop(tunnel);
 
     let status = ConnStatusPayload {
         status: ConnStatus::Connected,
@@ -902,21 +1087,33 @@ pub async fn connect(
         error: None,
         exit_ip: None,
         exit_country: None,
-        // The app's mixed proxy is what user-facing apps should point at;
-        // the core's own port is internal.
         local_socks: Some(settings.local_port),
         local_http: Some(settings.local_port),
+        node_socks: node_socks.clone(),
     };
     *state.status.write().await = status.clone();
-    logs::record(LogLevel::Info, "tunnel", format!("connected — {} via {}", node.name, node.protocol));
+    logs::record(
+        LogLevel::Info,
+        "tunnel",
+        format!(
+            "connected — active {} via {}, {} config(s) running with their own SOCKS port",
+            node.name,
+            node.protocol,
+            node_socks.len()
+        ),
+    );
 
     // Honest gate: "Connected" must mean the tunnel actually carries traffic.
     // Aether binds its SOCKS port while WARP registration is still running and
-    // can die mid-registration, so watch the core child and probe through the
-    // tunnel on a retry window; on failure flip to Error with the core's own
-    // last words and tear down, instead of showing a silently dead tunnel.
+    // can die mid-registration, so watch the relevant core children and probe
+    // through the tunnel on a retry window; on failure flip to Error with the
+    // core's own last words and tear down, instead of showing a silently
+    // dead tunnel. Once TCP passes, verify UDP through the active node's own
+    // SOCKS port and log honestly if it does not carry (a TCP-only config
+    // stays connected, but the user is told games will not work on it).
     {
         let app2 = app.clone();
+        let active_port_gate = active_port;
         tauri::async_runtime::spawn(async move {
             let state = app2.state::<AppState>();
             let local_port = {
@@ -943,6 +1140,18 @@ pub async fn connect(
                 match crate::health::probe_real(&proxy, probe_url, timeout).await {
                     Ok(ms) => {
                         logs::record(LogLevel::Info, "health", format!("post-connect check ok — {ms:.0} ms through the tunnel"));
+                        match crate::proxy::socks5::udp_probe(active_port_gate, std::time::Duration::from_secs(5)).await {
+                            Ok(d) => logs::record(
+                                LogLevel::Info,
+                                "health",
+                                format!("UDP check ok — DNS round-trip through the active config in {:.0} ms", d.as_secs_f64() * 1000.0),
+                            ),
+                            Err(e) => logs::record(
+                                LogLevel::Warn,
+                                "health",
+                                format!("UDP is NOT carrying through the active config ({e:#}) — TCP works, but games/voice on this config will not"),
+                            ),
+                        }
                         return;
                     }
                     Err(e) => logs::record(LogLevel::Warn, "health", format!("post-connect check at {cp:.0}s — not through yet: {e:#}")),
@@ -956,30 +1165,48 @@ pub async fn connect(
     Ok(status)
 }
 
-/// True when the session's core child has exited. A None child (SOCKS5/HTTP
-/// upstreams, no core) is never "dead" — those are covered by the probe.
+/// True when a core the connection depends on has exited: the active node's
+/// external process, or the main sing-box when the active node lives in it
+/// or it owns the TUN. A non-active node's core dying is not fatal here.
 async fn core_died(state: &State<'_, AppState>) -> bool {
     let mut tunnel = state.tunnel.lock().await;
-    match tunnel.as_mut().and_then(|s| s.child.as_mut()) {
-        Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-        None => false,
-    }
-}
-
-/// The core's last stderr/stdout lines, for honest failure messages.
-async fn core_last_words(state: &State<'_, AppState>) -> String {
-    let tunnel = state.tunnel.lock().await;
-    match tunnel.as_ref() {
-        Some(s) => {
-            let lines = s.log_tail.lock().await;
-            let last: Vec<&str> = lines.iter().rev().take(3).map(|t| t.as_str()).collect();
-            if last.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", last.join(" | "))
+    let Some(t) = tunnel.as_mut() else { return false };
+    let tun = state.store.read().await.settings.tun_mode == TunMode::Wintun;
+    for s in &mut t.sessions {
+        let relevant = s.node_id.as_deref() == Some(t.active_node_id.as_str())
+            || (s.is_main() && (t.active_in_main || tun));
+        if relevant {
+            if let Some(child) = s.child.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return true;
+                }
             }
         }
-        None => String::new(),
+    }
+    false
+}
+
+/// The relevant cores' last stderr/stdout lines, for honest failure messages.
+async fn core_last_words(state: &State<'_, AppState>) -> String {
+    let tunnel = state.tunnel.lock().await;
+    let Some(t) = tunnel.as_ref() else { return String::new() };
+    let mut parts: Vec<String> = Vec::new();
+    for s in &t.sessions {
+        let relevant = s.node_id.as_deref() == Some(t.active_node_id.as_str())
+            || (s.is_main() && t.active_in_main);
+        if !relevant {
+            continue;
+        }
+        let lines = s.log_tail.lock().await;
+        let last: Vec<&str> = lines.iter().rev().take(3).map(|x| x.as_str()).collect();
+        if !last.is_empty() {
+            parts.push(last.join(" | "));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", parts.join(" ; "))
     }
 }
 
@@ -994,53 +1221,29 @@ async fn gate_fail(state: &State<'_, AppState>, started_at: i64, msg: String) {
     }
     logs::record(LogLevel::Error, "tunnel", format!("connection gate: {msg}"));
     let mut tunnel = state.tunnel.lock().await;
-    if let Some(session) = tunnel.take() {
-        if let Some(child) = session.child {
-            engine::stop_core(child).await;
-        }
+    if let Some(old) = tunnel.take() {
+        stop_sessions(old.sessions).await;
     }
     drop(tunnel);
-    set_core_pid(None);
     stop_wd_engine(&state).await;
     *state.upstream.write().await = Upstream::Direct;
     *state.status.write().await = ConnStatusPayload {
         status: ConnStatus::Error,
-        node_id: None,
-        node_name: None,
-        core: None,
-        started_at_ms: None,
         error: Some(msg),
-        exit_ip: None,
-        exit_country: None,
-        local_socks: None,
-        local_http: None,
+        ..Default::default()
     };
 }
 
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload, String> {
     let mut tunnel = state.tunnel.lock().await;
-    if let Some(session) = tunnel.take() {
-        if let Some(child) = session.child {
-            engine::stop_core(child).await;
-        }
+    if let Some(old) = tunnel.take() {
+        stop_sessions(old.sessions).await;
     }
     drop(tunnel);
-    set_core_pid(None);
     stop_wd_engine(&state).await;
     *state.upstream.write().await = Upstream::Direct;
-    let status = ConnStatusPayload {
-        status: ConnStatus::Idle,
-        node_id: None,
-        node_name: None,
-        core: None,
-        started_at_ms: None,
-        error: None,
-        exit_ip: None,
-        exit_country: None,
-        local_socks: None,
-        local_http: None,
-    };
+    let status = ConnStatusPayload::default();
     *state.status.write().await = status.clone();
     logs::record(LogLevel::Info, "tunnel", "disconnected");
     Ok(status)
@@ -1066,36 +1269,33 @@ pub async fn health_check(state: State<'_, AppState>) -> Result<HealthSnapshot, 
 
 #[tauri::command]
 pub async fn probe_node_cmd(state: State<'_, AppState>, node_id: String) -> Result<ProbeResult, String> {
-    let (node, proxy, connected) = {
+    let node = {
         let store = state.store.read().await;
-        let node = store.nodes.iter().find(|n| n.id == node_id).cloned().ok_or("node not found")?;
-        let proxy = format!("http://127.0.0.1:{}", store.settings.local_port);
-        let connected = store.active_node_id.clone();
-        (node, proxy, connected)
+        store.nodes.iter().find(|n| n.id == node_id).cloned().ok_or("node not found")?
     };
-    Ok(scanner::probe_node(&node, Some(&connected), &proxy, std::time::Duration::from_secs(5)).await)
+    let (node_socks, _) = state.running_node_socks().await;
+    let port = node_socks.get(&node_id).copied();
+    Ok(scanner::probe_node(&node, port, std::time::Duration::from_secs(5)).await)
 }
 
 #[tauri::command]
 pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, String> {
-    let (nodes, proxy, connected) = {
+    let nodes = {
         let store = state.store.read().await;
-        (
-            store.nodes.clone(),
-            format!("http://127.0.0.1:{}", store.settings.local_port),
-            store.active_node_id.clone(),
-        )
+        store.nodes.clone()
     };
-    let results = scanner::probe_all(&nodes, Some(&connected), &proxy, std::time::Duration::from_secs(4), 16).await;
+    let (node_socks, _) = state.running_node_socks().await;
+    let results = scanner::probe_all(&nodes, &node_socks, std::time::Duration::from_secs(4), 16).await;
     // Persist the measured latency/loss so the node list (and any reload) shows
-    // real numbers instead of stale ones.
+    // real numbers instead of stale ones. gaming_ready means UDP really
+    // round-tripped through the node's own SOCKS port — not mere TCP reach.
     {
         let mut store = state.store.write().await;
         for r in &results {
             if let Some(n) = store.nodes.iter_mut().find(|n| n.id == r.node_id) {
                 n.latency_ms = r.latency_ms;
                 n.loss_percent = r.loss_percent;
-                n.gaming_ready = r.ok;
+                n.gaming_ready = r.udp_ok;
             }
         }
     }
@@ -1112,6 +1312,7 @@ pub async fn set_app_rule(
     id: String,
     action: RoutingAction,
     udp_boost: Option<bool>,
+    node_id: Option<String>,
 ) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
@@ -1119,6 +1320,11 @@ pub async fn set_app_rule(
             Some(e) => (udp_boost.unwrap_or(e.udp_boost), e.bytes_down, e.bytes_up),
             None => (udp_boost.unwrap_or(false), 0, 0),
         };
+        // node_id: Some(id) assigns that config, None = active/default.
+        // Callers that only change action/udp pass the current value through.
+        let node_id = node_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && store.nodes.iter().any(|n| &n.id == v));
         store.app_rules.insert(
             id,
             AppRuleState {
@@ -1126,6 +1332,7 @@ pub async fn set_app_rule(
                 udp_boost,
                 bytes_down,
                 bytes_up,
+                node_id,
             },
         );
     }
@@ -1139,9 +1346,10 @@ pub async fn bulk_app_rule(state: State<'_, AppState>, ids: Vec<String>, action:
     {
         let mut store = state.store.write().await;
         for id in ids {
-            let (udp_boost, bytes_down, bytes_up) = match store.app_rules.get(&id) {
-                Some(e) => (e.udp_boost, e.bytes_down, e.bytes_up),
-                None => (false, 0, 0),
+            // Bulk action changes preserve each app's assigned config.
+            let (udp_boost, bytes_down, bytes_up, node_id) = match store.app_rules.get(&id) {
+                Some(e) => (e.udp_boost, e.bytes_down, e.bytes_up, e.node_id.clone()),
+                None => (false, 0, 0, None),
             };
             store.app_rules.insert(
                 id,
@@ -1150,6 +1358,7 @@ pub async fn bulk_app_rule(state: State<'_, AppState>, ids: Vec<String>, action:
                     udp_boost,
                     bytes_down,
                     bytes_up,
+                    node_id,
                 },
             );
         }
@@ -1263,6 +1472,9 @@ pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Valu
             }
         }
         store.settings = serde_json::from_value(val).map_err(err)?;
+        // A local_port change can collide with assigned node SOCKS ports;
+        // repair assignments (running cores keep theirs until reconnect).
+        store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     // Keep the engine in sync: listener port or tunnel mode changes need a
@@ -1326,6 +1538,8 @@ pub async fn import_backup(state: State<'_, AppState>, path: String) -> Result<F
     {
         let mut cur = state.store.write().await;
         *cur = store;
+        cur.prune_node_refs();
+        cur.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "backup", "imported backup");

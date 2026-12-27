@@ -19,10 +19,20 @@ Designed by [PeDitX](https://peditx.ir)
 
 ## Features
 
-### Local mixed proxy
-- Single-port **SOCKS5 + HTTP** proxy (default `127.0.0.1:2080`) — point any app at it.
-- **Full UDP forwarding** via SOCKS5 UDP ASSOCIATE, chained to the upstream node
-  (games, Discord voice, QUIC/HTTP3 all work).
+### Per-config SOCKS5
+- **Every config gets its own local SOCKS5 port** (shown on the node, stable
+  across restarts). Connecting starts all configs at once: sing-box-family
+  configs share one sing-box process with an outbound + mixed inbound each,
+  Xray/Aether configs run as their own process on their assigned port.
+- **Each game/app can be assigned its own config** in the Apps catalog;
+  unassigned apps use the active config. Captured game traffic (TCP + UDP)
+  goes straight to that config's SOCKS/TUN outbound — never through the
+  internal mixed proxy.
+- The single-port **SOCKS5 + HTTP** mixed proxy (default `127.0.0.1:2080`)
+  still exists for manually-configured apps and exits via the active config.
+- **Full UDP forwarding** via SOCKS5 UDP ASSOCIATE (games, Discord voice,
+  QUIC/HTTP3), verified per config with a real UDP DNS round-trip — the
+  gaming-ready badge means UDP actually carried, not just TCP reachability.
 
 ### Protocols & engines
 - VLESS (incl. Reality), VMess, Trojan-GFW, Shadowsocks, Hysteria2, WireGuard, SOCKS5, HTTP.
@@ -44,7 +54,7 @@ Designed by [PeDitX](https://peditx.ir)
 
 ### Routing & apps
 - Per-app catalog (games, Discord, launchers, AI, music, social) with proxy / direct / block
-  actions, UDP-boost toggle and custom app entries.
+  actions, UDP-boost toggle, per-app config selection and custom app entries.
 - Auto-detect running & installed apps on your PC.
 - Custom routing rules: domain / geosite / CIDR / process lists (include, exclude, block).
 

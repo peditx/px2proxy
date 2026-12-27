@@ -239,13 +239,15 @@ fn start_takeover_watcher() {
                 if !fresh || elevated {
                     continue;
                 }
-                let pid = commands::CORE_CHILD_PID.load(std::sync::atomic::Ordering::SeqCst);
-                if pid != 0 {
-                    use std::os::windows::process::CommandExt;
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/F", "/T", "/PID", &pid.to_string()])
-                        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                        .status();
+                // Kill ALL core processes (main sing-box + external nodes).
+                for pid in commands::core_child_pids() {
+                    if pid != 0 {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("taskkill")
+                            .args(["/F", "/T", "/PID", &pid.to_string()])
+                            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                            .status();
+                    }
                 }
                 std::process::exit(0);
             }

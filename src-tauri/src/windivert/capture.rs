@@ -1,11 +1,17 @@
 //! Per-app packet capture and enforcement via WinDivert.
 //!
+//! Each program may be assigned its own node; every node exposes a local
+//! SOCKS5 endpoint, and a program's traffic is carried by its assigned node's
+//! endpoint (unassigned programs and assignment-less rules follow the active
+//! node). A proxy verdict whose node is not running blocks instead of
+//! leaking direct.
+//!
 //! Outbound TCP/UDP datagrams of selected programs are taken off the network layer:
-//! - **proxy** — UDP payloads travel through the local mixed proxy over SOCKS5 UDP
+//! - **proxy** — UDP payloads travel through the program's node over SOCKS5 UDP
 //!   ASSOCIATE; answers are injected back as inbound packets that look like they came
 //!   from the server itself. TCP connections are redirected to a local listener by
 //!   rewriting packets (the WinDivert "streamdump" trick); the listener opens the
-//!   real connection through the mixed proxy and copies bytes both ways.
+//!   real connection through the same node's SOCKS5 and copies bytes both ways.
 //! - **direct** — the packet is reinjected unchanged.
 //! - **block** — the packet is dropped; TCP gets an injected RST so the program sees
 //!   the block at once instead of hanging.
@@ -17,8 +23,8 @@ use crate::models::{
     ProcessTraffic, RuleListType, RoutingAction, RoutingMode, RuleType, ServiceApp, Store, WdStats,
 };
 use crate::windivert::packet::{
-    build_tcp_rst_v4, build_udp, is_local_scope, parse_tcp_v4, parse_udp, rewrite_tcp_v4,
-    tcp_payload_len,
+    attribute_l4, build_tcp_rst_v4, build_udp, is_local_scope, parse_tcp_v4, parse_udp,
+    rewrite_tcp_v4, tcp_payload_len, L4Attribution, PROTO_TCP, PROTO_UDP,
 };
 use crate::windivert::procmap::{self, ProcessMap, TCP, UDP};
 use crate::windivert::pump::{self, Table};
@@ -75,13 +81,68 @@ impl Action {
     }
 }
 
+/// The outcome of evaluating the rules for one packet/flow: what to do, and —
+/// for [`Action::Proxy`] — which node's local SOCKS5 endpoint carries it.
+/// Invariant: `action == Proxy` always has `socks: Some(..)`. A proxy verdict
+/// with no running node to carry it is downgraded to [`Action::Block`] at
+/// construction, so proxied traffic can never fall back to a direct leak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub action: Action,
+    pub socks: Option<SocketAddr>,
+}
+
+impl Decision {
+    pub fn new(action: Action, socks: Option<SocketAddr>) -> Decision {
+        match action {
+            Action::Proxy => match socks {
+                Some(s) => Decision {
+                    action,
+                    socks: Some(s),
+                },
+                None => Decision::block(),
+            },
+            _ => Decision {
+                action,
+                socks: None,
+            },
+        }
+    }
+
+    pub fn direct() -> Decision {
+        Decision {
+            action: Action::Direct,
+            socks: None,
+        }
+    }
+
+    pub fn block() -> Decision {
+        Decision {
+            action: Action::Block,
+            socks: None,
+        }
+    }
+}
+
+impl Default for Decision {
+    fn default() -> Self {
+        Decision::direct()
+    }
+}
+
 /// Per-program rule built from the catalog + app rules. `udp_boost` routes only the
 /// program's UDP through the tunnel (games) while its TCP stays direct.
+/// `node_id` is the node the user assigned this program to (None = follow the
+/// active node); `socks` is that assignment resolved against the nodes that
+/// are actually running — None when the assigned node (or, unassigned, the
+/// active node) is not running, which turns a proxy verdict into a block.
 #[derive(Debug, Clone)]
 pub struct ExeRule {
     pub tcp: Action,
     pub udp: Action,
     pub service: Option<String>,
+    pub node_id: Option<String>,
+    pub socks: Option<SocketAddr>,
 }
 
 impl ExeRule {
@@ -213,28 +274,38 @@ pub struct RuleSet {
     /// and (for the DNS hijack) the set of names that must get a clean answer.
     pub domain_names: HashSet<String>,
     pub kill_switch: bool,
+    /// SOCKS5 endpoint of the active node, if it is running. Custom
+    /// process/CIDR rules, domain-IP rules and the Full-mode default carry no
+    /// per-program node assignment, so they ride the active node.
+    pub active_socks: Option<SocketAddr>,
+    /// Id of the active node (for logging/diagnostics).
+    pub active_node_id: String,
 }
 
 impl RuleSet {
-    pub fn decide(&self, exe: Option<&str>, dst: IpAddr, udp: bool) -> Action {
+    /// Evaluates the rules for one packet. The returned [`Decision`] carries
+    /// the SOCKS5 endpoint to use: a per-app rule resolves to its assigned
+    /// node's endpoint; every other proxy verdict uses the active node's.
+    /// A proxy verdict with no running endpoint becomes Block (no leaks).
+    pub fn decide(&self, exe: Option<&str>, dst: IpAddr, udp: bool) -> Decision {
         // 1. Custom process rules (ordered).
         if let Some(name) = exe {
             for (pat, lt) in &self.proc_rules {
                 if pat_match(pat, name) {
-                    return list_action(*lt);
+                    return Decision::new(list_action(*lt), self.active_socks);
                 }
             }
         }
         // 2. Custom CIDR rules (ordered).
         for (cidr, lt) in &self.cidrs {
             if cidr.matches(dst) {
-                return list_action(*lt);
+                return Decision::new(list_action(*lt), self.active_socks);
             }
         }
-        // 3. Per-app rule.
+        // 3. Per-app rule (its own assigned node, udp_boost included).
         if let Some(name) = exe {
             if let Some(r) = self.exes.get(name) {
-                return if udp { r.udp } else { r.tcp };
+                return Decision::new(if udp { r.udp } else { r.tcp }, r.socks);
             }
         }
         // 4. Domain-based services (no executable): match the destination IP.
@@ -242,12 +313,25 @@ impl RuleSet {
         //    Instagram, an AI service) through the tunnel while the rest of the
         //    machine stays direct.
         if let Some(a) = self.domain_ips.get(&dst) {
-            return *a;
+            return Decision::new(*a, self.active_socks);
         }
         // 5. Mode default.
         match self.mode {
-            Mode::Full => Action::Proxy,
-            Mode::Split => Action::Direct,
+            Mode::Full => Decision::new(Action::Proxy, self.active_socks),
+            Mode::Split => Decision::direct(),
+        }
+    }
+
+    /// Verdict for a packet whose owner could not be identified (no pid or no
+    /// exe name). Full mode promises everything goes through the tunnel, so
+    /// unattributed traffic is proxied via the active node (custom CIDR /
+    /// domain-IP rules still apply); Split mode only captures known programs,
+    /// so it stays direct. Own/core processes are filtered out by the caller
+    /// before this is consulted.
+    pub fn decide_unidentified(&self, dst: IpAddr, udp: bool) -> Decision {
+        match self.mode {
+            Mode::Full => self.decide(None, dst, udp),
+            Mode::Split => Decision::direct(),
         }
     }
 
@@ -256,9 +340,18 @@ impl RuleSet {
         self.exes.contains_key(name)
     }
 
+    /// The full decision (action + node endpoint) of an exe's per-app rule,
+    /// if it has one. Process-tree inheritance uses this so a helper process
+    /// follows its parent onto the parent's assigned node, not just its action.
+    pub fn exe_decision(&self, name: &str, udp: bool) -> Option<Decision> {
+        self.exes
+            .get(name)
+            .map(|r| Decision::new(if udp { r.udp } else { r.tcp }, r.socks))
+    }
+
     /// Get the routing action for an exe, if it has a per-app rule.
     pub fn exe_action(&self, name: &str, udp: bool) -> Option<Action> {
-        self.exes.get(name).map(|r| if udp { r.udp } else { r.tcp })
+        self.exe_decision(name, udp).map(|d| d.action)
     }
 }
 
@@ -271,7 +364,24 @@ impl RuleSet {
 /// ponytail: per-service disambiguation of a shared exe (e.g. `cod.exe`) is
 /// impossible from socket events alone; upgrade path = per-connection
 /// attribution if it ever matters.
-pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
+///
+/// `node_socks` maps node id -> local SOCKS5 port for the nodes that are
+/// currently running; `active_node_id` is the node unassigned programs and
+/// rule types without an assignment follow. A program assigned to a node
+/// that is not running resolves to no endpoint, so its proxy verdicts block
+/// instead of silently riding another node (or leaking direct).
+pub fn build_rule_set(
+    store: &Store,
+    catalog: &[ServiceApp],
+    node_socks: &HashMap<String, u16>,
+    active_node_id: &str,
+) -> RuleSet {
+    let socks_of = |node_id: &str| -> Option<SocketAddr> {
+        node_socks
+            .get(node_id)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, *port)))
+    };
+    let active_socks = socks_of(active_node_id);
     let mut exes: HashMap<String, ExeRule> = HashMap::new();
     let mut domain_names: HashSet<String> = HashSet::new();
     for svc in catalog {
@@ -290,10 +400,19 @@ pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
             _ if rule.udp_boost => Action::Proxy,
             _ => tcp,
         };
+        // Assigned node wins; unassigned follows the active node. An assigned
+        // node that is not running resolves to None (-> Block, never a
+        // silent reroute through the active node).
+        let socks = match &rule.node_id {
+            Some(node_id) => socks_of(node_id),
+            None => active_socks,
+        };
         let exe_rule = ExeRule {
             tcp,
             udp,
             service: Some(svc.id.clone()),
+            node_id: rule.node_id.clone(),
+            socks,
         };
         for exe in &svc.executables {
             let exe = exe.to_lowercase();
@@ -336,6 +455,8 @@ pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
         domain_ips: HashMap::new(),
         domain_names,
         kill_switch: store.settings.kill_switch,
+        active_socks,
+        active_node_id: active_node_id.to_string(),
     }
 }
 
@@ -346,7 +467,9 @@ pub fn build_rule_set(store: &Store, catalog: &[ServiceApp]) -> RuleSet {
 #[derive(Debug, Clone)]
 pub struct StartConfig {
     pub rules: RuleSet,
-    /// The local mixed proxy (SOCKS5) that proxied traffic is relayed through.
+    /// The active node's local SOCKS5 endpoint, kept as a fallback/diagnostic.
+    /// Per-flow and per-connection endpoints come from the rule decisions
+    /// (each program's assigned node), not from this address.
     pub socks_addr: SocketAddr,
     /// Directories to search for `WinDivert.dll` (bundled resources first).
     pub dll_dirs: Vec<PathBuf>,
@@ -375,12 +498,29 @@ fn flow_key(local: SocketAddr, dst: SocketAddr) -> FlowKey {
     FlowKey { local, remote }
 }
 
+/// Attribution of a local port, after exclusion rules.
+enum Owner {
+    Known(u32, String),
+    /// Own process or a core child: never captured, always direct.
+    Excluded,
+    /// No pid, or a pid whose exe name could not be read.
+    Unknown,
+}
+
 struct FlowState {
     if_idx: u32,
     sub_if_idx: u32,
     tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     last_active: Instant,
+    /// Owning exe, empty when the owner could not be identified (Full mode).
     exe: String,
+    /// Owning pid when known, for process-tree inheritance on rule updates.
+    pid: Option<u32>,
+    /// First destination seen; rule updates re-evaluate against it.
+    dst: IpAddr,
+    /// The node endpoint this flow's association is opened to. Rule updates
+    /// drop the flow when the desired endpoint moves to another node.
+    socks: SocketAddr,
 }
 
 struct Shared {
@@ -499,12 +639,7 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(2);
     let tasks = vec![
-        rt.spawn(pump::accept_loop(
-            listener,
-            table.clone(),
-            cfg.socks_addr,
-            shutdown_rx,
-        )),
+        rt.spawn(pump::accept_loop(listener, table.clone(), shutdown_rx)),
         rt.spawn(sweep_loop(shared.clone(), shutdown_tx.subscribe())),
     ];
 
@@ -522,7 +657,7 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
 
     let rules = shared.rules.read();
     log::info!(
-        "per-app engine started: mode={}, {} program rule(s), {} custom process rule(s), {} cidr rule(s), kill_switch={}",
+        "per-app engine started: mode={}, {} program rule(s), {} custom process rule(s), {} cidr rule(s), kill_switch={}, active_node={} (socks {:?}, fallback {})",
         match rules.mode {
             Mode::Split => "split",
             Mode::Full => "full",
@@ -531,6 +666,9 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
         rules.proc_rules.len(),
         rules.cidrs.len(),
         rules.kill_switch,
+        rules.active_node_id,
+        rules.active_socks,
+        shared.socks_addr,
     );
     drop(rules);
 
@@ -594,41 +732,72 @@ impl WdEngine {
         }
     }
 
-    /// Hot-swap the rule set. Connections of programs that are no longer proxied are
-    /// cut so they reconnect under the new rules.
+    /// Hot-swap the rule set. Connections/flows whose desired decision is no
+    /// longer Proxy — or whose program moved to a different node's endpoint —
+    /// are cut so they reconnect under the new rules.
     pub fn update_rules(&self, rules: RuleSet) {
         *self.shared.rules.write() = rules.clone();
-        // TCP: cut connections whose owner no longer proxies.
+        // TCP: cut connections whose owner no longer proxies through the
+        // same endpoint the connection was opened with.
         let still = |port: u16| -> bool {
-            let Some(pid) = self.shared.procs.pid_for_port(TCP, port) else {
-                return false;
-            };
-            if self.shared.is_excluded(pid) {
-                return false;
-            }
-            let Some(name) = self.shared.procs.name(pid) else {
-                return false;
-            };
             let dst = self
                 .shared
                 .table
-                .client_of(port)
-                .map(|c| c.ip())
+                .original(port)
+                .map(|o| o.ip())
                 .unwrap_or(IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED));
-            rules.decide(Some(&name), dst, false) == Action::Proxy
+            let pid = self.shared.procs.pid_for_port(TCP, port);
+            if let Some(pid) = pid {
+                if self.shared.is_excluded(pid) {
+                    return false;
+                }
+            }
+            let name = pid.and_then(|pid| self.shared.procs.name(pid));
+            if let Some(name) = &name {
+                if self.shared.excluded_name(name) {
+                    return false;
+                }
+            }
+            let mut decision = match &name {
+                Some(name) => rules.decide(Some(name), dst, false),
+                // Unidentified owner: Full mode keeps it proxied via active.
+                None => rules.decide_unidentified(dst, false),
+            };
+            if decision.action == Action::Direct {
+                if let Some(pid) = pid {
+                    if let Some(inherited) = self.shared.inherited_decision(&rules, pid, false) {
+                        decision = inherited;
+                    }
+                }
+            }
+            decision.action == Action::Proxy
+                && decision.socks.is_some()
+                && decision.socks == self.shared.table.socks_of(port)
         };
         let cut = self.shared.table.revoke(|port| !still(port));
-        // UDP: drop flows of programs that no longer proxy.
+        // UDP: drop flows whose program no longer proxies, or moved node.
         let mut flows = self.shared.flows.lock();
-        flows.retain(|key, f| {
-            let keep = rules.decide(Some(&f.exe), key.remote.ip(), true) == Action::Proxy;
+        flows.retain(|_key, f| {
+            let mut decision = if f.exe.is_empty() {
+                rules.decide_unidentified(f.dst, true)
+            } else {
+                rules.decide(Some(&f.exe), f.dst, true)
+            };
+            if decision.action == Action::Direct {
+                if let Some(pid) = f.pid {
+                    if let Some(inherited) = self.shared.inherited_decision(&rules, pid, true) {
+                        decision = inherited;
+                    }
+                }
+            }
+            let keep = decision.action == Action::Proxy && decision.socks == Some(f.socks);
             if keep {
                 f.last_active = Instant::now();
             }
             keep
         });
         if cut > 0 {
-            log::info!("cut {cut} TCP connection(s) of programs no longer proxied");
+            log::info!("cut {cut} TCP connection(s) no longer proxied via the same node");
         }
     }
 
@@ -668,7 +837,7 @@ impl Shared {
     }
 
     fn count_traffic(&self, exe: &str, up: u64, down: u64) {
-        if up == 0 && down == 0 {
+        if exe.is_empty() || (up == 0 && down == 0) {
             return;
         }
         let mut t = self.traffic.lock();
@@ -690,8 +859,61 @@ impl Shared {
         Some(name)
     }
 
-    /// (action, exe name if identified and not excluded) for an outbound TCP packet.
-    fn tcp_owner_action(&self, port: u16, dst_ip: IpAddr, is_syn: bool) -> (Action, Option<String>) {
+    /// Process-tree inheritance: the first ancestor with a per-app rule lends
+    /// its full decision — action and assigned node's endpoint — so a helper
+    /// process (e.g. Discord's Update.exe) follows its parent onto the same
+    /// node. Callers only consult this when the program's own verdict is
+    /// Direct, matching the historical behaviour.
+    fn inherited_decision(&self, rules: &RuleSet, pid: u32, udp: bool) -> Option<Decision> {
+        let mut current_pid = pid;
+        for _ in 0..5 {
+            // Max 5 levels to avoid infinite loops
+            let parent_pid = self.procs.parent(current_pid)?;
+            if self.is_excluded(parent_pid) {
+                return None;
+            }
+            let parent_name = self.procs.name(parent_pid)?;
+            if self.excluded_name(&parent_name) {
+                return None;
+            }
+            if let Some(decision) = rules.exe_decision(&parent_name, udp) {
+                return Some(decision);
+            }
+            current_pid = parent_pid;
+        }
+        None
+    }
+
+    /// Owner of a local port as (pid, exe name), with the exclusion rules
+    /// applied. `Excluded` is own/core traffic that must always go direct;
+    /// `Unknown` could not be attributed at all.
+    fn owner_of(&self, proto: u8, port: u16) -> Owner {
+        let Some(pid) = self
+            .procs
+            .pid_for_port(proto, port)
+            .or_else(|| self.procs.recheck(proto, port))
+        else {
+            return Owner::Unknown;
+        };
+        if self.is_excluded(pid) {
+            return Owner::Excluded;
+        }
+        match self.procs.name(pid) {
+            Some(name) if self.excluded_name(&name) => Owner::Excluded,
+            Some(name) => Owner::Known(pid, name),
+            None => Owner::Unknown,
+        }
+    }
+
+    /// (decision, exe name if identified and not excluded) for an outbound
+    /// TCP packet. Unidentified owners proxy via the active node in Full
+    /// mode and stay direct in Split; own/core processes always direct.
+    fn tcp_owner_decision(
+        &self,
+        port: u16,
+        dst_ip: IpAddr,
+        is_syn: bool,
+    ) -> (Decision, Option<String>) {
         let mut pid = self.procs.pid_for_port(TCP, port);
         if is_syn {
             // A reused port can leave a stale owner in the live map; the system
@@ -701,44 +923,27 @@ impl Shared {
             }
         }
         let Some(pid) = pid else {
-            return (Action::Direct, None);
+            let rules = self.rules.read();
+            return (rules.decide_unidentified(dst_ip, false), None);
         };
         if self.is_excluded(pid) {
-            return (Action::Direct, None);
+            return (Decision::direct(), None);
         }
         let Some(name) = self.procs.name(pid) else {
-            return (Action::Direct, None);
+            let rules = self.rules.read();
+            return (rules.decide_unidentified(dst_ip, false), None);
         };
         if self.excluded_name(&name) {
-            return (Action::Direct, None);
+            return (Decision::direct(), None);
         }
         let rules = self.rules.read();
-        let mut action = rules.decide(Some(&name), dst_ip, false);
-        // Process-tree inheritance: if this exe has no rule, check parent processes.
-        if action == Action::Direct {
-            let mut current_pid = pid;
-            for _ in 0..5 {
-                // Max 5 levels to avoid infinite loops
-                let Some(parent_pid) = self.procs.parent(current_pid) else {
-                    break;
-                };
-                if self.is_excluded(parent_pid) {
-                    break;
-                }
-                let Some(parent_name) = self.procs.name(parent_pid) else {
-                    break;
-                };
-                if self.excluded_name(&parent_name) {
-                    break;
-                }
-                if let Some(parent_action) = rules.exe_action(&parent_name, false) {
-                    action = parent_action;
-                    break;
-                }
-                current_pid = parent_pid;
+        let mut decision = rules.decide(Some(&name), dst_ip, false);
+        if decision.action == Action::Direct {
+            if let Some(inherited) = self.inherited_decision(&rules, pid, false) {
+                decision = inherited;
             }
         }
-        (action, Some(name))
+        (decision, Some(name))
     }
 
     fn network_loop(&self) {
@@ -755,14 +960,26 @@ impl Shared {
                 }
             };
             let pkt = &mut buf[..len];
-            let proto = match pkt.first().map(|b| b >> 4) {
-                Some(4) if pkt.len() >= 20 => pkt[9],
-                Some(6) if pkt.len() >= 40 => pkt[6],
-                _ => 0,
-            };
-            let handled = match proto {
-                UDP => self.try_udp(pkt, &addr),
-                TCP => self.try_tcp(pkt, &addr),
+            // Attribute first: the IPv6 next-header byte names an extension
+            // header, not TCP/UDP, and fragments need the guard below.
+            let handled = match attribute_l4(pkt) {
+                Some(attr) if attr.proto == PROTO_UDP || attr.proto == PROTO_TCP => {
+                    let parseable = if attr.proto == PROTO_UDP {
+                        parse_udp(pkt).is_some()
+                    } else {
+                        parse_tcp_v4(pkt).is_some()
+                    };
+                    if attr.fragmented || !parseable {
+                        // IPv6 TCP, extension headers, fragments: cannot be
+                        // redirected/relayed, so drop when they belong to a
+                        // proxied/blocked program instead of leaking direct.
+                        self.guard_unredirectable(&attr, &addr)
+                    } else if attr.proto == PROTO_UDP {
+                        self.try_udp(pkt, &addr)
+                    } else {
+                        self.try_tcp(pkt, &addr)
+                    }
+                }
                 _ => false,
             };
             if handled {
@@ -802,6 +1019,70 @@ impl Shared {
         }
     }
 
+    /// Leak guard for packets the engine cannot carry itself: IPv6 TCP (the
+    /// redirect trick is IPv4-only), IP fragments (v4/v6, TCP/UDP) and IPv6
+    /// extension-header chains the parsers reject. Reinjecting one that
+    /// belongs to a proxied/blocked program would leak it direct, so those
+    /// are dropped — the program falls back to a path the engine can carry
+    /// (happy-eyeballs to IPv4, smaller datagrams, ...). Only a Direct
+    /// verdict reinjects.
+    ///
+    /// Attribution needs the source port, which non-first fragments do not
+    /// carry. Those are dropped in Full mode and reinjected in Split mode
+    /// (unattributable); in Split the first fragment was already dropped for
+    /// a proxied/blocked program, so the datagram never reassembles at the
+    /// receiver anyway. Note the WinDivert filter only delivers what it
+    /// classifies as tcp/udp, which may already exclude some fragments.
+    fn guard_unredirectable(&self, attr: &L4Attribution, addr: &Address) -> bool {
+        if !addr.outbound() || addr.loopback() {
+            return false;
+        }
+        // Local-scope destinations stay direct — except DNS, mirroring the
+        // hijack: a proxied/blocked program's fragmented query to the local
+        // resolver must not leak either.
+        if is_local_scope(attr.dst)
+            && !(attr.proto == PROTO_UDP && attr.dst_port == Some(DNS_PORT))
+        {
+            return false;
+        }
+        // Our own redirect listener's answers are IPv4 and handled in
+        // try_tcp; never second-guess that port here.
+        if attr.proto == PROTO_TCP && attr.src_port == Some(self.listen_port) {
+            return false;
+        }
+        let udp = attr.proto == PROTO_UDP;
+        let decision = match attr.src_port {
+            Some(port) => match self.owner_of(attr.proto, port) {
+                Owner::Excluded => return false,
+                Owner::Known(pid, name) => {
+                    let rules = self.rules.read();
+                    let mut decision = rules.decide(Some(&name), attr.dst, udp);
+                    if decision.action == Action::Direct {
+                        if let Some(inherited) = self.inherited_decision(&rules, pid, udp) {
+                            decision = inherited;
+                        }
+                    }
+                    decision
+                }
+                Owner::Unknown => {
+                    let rules = self.rules.read();
+                    rules.decide_unidentified(attr.dst, udp)
+                }
+            },
+            None => {
+                let rules = self.rules.read();
+                rules.decide_unidentified(attr.dst, udp)
+            }
+        };
+        match decision.action {
+            Action::Direct => false,
+            Action::Proxy | Action::Block => {
+                self.blocked_packets.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+    }
+
     /// Returns true if the engine took the packet and the original must be dropped.
     fn try_udp(&self, pkt: &[u8], addr: &Address) -> bool {
         if !addr.outbound() || addr.loopback() {
@@ -819,55 +1100,33 @@ impl Shared {
             return false;
         }
         // A socket's first datagram can beat its bind event, and the cached
-        // snapshot may be too fresh to rescan; unattributed means direct.
-        let port = udp.src.port();
-        let Some(pid) = self
-            .procs
-            .pid_for_port(UDP, port)
-            .or_else(|| self.procs.recheck(UDP, port))
-        else {
-            return false;
-        };
-        if self.is_excluded(pid) {
-            return false;
-        }
-        let Some(name) = self.procs.name(pid) else {
-            return false;
-        };
-        if self.excluded_name(&name) {
-            return false;
-        }
-        let (kill_switch, action) = {
-            let rules = self.rules.read();
-            let mut action = rules.decide(Some(&name), udp.dst.ip(), true);
-            // Process-tree inheritance: if this exe has no rule, check parent processes.
-            // This allows Update.exe (Discord helper) to inherit Discord's routing.
-            if action == Action::Direct {
-                let mut current_pid = pid;
-                for _ in 0..5 {
-                    // Max 5 levels to avoid infinite loops
-                    let Some(parent_pid) = self.procs.parent(current_pid) else {
-                        break;
-                    };
-                    if self.is_excluded(parent_pid) {
-                        break;
+        // snapshot may be too fresh to rescan. Unattributed traffic proxies
+        // via the active node in Full mode and stays direct in Split;
+        // own/core processes always stay direct.
+        let (decision, name, pid) = match self.owner_of(UDP, udp.src.port()) {
+            Owner::Excluded => return false,
+            Owner::Known(pid, name) => {
+                let rules = self.rules.read();
+                let mut decision = rules.decide(Some(&name), udp.dst.ip(), true);
+                // Process-tree inheritance (action + node): Update.exe
+                // follows Discord onto Discord's assigned node.
+                if decision.action == Action::Direct {
+                    if let Some(inherited) = self.inherited_decision(&rules, pid, true) {
+                        decision = inherited;
                     }
-                    let Some(parent_name) = self.procs.name(parent_pid) else {
-                        break;
-                    };
-                    if self.excluded_name(&parent_name) {
-                        break;
-                    }
-                    if let Some(parent_action) = rules.exe_action(&parent_name, true) {
-                        action = parent_action;
-                        break;
-                    }
-                    current_pid = parent_pid;
                 }
+                (decision, name, Some(pid))
             }
-            (rules.kill_switch, action)
+            Owner::Unknown => {
+                let rules = self.rules.read();
+                (
+                    rules.decide_unidentified(udp.dst.ip(), true),
+                    String::new(),
+                    None,
+                )
+            }
         };
-        match action {
+        match decision.action {
             Action::Direct => {
                 self.direct_packets.fetch_add(1, Ordering::Relaxed);
                 false
@@ -877,62 +1136,88 @@ impl Shared {
                 true
             }
             Action::Proxy => {
+                // Decision guarantees an endpoint for Proxy.
+                let socks = decision.socks.expect("proxy decision carries socks");
                 let key = flow_key(udp.src, udp.dst);
-                let now = Instant::now();
-                let tx = {
-                    let mut flows = self.flows.lock();
-                    match flows.get_mut(&key) {
-                        Some(f) => {
-                            f.last_active = now;
-                            f.tx.clone()
-                        }
-                        None => {
-                            let (tx, rx) = mpsc::channel(PROXY_QUEUE);
-                            self.rt.spawn(udp_flow_task(
-                                self.shared_arc(),
-                                key,
-                                self.socks_addr,
-                                name.clone(),
-                                rx,
-                            ));
-                            flows.insert(
-                                key,
-                                FlowState {
-                                    if_idx: addr.if_idx(),
-                                    sub_if_idx: addr.sub_if_idx(),
-                                    tx: tx.clone(),
-                                    last_active: now,
-                                    exe: name.clone(),
-                                },
-                            );
-                            tx
-                        }
-                        }
-                };
-                match tx.try_send((udp.dst, udp.payload.to_vec())) {
-                    Ok(()) => {
-                        let n = udp.payload.len() as u64;
-                        self.proxied_up.fetch_add(n, Ordering::Relaxed);
-                        self.count_traffic(&name, n, 0);
-                        true
-                    }
-                    Err(e) => {
-                        if matches!(e, mpsc::error::TrySendError::Closed(_)) {
-                            // The flow task ended; forget it so the next packet retries.
-                            self.flows.lock().remove(&key);
-                        }
-                        self.queue_drops.fetch_add(1, Ordering::Relaxed);
-                        if kill_switch {
-                            self.blocked_packets.fetch_add(1, Ordering::Relaxed);
-                            true
-                        } else {
-                            self.direct_packets.fetch_add(1, Ordering::Relaxed);
-                            false
-                        }
-                    }
-                }
+                let tx = self.flow_tx(key, socks, &name, pid, udp.dst.ip(), addr);
+                self.queue_flow_packet(&key, &tx, udp.dst, udp.payload, &name)
             }
         }
+    }
+
+    /// Sender for a UDP flow, creating its task on first use. The task opens
+    /// its SOCKS association to `socks` — the endpoint chosen for this
+    /// program — and a flow whose desired endpoint moved to another node is
+    /// replaced (dropping the old sender ends the old task).
+    fn flow_tx(
+        &self,
+        key: FlowKey,
+        socks: SocketAddr,
+        exe: &str,
+        pid: Option<u32>,
+        dst: IpAddr,
+        addr: &Address,
+    ) -> mpsc::Sender<(SocketAddr, Vec<u8>)> {
+        let now = Instant::now();
+        let mut flows = self.flows.lock();
+        if let Some(f) = flows.get_mut(&key) {
+            if f.socks == socks {
+                f.last_active = now;
+                return f.tx.clone();
+            }
+        }
+        let (tx, rx) = mpsc::channel(PROXY_QUEUE);
+        self.rt.spawn(udp_flow_task(
+            self.shared_arc(),
+            key,
+            socks,
+            exe.to_string(),
+            rx,
+        ));
+        flows.insert(
+            key,
+            FlowState {
+                if_idx: addr.if_idx(),
+                sub_if_idx: addr.sub_if_idx(),
+                tx: tx.clone(),
+                last_active: now,
+                exe: exe.to_string(),
+                pid,
+                dst,
+                socks,
+            },
+        );
+        tx
+    }
+
+    /// Queues one packet for a proxied flow. Always returns true (packet
+    /// taken): a full/closed queue drops the packet rather than reinjecting
+    /// it direct — proxied traffic must not leak, kill switch or not. The
+    /// program's own retransmission/timeout handles the loss.
+    fn queue_flow_packet(
+        &self,
+        key: &FlowKey,
+        tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>,
+        dst: SocketAddr,
+        payload: &[u8],
+        exe: &str,
+    ) -> bool {
+        match tx.try_send((dst, payload.to_vec())) {
+            Ok(()) => {
+                let n = payload.len() as u64;
+                self.proxied_up.fetch_add(n, Ordering::Relaxed);
+                self.count_traffic(exe, n, 0);
+            }
+            Err(e) => {
+                if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                    // The flow task ended; forget it so the next packet retries.
+                    self.flows.lock().remove(key);
+                }
+                self.queue_drops.fetch_add(1, Ordering::Relaxed);
+                self.blocked_packets.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        true
     }
 
     /// DNS hijack: a proxied program's DNS query is relayed through the tunnel to
@@ -950,86 +1235,49 @@ impl Shared {
         payload: &[u8],
         addr: &Address,
     ) -> bool {
-        // The clean resolver is IPv4; IPv6 DNS keeps the normal path.
+        // The clean resolver is IPv4; IPv6 DNS keeps the normal path (the
+        // leak guard / try_udp still apply their verdict to it).
         if !dst.ip().is_ipv4() {
             return false;
         }
-        let Some(pid) = self.procs.pid_for_port(UDP, src.port()) else {
-            return false;
+        let (decision, name, pid) = match self.owner_of(UDP, src.port()) {
+            Owner::Excluded => return false,
+            Owner::Known(pid, name) => {
+                let rules = self.rules.read();
+                let mut decision = rules.decide(Some(&name), dst.ip(), true);
+                if decision.action == Action::Direct {
+                    if let Some(inherited) = self.inherited_decision(&rules, pid, true) {
+                        decision = inherited;
+                    }
+                }
+                (decision, name, Some(pid))
+            }
+            // Full mode: even unattributed DNS must not reach the local
+            // resolver direct; it rides the active node like everything else.
+            Owner::Unknown => {
+                let rules = self.rules.read();
+                (rules.decide_unidentified(dst.ip(), true), String::new(), None)
+            }
         };
-        if self.is_excluded(pid) {
-            return false;
+        match decision.action {
+            Action::Direct => return false,
+            Action::Block => {
+                // A blocked program's query must not slip to the local
+                // resolver through the local-scope skip in try_udp.
+                self.blocked_packets.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            Action::Proxy => {}
         }
-        let Some(name) = self.procs.name(pid) else {
-            return false;
-        };
-        if self.excluded_name(&name) {
-            return false;
-        }
-        let (kill_switch, action) = {
-            let rules = self.rules.read();
-            (rules.kill_switch, rules.decide(Some(&name), dst.ip(), true))
-        };
-        if action != Action::Proxy {
-            return false;
-        }
-        // Relay the query to a clean resolver through the tunnel. The flow task
-        // injects the answer back as coming from `dst` (the program's own DNS
-        // server), so the program accepts it.
+        // Relay the query to a clean resolver through the program's node. The
+        // flow task injects the answer back as coming from `dst` (the
+        // program's own DNS server), so the program accepts it. A full/closed
+        // queue drops the query (queue_flow_packet) instead of leaking it.
+        let socks = decision.socks.expect("proxy decision carries socks");
         let clean = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT);
         let key = FlowKey { local: src, remote: dst };
-        let now = Instant::now();
-        let tx = {
-            let mut flows = self.flows.lock();
-            match flows.get_mut(&key) {
-                Some(f) => {
-                    f.last_active = now;
-                    f.tx.clone()
-                }
-                None => {
-                    let (tx, rx) = mpsc::channel(PROXY_QUEUE);
-                    self.rt.spawn(udp_flow_task(
-                        self.shared_arc(),
-                        key,
-                        self.socks_addr,
-                        name.clone(),
-                        rx,
-                    ));
-                    flows.insert(
-                        key,
-                        FlowState {
-                            if_idx: addr.if_idx(),
-                            sub_if_idx: addr.sub_if_idx(),
-                            tx: tx.clone(),
-                            last_active: now,
-                            exe: name.clone(),
-                        },
-                    );
-                    tx
-                }
-            }
-        };
-        match tx.try_send((clean, payload.to_vec())) {
-            Ok(()) => {
-                let n = payload.len() as u64;
-                self.proxied_up.fetch_add(n, Ordering::Relaxed);
-                self.count_traffic(&name, n, 0);
-                true
-            }
-            Err(e) => {
-                if matches!(e, mpsc::error::TrySendError::Closed(_)) {
-                    self.flows.lock().remove(&key);
-                }
-                self.queue_drops.fetch_add(1, Ordering::Relaxed);
-                if kill_switch {
-                    self.blocked_packets.fetch_add(1, Ordering::Relaxed);
-                    true
-                } else {
-                    self.direct_packets.fetch_add(1, Ordering::Relaxed);
-                    false
-                }
-            }
-        }
+        let tx = self.flow_tx(key, socks, &name, pid, dst.ip(), addr);
+        self.queue_flow_packet(&key, &tx, clean, payload, &name)
     }
 
     /// Redirects TCP of proxied programs to the local listener, and turns the
@@ -1040,7 +1288,8 @@ impl Shared {
             return false;
         }
         let Some(t) = parse_tcp_v4(pkt) else {
-            // IPv6 TCP and anything unparseable passes through untouched.
+            // IPv6 TCP / fragments never reach here: network_loop routes
+            // them to the leak guard instead of reinjecting them direct.
             return false;
         };
 
@@ -1066,19 +1315,18 @@ impl Shared {
         let mut redirect = known;
         let mut exe_name: Option<String> = None;
         if !known && t.syn && !t.ack && !is_local_scope(SocketAddr::V4(t.dst).ip()) {
-            let (action, name) =
-                self.tcp_owner_action(t.src.port(), SocketAddr::V4(t.dst).ip(), true);
-            match action {
+            let (decision, name) =
+                self.tcp_owner_decision(t.src.port(), SocketAddr::V4(t.dst).ip(), true);
+            match decision.action {
                 Action::Proxy => {
-                    if name.is_some() {
-                        self.table.insert(
-                            SocketAddr::V4(t.src),
-                            SocketAddr::V4(t.dst),
-                            self.socks_addr,
-                        );
-                        redirect = true;
-                        exe_name = name;
-                    }
+                    // The entry stores this program's node endpoint; the
+                    // accept loop opens the connection through exactly that.
+                    // Unidentified owners (Full mode) redirect the same way.
+                    let socks = decision.socks.expect("proxy decision carries socks");
+                    self.table
+                        .insert(SocketAddr::V4(t.src), SocketAddr::V4(t.dst), socks);
+                    redirect = true;
+                    exe_name = name;
                 }
                 Action::Block => {
                     self.blocked_packets.fetch_add(1, Ordering::Relaxed);
@@ -1090,13 +1338,14 @@ impl Shared {
                     }
                     return true;
                 }
-                Action::Direct => {}
+                Action::Direct => {
+                    if name.is_some() {
+                        self.direct_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
         if !redirect {
-            if exe_name.is_some() {
-                self.direct_packets.fetch_add(1, Ordering::Relaxed);
-            }
             return false;
         }
         if !known {
@@ -1322,33 +1571,137 @@ mod tests {
         assert_ne!(key("1.2.3.4:53"), key("5.6.7.8:53"));
     }
 
+    fn app(id: &str, exe: &str) -> ServiceApp {
+        ServiceApp {
+            id: id.into(),
+            name: id.into(),
+            category: ServiceCategory::Games,
+            logo_key: String::new(),
+            brand_color: String::new(),
+            executables: vec![exe.into()],
+            domains: Vec::new(),
+            steam_app_id: None,
+            icon_url: None,
+            icon_slug: None,
+            udp_recommended: None,
+            is_custom: None,
+        }
+    }
+
+    fn rule(action: RoutingAction, node_id: Option<&str>) -> AppRuleState {
+        AppRuleState {
+            action,
+            udp_boost: false,
+            bytes_down: 0,
+            bytes_up: 0,
+            node_id: node_id.map(str::to_string),
+        }
+    }
+
     #[test]
     fn a_direct_sibling_does_not_undo_proxy_on_a_shared_exe() {
         let mut store = Store::default();
         let mut catalog = Vec::new();
-        for (id, action) in [("discord", RoutingAction::Proxy), ("discord-media", RoutingAction::Direct)] {
-            store.app_rules.insert(
-                id.into(),
-                AppRuleState { action, udp_boost: false, bytes_down: 0, bytes_up: 0 },
-            );
-            catalog.push(ServiceApp {
-                id: id.into(),
-                name: id.into(),
-                category: ServiceCategory::Games,
-                logo_key: String::new(),
-                brand_color: String::new(),
-                executables: vec!["Discord.exe".into()],
-                domains: Vec::new(),
-                steam_app_id: None,
-                icon_url: None,
-                icon_slug: None,
-                udp_recommended: None,
-                is_custom: None,
-            });
+        for (id, action) in [
+            ("discord", RoutingAction::Proxy),
+            ("discord-media", RoutingAction::Direct),
+        ] {
+            store.app_rules.insert(id.into(), rule(action, None));
+            catalog.push(app(id, "Discord.exe"));
         }
-        let rules = build_rule_set(&store, &catalog);
+        let node_socks = HashMap::from([("active".to_string(), 1080u16)]);
+        let rules = build_rule_set(&store, &catalog, &node_socks, "active");
         let dst = "8.8.8.8".parse().unwrap();
-        assert_eq!(rules.decide(Some("discord.exe"), dst, true), Action::Proxy);
+        let decision = rules.decide(Some("discord.exe"), dst, true);
+        assert_eq!(decision.action, Action::Proxy);
+        assert_eq!(decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
         assert_eq!(rules.exes["discord.exe"].service.as_deref(), Some("discord"));
+    }
+
+    #[test]
+    fn apps_assigned_to_different_nodes_resolve_to_different_socks() {
+        let mut store = Store::default();
+        // discord -> node-a, game -> node-b, browser unassigned (active),
+        // stale -> node-c, which is not running.
+        for (id, node) in [
+            ("discord", Some("node-a")),
+            ("game", Some("node-b")),
+            ("browser", None),
+            ("stale", Some("node-c")),
+        ] {
+            store
+                .app_rules
+                .insert(id.into(), rule(RoutingAction::Proxy, node));
+        }
+        let catalog = vec![
+            app("discord", "Discord.exe"),
+            app("game", "Game.exe"),
+            app("browser", "Browser.exe"),
+            app("stale", "Stale.exe"),
+        ];
+        let node_socks = HashMap::from([
+            ("node-a".to_string(), 1081u16),
+            ("node-b".to_string(), 1082u16),
+        ]);
+        let rules = build_rule_set(&store, &catalog, &node_socks, "node-a");
+        let dst = "8.8.8.8".parse().unwrap();
+
+        let discord = rules.decide(Some("discord.exe"), dst, true);
+        let game = rules.decide(Some("game.exe"), dst, true);
+        assert_eq!(discord.action, Action::Proxy);
+        assert_eq!(discord.socks, Some("127.0.0.1:1081".parse().unwrap()));
+        assert_eq!(game.action, Action::Proxy);
+        assert_eq!(game.socks, Some("127.0.0.1:1082".parse().unwrap()));
+        assert_ne!(discord.socks, game.socks);
+        // TCP resolves the same way as UDP for a plain proxy rule.
+        assert_eq!(rules.decide(Some("game.exe"), dst, false), game);
+
+        // Unassigned follows the active node.
+        let browser = rules.decide(Some("browser.exe"), dst, false);
+        assert_eq!(browser.action, Action::Proxy);
+        assert_eq!(browser.socks, Some("127.0.0.1:1081".parse().unwrap()));
+        assert_eq!(rules.active_socks, browser.socks);
+        assert_eq!(rules.active_node_id, "node-a");
+
+        // Assigned to a node that is not running: Block, never a reroute
+        // through the active node and never direct.
+        let stale = rules.decide(Some("stale.exe"), dst, true);
+        assert_eq!(stale.action, Action::Block);
+        assert_eq!(stale.socks, None);
+        assert_eq!(
+            rules.exes["stale.exe"].node_id.as_deref(),
+            Some("node-c")
+        );
+        assert_eq!(rules.exes["stale.exe"].socks, None);
+    }
+
+    #[test]
+    fn unidentified_and_assignmentless_rules_use_the_active_node() {
+        let mut rules = RuleSet {
+            mode: Mode::Full,
+            active_socks: Some("127.0.0.1:1081".parse().unwrap()),
+            active_node_id: "node-a".to_string(),
+            ..RuleSet::default()
+        };
+        let dst = "8.8.8.8".parse().unwrap();
+        // Full mode: unattributed traffic proxies via the active node.
+        let unknown = rules.decide_unidentified(dst, true);
+        assert_eq!(unknown.action, Action::Proxy);
+        assert_eq!(unknown.socks, rules.active_socks);
+        // Split mode: unattributed traffic stays direct.
+        rules.mode = Mode::Split;
+        assert_eq!(rules.decide_unidentified(dst, true), Decision::direct());
+        // Custom process rule (no assignment) rides the active node.
+        rules
+            .proc_rules
+            .push(("*game*".to_string(), RuleListType::Include));
+        let custom = rules.decide(Some("game.exe"), dst, false);
+        assert_eq!(custom.action, Action::Proxy);
+        assert_eq!(custom.socks, rules.active_socks);
+        // Active node down: proxy verdicts block instead of leaking.
+        rules.active_socks = None;
+        rules.mode = Mode::Full;
+        assert_eq!(rules.decide_unidentified(dst, false), Decision::block());
+        assert_eq!(rules.decide(Some("game.exe"), dst, false), Decision::block());
     }
 }
