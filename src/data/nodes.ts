@@ -96,7 +96,7 @@ export function parseProxyUri(raw: string, subscriptionId?: string): ProxyNode |
     core: protocolToCore(protocol),
     host,
     port,
-    latencyMs: 36 + Math.round(Math.random() * 24),
+    latencyMs: 0, // unprobed — never invent a ping
     lossPercent: 0.0,
     loadPercent: 18,
     gamingReady: protocol === 'Hysteria 2' || protocol === 'WireGuard',
@@ -201,7 +201,7 @@ export function parseRawOrFileConfig(
           core: protocolToCore(protocol),
           host,
           port,
-          latencyMs: 39,
+          latencyMs: 0, // unprobed
           lossPercent: 0.0,
           loadPercent: 16,
           gamingReady: protocol === 'Hysteria 2' || protocol === 'WireGuard',
@@ -240,7 +240,7 @@ export function parseRawOrFileConfig(
           core: 'wireguard',
           host,
           port,
-          latencyMs: 33,
+          latencyMs: 0, // unprobed
           lossPercent: 0.0,
           loadPercent: 14,
           gamingReady: true,

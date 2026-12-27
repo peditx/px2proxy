@@ -1119,45 +1119,46 @@ pub async fn get_engine_stats(state: State<'_, AppState>) -> Result<Option<WdSta
     Ok(engine_stats_inner(&state).await)
 }
 
-/// Live reference ping in ms — the first configured health-check host,
-/// measured directly when disconnected and through the tunnel when connected.
-/// This is what the Overview "Ping" readout shows (never a stored value).
+/// Live reference ping in ms — what the Overview "Ping" readout shows
+/// (never a stored value). Connected: the canonical warm RTT through
+/// the active upstream (median of 3 keep-alive generate_204 round
+/// trips, dial excluded — the same definition as diagnostics and the
+/// connect gate, so the numbers agree). Disconnected: median direct
+/// TCP connect RTT to the first configured health-check host.
+/// A failed/timed-out probe is None (shown as —), never a huge ping.
+///
+/// The old connected ping was one cold HTTPS request through the mixed
+/// proxy (CONNECT + TCP + TLS + HTTP = 3-4 stacked round trips), which
+/// showed 423/1894 ms on a ~100 ms tunnel. That was a page-load time,
+/// not a ping.
 #[tauri::command]
 pub async fn ping_reference(state: State<'_, AppState>) -> Result<Option<f64>, String> {
-    let (up, host, local_port) = {
+    let (up, host) = {
         let up = state.upstream.read().await.clone();
         let s = state.store.read().await;
-        (
-            up,
-            s.settings.health_check_host.clone(),
-            s.settings.local_port,
-        )
+        (up, s.settings.health_check_host.clone())
     };
-    let host = host
-        .split(',')
-        .map(|s| s.trim())
-        .find(|s| !s.is_empty())
-        .unwrap_or("google.com:443");
-    let (h, p) = match host.rsplit_once(':') {
-        Some((h, p)) => match p.parse::<u16>() {
-            Ok(port) => (h.to_string(), port),
-            Err(_) => (host.to_string(), 443),
-        },
-        None => (host.to_string(), 443),
-    };
-    let timeout = std::time::Duration::from_secs(5);
+    let timeout = std::time::Duration::from_secs(4);
     let ms = match &up {
-        Upstream::Direct => crate::health::tcp_probe(&h, p, timeout).await.ok(),
-        // Connected: honest latency through the mixed proxy, measured to a fast
-        // no-body endpoint. The configured health host's *homepage* is a page
-        // load, not a ping (>1s TTFB measured); generate_204 reports the real
-        // ~90ms tunnel latency. Still never the optimistic SOCKS CONNECT.
-        _ => {
-            let proxy = format!("http://127.0.0.1:{local_port}");
-            crate::health::probe_real(&proxy, "https://www.google.com/generate_204", timeout)
-                .await
-                .ok()
+        Upstream::Direct => {
+            let host = host
+                .split(',')
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())
+                .unwrap_or("google.com:443");
+            let (h, p) = match host.rsplit_once(':') {
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(port) => (h.to_string(), port),
+                    Err(_) => (host.to_string(), 443),
+                },
+                None => (host.to_string(), 443),
+            };
+            crate::health::tcp_probe(&h, p, timeout).await.ok()
         }
+        _ => crate::health::probe_upstream_rtt(&up, timeout)
+            .await
+            .ok()
+            .map(|s| s.median_ms),
     };
     Ok(ms)
 }
@@ -2910,18 +2911,16 @@ mod reconnect_tests {
 
 #[tauri::command]
 pub async fn health_check(state: State<'_, AppState>) -> Result<HealthSnapshot, String> {
-    let (up, host, interval, local_port) = {
+    let (up, host, interval) = {
         let up = state.upstream.read().await.clone();
         let s = state.store.read().await;
         (
             up,
             s.settings.health_check_host.clone(),
             s.settings.health_check_interval_sec,
-            s.settings.local_port,
         )
     };
-    let proxy = format!("http://127.0.0.1:{local_port}");
-    let snap = crate::health::run_health_check(&up, &proxy, &host, interval as u64).await;
+    let snap = crate::health::run_health_check(&up, &host, interval as u64).await;
     *state.health.write().await = snap.clone();
     Ok(snap)
 }

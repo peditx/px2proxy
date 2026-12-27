@@ -337,12 +337,19 @@ export default function App() {
   // connected. This is what the Overview "Ping" readout shows.
   useEffect(() => {
     let alive = true;
+    let inFlight = false;
     const tick = async () => {
+      // Never overlap probes: a slow probe must not queue up behind
+      // itself and land as a stale, inflated number.
+      if (inFlight) return;
+      inFlight = true;
       try {
         const ms = await api.pingReference();
         if (alive) setPingMs(ms !== null ? Math.round(ms) : null);
       } catch {
         if (alive) setPingMs(null);
+      } finally {
+        inFlight = false;
       }
     };
     void tick();
@@ -1005,7 +1012,13 @@ export default function App() {
               </div>
               <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#6C7787]">
                 <span>{activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}</span>
-                <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
+                <span className="text-[#A3E635]">
+                  {pingMs !== null
+                    ? `${pingMs} ms`
+                    : status.latencyMs !== null
+                      ? `${Math.round(status.latencyMs)} ms`
+                      : '—'}
+                </span>
               </div>
               {status.killSwitchActive && (
                 <div className="flex items-center gap-1 text-[10px] font-semibold text-[#F59E0B]">

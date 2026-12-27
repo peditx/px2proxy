@@ -83,7 +83,7 @@ pub struct NodeDiag {
     pub socks_port: Option<u16>,
     pub exit_ip: Option<String>,
     pub country: Option<String>,
-    /// Real HTTP round-trip through this node's SOCKS (google 204).
+    /// Median warm HTTP RTT through this node's SOCKS (google 204).
     pub latency_ms: Option<f64>,
     /// True only when a UDP datagram round-tripped through this node's
     /// SOCKS (DNS query to 1.1.1.1:53 — proves UDP forwarding, not that
@@ -106,9 +106,11 @@ pub async fn run(store: &Store, status: &ConnStatusPayload) -> DiagnosticsReport
         );
     }
     notes.push(
-        "Latency is a real HTTP request through each node's own SOCKS port \
-         (www.google.com/generate_204); UDP is a DNS query to 1.1.1.1:53 through \
-         the same port. Neither proves a specific game server is reachable."
+        "Latency is the median of 3 warm HTTP round trips through each node's \
+         own SOCKS port (www.google.com/generate_204, connection setup excluded) \
+         — the same RTT the dashboard ping shows; UDP is a DNS query to \
+         1.1.1.1:53 through the same port. Neither proves a specific game \
+         server is reachable."
             .into(),
     );
     notes.push(

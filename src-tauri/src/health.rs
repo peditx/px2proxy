@@ -7,39 +7,335 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Direct TCP connect latency (ms).
-pub async fn tcp_probe(host: &str, port: u16, timeout: Duration) -> Result<f64> {
-    let start = Instant::now();
-    tokio::time::timeout(timeout, TcpStream::connect((host, port)))
-        .await
-        .context("tcp probe timeout")?
-        .context("tcp probe failed")?;
-    Ok(start.elapsed().as_secs_f64() * 1000.0)
+/// Samples per latency measurement. One cold sample is not a ping: it
+/// absorbs connection setup, TLS, retransmits and scheduler noise, which
+/// is how the dashboard used to show 423/1894 ms for a ~100 ms tunnel.
+pub const RTT_SAMPLES: usize = 3;
+
+/// Median of latency samples (ms); None when empty. Median, not mean/min:
+/// a single retransmit spike must not become the displayed ping, and the
+/// fastest sample must not flatter it either.
+pub fn median_ms(samples: &[f64]) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        Some((sorted[mid - 1] + sorted[mid]) / 2.0)
+    }
 }
 
-/// Honest tunnel latency (ms): a real HTTPS request through the mixed proxy at
-/// `proxy` (e.g. `http://127.0.0.1:2080`), measured to the first response byte.
-/// This exercises the full path — proxy → core → tunnel → target → back — so a
-/// dead tunnel fails/times out instead of reporting a fake optimistic ping.
-pub async fn probe_real(proxy: &str, url: &str, timeout: Duration) -> Result<f64> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .proxy(reqwest::Proxy::all(proxy).context("invalid proxy url")?)
-        .build()
-        .context("proxy client build failed")?;
-    let start = Instant::now();
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .context("tunnel probe failed")?;
-    let status = resp.status();
-    if status.as_u16() >= 400 {
-        anyhow::bail!("tunnel probe got HTTP {status}");
+/// Result of a multi-sample RTT measurement.
+#[derive(Debug, Clone, Copy)]
+pub struct RttStats {
+    /// Median round-trip time in ms.
+    pub median_ms: f64,
+    /// Failed samples / total samples, percent.
+    pub loss_percent: f64,
+}
+
+fn rtt_stats(samples: &[f64], total: usize) -> Option<RttStats> {
+    // Require a majority: 1 lucky reply out of 3 is loss, not a ping.
+    if samples.len() * 2 <= total {
+        return None;
     }
-    let ms = start.elapsed().as_secs_f64() * 1000.0;
-    drop(resp);
-    Ok(ms)
+    median_ms(samples).map(|median_ms| RttStats {
+        median_ms,
+        loss_percent: (total - samples.len()) as f64 * 100.0 / total as f64,
+    })
+}
+
+/// Direct TCP connect RTT (ms): DNS resolved once (excluded), then
+/// [`RTT_SAMPLES`] connects to the resolved address; median reported.
+/// Each connect is one SYN/SYN-ACK round trip — a real RTT, unlike a
+/// cold HTTPS request which stacks several round trips into one number.
+pub async fn tcp_probe_stats(host: &str, port: u16, timeout: Duration) -> Result<RttStats> {
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .context("tcp probe dns timeout")?
+            .context("tcp probe dns failed")?
+            .collect();
+    // Prefer IPv4: many filtered networks black-hole IPv6 and would
+    // otherwise inflate/fail every sample.
+    let addr = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .context("tcp probe: host resolved to no addresses")?;
+    let mut samples = Vec::new();
+    let mut last_err = String::new();
+    for _ in 0..RTT_SAMPLES {
+        let start = Instant::now();
+        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(_stream)) => samples.push(start.elapsed().as_secs_f64() * 1000.0),
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "timeout".into(),
+        }
+    }
+    rtt_stats(&samples, RTT_SAMPLES).with_context(|| {
+        format!(
+            "tcp probe: {}/{RTT_SAMPLES} connects failed ({last_err})",
+            RTT_SAMPLES - samples.len()
+        )
+    })
+}
+
+/// Direct TCP connect RTT median (ms). See [`tcp_probe_stats`].
+pub async fn tcp_probe(host: &str, port: u16, timeout: Duration) -> Result<f64> {
+    Ok(tcp_probe_stats(host, port, timeout).await?.median_ms)
+}
+
+/// Read one HTTP response from a keep-alive stream, consuming exactly
+/// headers + body so the next request can reuse the connection.
+/// `buf` carries any bytes already read past the previous response.
+async fn read_http_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<u16> {
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            anyhow::bail!("http response headers too large");
+        }
+        let mut chunk = [0u8; 4096];
+        let n = stream.read(&mut chunk).await.context("http read failed")?;
+        if n == 0 {
+            anyhow::bail!("http connection closed before response");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+    let code: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .context("http response had no status")?;
+    if code == 204 || code == 304 || (100..200).contains(&code) {
+        buf.drain(..header_end);
+        return Ok(code);
+    }
+    if head.contains("transfer-encoding: chunked") {
+        // Consume chunks until the terminal 0 chunk (+ trailers).
+        let mut pos = header_end;
+        loop {
+            // Ensure a full chunk-size line is buffered.
+            let line_end = loop {
+                if let Some(p) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
+                    break pos + p;
+                }
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.context("http read failed")?;
+                if n == 0 {
+                    anyhow::bail!("http connection closed mid-body");
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 1024 * 1024 {
+                    anyhow::bail!("http response body too large");
+                }
+            };
+            let size_str = String::from_utf8_lossy(&buf[pos..line_end]);
+            let size = usize::from_str_radix(size_str.trim().split(';').next().unwrap_or(""), 16)
+                .context("bad chunk size")?;
+            pos = line_end + 2;
+            if size == 0 {
+                // Trailer part ends with an empty line.
+                loop {
+                    if buf.len() >= pos + 2 && &buf[pos..pos + 2] == b"\r\n" {
+                        pos += 2;
+                        break;
+                    }
+                    if let Some(p) = buf[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                        pos += p + 4;
+                        break;
+                    }
+                    let mut chunk = [0u8; 4096];
+                    let n = stream.read(&mut chunk).await.context("http read failed")?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                break;
+            }
+            while buf.len() < pos + size + 2 {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.context("http read failed")?;
+                if n == 0 {
+                    anyhow::bail!("http connection closed mid-body");
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 1024 * 1024 {
+                    anyhow::bail!("http response body too large");
+                }
+            }
+            pos += size + 2; // chunk data + CRLF
+        }
+        buf.drain(..pos);
+        return Ok(code);
+    }
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + len {
+        let mut chunk = [0u8; 4096];
+        let n = stream.read(&mut chunk).await.context("http read failed")?;
+        if n == 0 {
+            anyhow::bail!("http connection closed mid-body");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > 1024 * 1024 {
+            anyhow::bail!("http response body too large");
+        }
+    }
+    buf.drain(..header_end + len);
+    Ok(code)
+}
+
+/// Warm-connection HTTP RTT through `upstream`: dial once (excluded from
+/// timing), then [`RTT_SAMPLES`] keep-alive requests on that connection;
+/// each sample is one request→response round trip and the median is
+/// reported. This is the one latency definition used by the dashboard,
+/// diagnostics, node list and connect gate, so the numbers agree.
+///
+/// The old dashboard ping was a single cold HTTPS request through the
+/// mixed proxy: proxy CONNECT + TCP + TLS handshake + HTTP stacked
+/// 3-4 round trips (plus retransmits) into one "ping" — hence 423 ms
+/// and 1894 ms on a tunnel whose real RTT was a fraction of that.
+pub async fn probe_warm_rtt(
+    upstream: &Upstream,
+    host: &str,
+    port: u16,
+    path: &str,
+    host_header: &str,
+    expected_status: Option<u16>,
+    timeout: Duration,
+) -> Result<RttStats> {
+    let target = (host.to_string(), port);
+    let dial = |up: Upstream, t: (String, u16)| async move {
+        tokio::time::timeout(timeout, socks5::dial_upstream(&up, &t))
+            .await
+            .context("rtt probe dial timed out")?
+            .context("rtt probe dial failed")
+    };
+    let mut stream = dial(upstream.clone(), target.clone()).await?;
+    let mut buf: Vec<u8> = Vec::new();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: px2proxy\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\n"
+    );
+    let mut samples = Vec::new();
+    let mut last_err = String::new();
+    for i in 0..RTT_SAMPLES {
+        let start = Instant::now();
+        let sample = async {
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .context("rtt write failed")?;
+            read_http_response(&mut stream, &mut buf).await
+        };
+        match tokio::time::timeout(timeout, sample).await {
+            Ok(Ok(code)) => {
+                if let Some(expected) = expected_status {
+                    if code != expected {
+                        anyhow::bail!("rtt probe got HTTP {code}, expected {expected}");
+                    }
+                }
+                if code >= 400 {
+                    anyhow::bail!("rtt probe got HTTP {code}");
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            Ok(Err(e)) => {
+                last_err = format!("{e:#}");
+                // Stream may be broken; redial (untimed) for the next sample.
+                if i + 1 < RTT_SAMPLES {
+                    match dial(upstream.clone(), target.clone()).await {
+                        Ok(s) => {
+                            stream = s;
+                            buf.clear();
+                        }
+                        Err(e) => {
+                            last_err = format!("{e:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                last_err = "timeout".into();
+                if i + 1 < RTT_SAMPLES {
+                    match dial(upstream.clone(), target.clone()).await {
+                        Ok(s) => {
+                            stream = s;
+                            buf.clear();
+                        }
+                        Err(e) => {
+                            last_err = format!("{e:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rtt_stats(&samples, RTT_SAMPLES).with_context(|| {
+        format!(
+            "rtt probe: {}/{RTT_SAMPLES} samples failed ({last_err})",
+            RTT_SAMPLES - samples.len()
+        )
+    })
+}
+
+/// Connect RTT through `upstream` to host:port: median of
+/// [`RTT_SAMPLES`] dials. Each dial completes only when the far end
+/// accepts, so it is ~one round trip (plus core processing) — used for
+/// TLS targets where a plain-HTTP warm probe is not possible.
+pub async fn probe_connect_rtt(
+    upstream: &Upstream,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<RttStats> {
+    let target = (host.to_string(), port);
+    let mut samples = Vec::new();
+    let mut last_err = String::new();
+    for _ in 0..RTT_SAMPLES {
+        let start = Instant::now();
+        match tokio::time::timeout(timeout, socks5::dial_upstream(upstream, &target)).await {
+            Ok(Ok(_stream)) => samples.push(start.elapsed().as_secs_f64() * 1000.0),
+            Ok(Err(e)) => last_err = format!("{e:#}"),
+            Err(_) => last_err = "timeout".into(),
+        }
+    }
+    rtt_stats(&samples, RTT_SAMPLES).with_context(|| {
+        format!(
+            "connect probe: {}/{RTT_SAMPLES} dials failed ({last_err})",
+            RTT_SAMPLES - samples.len()
+        )
+    })
+}
+
+/// The canonical tunnel RTT: warm HTTP round trip to
+/// www.google.com/generate_204 through `upstream` (median of
+/// [`RTT_SAMPLES`], dial/TLS excluded — there is no TLS).
+pub async fn probe_upstream_rtt(upstream: &Upstream, timeout: Duration) -> Result<RttStats> {
+    probe_warm_rtt(
+        upstream,
+        "www.google.com",
+        80,
+        "/generate_204",
+        "www.google.com",
+        Some(204),
+        timeout,
+    )
+    .await
 }
 
 /// Default bound for one plain-HTTP echo request. These used to have no
@@ -295,12 +591,14 @@ fn parse_host_port(s: &str, default_port: u16) -> (String, u16) {
     }
 }
 
-/// Run the configured health checks through the current upstream. Latency is
-/// measured honestly with [`probe_real`] (real HTTPS through the mixed proxy at
-/// `proxy`); `upstream` is still used for the exit-IP echo.
+/// Run the configured health checks through the current upstream.
+/// Latencies are honest RTTs (see [`probe_warm_rtt`] /
+/// [`probe_connect_rtt`]): google is the canonical warm generate_204
+/// round trip — the same number the dashboard ping shows — and the
+/// configured host is a median connect RTT. A cold HTTPS page load is
+/// never reported as a ping. `upstream` is also used for exit-IP echo.
 pub async fn run_health_check(
     upstream: &Upstream,
-    proxy: &str,
     check_host: &str,
     timeout_secs: u64,
 ) -> HealthSnapshot {
@@ -308,16 +606,17 @@ pub async fn run_health_check(
     let mut snap = HealthSnapshot::default();
     snap.checking = true;
 
-    // google.com/generate_204 is the most reliable low-overhead latency target.
-    snap.google_ms = probe_real(proxy, "https://www.google.com/generate_204", timeout)
+    snap.google_ms = probe_upstream_rtt(upstream, timeout)
         .await
-        .ok();
+        .ok()
+        .map(|s| s.median_ms);
 
     let (c_host, c_port) = parse_host_port(check_host, 443);
     if !c_host.is_empty() {
-        snap.cloudflare_ms = probe_real(proxy, &health_url(&c_host, c_port), timeout)
+        snap.cloudflare_ms = probe_connect_rtt(upstream, &c_host, c_port, timeout)
             .await
-            .ok();
+            .ok()
+            .map(|s| s.median_ms);
     }
 
     // Custom targets from settings.health_check_host can be a comma list.
@@ -330,7 +629,10 @@ pub async fn run_health_check(
             continue;
         }
         let (h, p) = parse_host_port(extra, 443);
-        let ms = probe_real(proxy, &health_url(&h, p), timeout).await.ok();
+        let ms = probe_connect_rtt(upstream, &h, p, timeout)
+            .await
+            .ok()
+            .map(|s| s.median_ms);
         snap.custom.push((extra.to_string(), ms));
     }
 
@@ -344,46 +646,24 @@ pub async fn run_health_check(
     snap
 }
 
-/// Build the probe URL for a health-check host:port.
-pub(crate) fn health_url(host: &str, port: u16) -> String {
-    let scheme = if port == 80 { "http" } else { "https" };
-    format!("{scheme}://{host}/")
-}
-/// End-to-end probe through one node's own SOCKS5 port: SOCKS CONNECT to
-/// www.google.com:80, plain-HTTP GET /generate_204, require HTTP 204.
-/// This is the gate that decides "Connected" — a core (notably Aether,
-/// which binds its SOCKS port before WARP registration finishes) is not
-/// connected just because its port accepts a handshake.
-pub async fn probe_via_socks(socks_port: u16, timeout: Duration) -> Result<f64> {
+/// End-to-end RTT through one node's own SOCKS5 port: warm keep-alive
+/// HTTP round trips to www.google.com/generate_204 (dial excluded,
+/// median of [`RTT_SAMPLES`]). This is also the gate that decides
+/// "Connected" — a core (notably Aether, which binds its SOCKS port
+/// before WARP registration finishes) is not connected just because
+/// its port accepts a handshake; real 204 responses must round-trip.
+pub async fn probe_via_socks_stats(socks_port: u16, timeout: Duration) -> Result<RttStats> {
     let upstream = Upstream::Core {
         host: "127.0.0.1".into(),
         port: socks_port,
     };
-    let start = Instant::now();
-    let fut = async {
-        let mut stream =
-            socks5::dial_upstream(&upstream, &("www.google.com".to_string(), 80)).await?;
-        stream
-            .write_all(
-                b"GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-        let mut buf = [0u8; 256];
-        let n = stream.read(&mut buf).await?;
-        let head = String::from_utf8_lossy(&buf[..n]).to_string();
-        let code: u16 = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .context("probe response had no HTTP status")?;
-        if code != 204 {
-            anyhow::bail!("probe through SOCKS got HTTP {code}, expected 204");
-        }
-        Ok::<f64, anyhow::Error>(start.elapsed().as_secs_f64() * 1000.0)
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .context("probe through SOCKS timed out")?
+    probe_upstream_rtt(&upstream, timeout).await
+}
+
+/// Median RTT (ms) through one node's SOCKS port. See
+/// [`probe_via_socks_stats`].
+pub async fn probe_via_socks(socks_port: u16, timeout: Duration) -> Result<f64> {
+    Ok(probe_via_socks_stats(socks_port, timeout).await?.median_ms)
 }
 
 #[cfg(test)]
@@ -422,5 +702,72 @@ mod tests {
         assert_eq!(http_body(raw), r#"{"ip":"203.0.113.7"}"#);
         let plain = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
         assert_eq!(http_body(plain), "{}");
+    }
+    #[test]
+    fn median_and_loss_stats() {
+        assert_eq!(median_ms(&[]), None);
+        assert_eq!(median_ms(&[100.0]), Some(100.0));
+        // A retransmit spike must not become the ping.
+        assert_eq!(median_ms(&[98.0, 102.0, 1894.0]), Some(102.0));
+        assert_eq!(median_ms(&[80.0, 100.0]), Some(90.0));
+        // Majority rule: 1/3 replies is loss, not a ping.
+        assert!(rtt_stats(&[50.0], 3).is_none());
+        let s = rtt_stats(&[98.0, 102.0], 3).unwrap();
+        assert_eq!(s.median_ms, 100.0);
+        assert!((s.loss_percent - 33.333).abs() < 0.01);
+        let s = rtt_stats(&[90.0, 100.0, 110.0], 3).unwrap();
+        assert_eq!(s.loss_percent, 0.0);
+    }
+
+    #[tokio::test]
+    async fn warm_rtt_reuses_one_connection() {
+        // Fake HTTP server: counts connections, answers 204 keep-alive.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = std::sync::Arc::new(AtomicUsize::new(0));
+        let conns2 = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                conns2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if stream
+                                    .write_all(
+                                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n",
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let stats = probe_warm_rtt(
+            &Upstream::Direct,
+            "127.0.0.1",
+            port,
+            "/generate_204",
+            "127.0.0.1",
+            Some(204),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(stats.median_ms < 1000.0);
+        assert_eq!(stats.loss_percent, 0.0);
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "dial must be excluded/warm"
+        );
     }
 }

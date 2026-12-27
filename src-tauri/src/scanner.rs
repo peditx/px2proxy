@@ -1,8 +1,8 @@
 //! Node latency probing + running/installed app detection.
 use crate::models::{DetectedApp, ProbeResult, ProxyNode, ServiceApp};
-use crate::proxy::{socks5, Upstream};
+use crate::proxy::socks5;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn round_ms(ms: f64) -> f64 {
     (ms * 10.0).round() / 10.0
@@ -10,43 +10,34 @@ fn round_ms(ms: f64) -> f64 {
 
 /// Probe one node.
 ///
-/// Running node (`running_socks_port` = its own core SOCKS inbound): latency
-/// is measured *through the tunnel* — a SOCKS5 CONNECT via that inbound to
-/// 1.1.1.1:443. (reqwest here has no `socks` feature and the core inbound is
-/// SOCKS, not HTTP, so an HTTPS-through-proxy probe isn't available; a
-/// CONNECT the core completes only after dialing the outbound is the honest
-/// through-tunnel TCP measure.) In parallel, `udp_ok` is a real UDP datagram
-/// round trip through the same port ([`socks5::udp_probe`]: DNS query to
-/// 1.1.1.1:53, validated reply). `ok` reflects TCP only; UDP readiness is
-/// reported separately in `udp_ok` (the caller drives `gaming_ready` from
-/// it). Both legs share the same `timeout` and run concurrently, so a probe
-/// takes at most ~`timeout`, not 2×.
+/// Running node (`running_socks_port` = its own core SOCKS inbound):
+/// latency is the canonical warm RTT through that node's SOCKS
+/// ([`crate::health::probe_via_socks_stats`]: median of 3 keep-alive
+/// generate_204 round trips, dial excluded) — the same definition as
+/// the dashboard ping and diagnostics. In parallel, `udp_ok` is a real
+/// UDP datagram round trip through the same port
+/// ([`socks5::udp_probe`]). `ok` reflects TCP only; UDP readiness is
+/// reported separately in `udp_ok`. `loss_percent` is the real failed
+/// sample share, not a made-up 0/100.
 ///
-/// Non-running node: direct TCP connect latency to the server (reachability
-/// + base RTT), `udp_ok = false` — UDP can't be tested without the core up.
+/// Non-running node: direct TCP connect RTT to the server (median of 3
+/// connects, DNS excluded), `udp_ok = false` — UDP can't be tested
+/// without the core up. A failed probe reports latency 0 + loss 100,
+/// which the UI shows as "timeout", never as a huge ping.
 pub async fn probe_node(
     node: &ProxyNode,
     running_socks_port: Option<u16>,
     timeout: Duration,
 ) -> ProbeResult {
     if let Some(port) = running_socks_port {
-        let upstream = Upstream::Core { host: "127.0.0.1".into(), port };
-        let target = ("1.1.1.1".to_string(), 443);
-        let tcp = async {
-            let start = Instant::now();
-            match tokio::time::timeout(timeout, socks5::dial_upstream(&upstream, &target)).await {
-                Ok(Ok(_stream)) => Ok(start.elapsed().as_secs_f64() * 1000.0),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(anyhow::anyhow!("timeout")),
-            }
-        };
+        let tcp = crate::health::probe_via_socks_stats(port, timeout);
         let udp = async { socks5::udp_probe(port, timeout).await.is_ok() };
         let (tcp, udp_ok) = tokio::join!(tcp, udp);
         return match tcp {
-            Ok(ms) => ProbeResult {
+            Ok(stats) => ProbeResult {
                 node_id: node.id.clone(),
-                latency_ms: round_ms(ms),
-                loss_percent: 0.0,
+                latency_ms: round_ms(stats.median_ms),
+                loss_percent: round_ms(stats.loss_percent),
                 ok: true,
                 error: None,
                 udp_ok,
@@ -56,22 +47,16 @@ pub async fn probe_node(
                 latency_ms: 0.0,
                 loss_percent: 100.0,
                 ok: false,
-                error: Some(e.to_string()),
+                error: Some(format!("{e:#}")),
                 udp_ok,
             },
         };
     }
-    let start = Instant::now();
-    let outcome = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((node.host.as_str(), node.port))).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(anyhow::Error::new(e)),
-        Err(_) => Err(anyhow::anyhow!("timeout")),
-    };
-    match outcome {
-        Ok(()) => ProbeResult {
+    match crate::health::tcp_probe_stats(&node.host, node.port, timeout).await {
+        Ok(stats) => ProbeResult {
             node_id: node.id.clone(),
-            latency_ms: round_ms(start.elapsed().as_secs_f64() * 1000.0),
-            loss_percent: 0.0,
+            latency_ms: round_ms(stats.median_ms),
+            loss_percent: round_ms(stats.loss_percent),
             ok: true,
             error: None,
             udp_ok: false,
@@ -81,7 +66,7 @@ pub async fn probe_node(
             latency_ms: 0.0,
             loss_percent: 100.0,
             ok: false,
-            error: Some(e.to_string()),
+            error: Some(format!("{e:#}")),
             udp_ok: false,
         },
     }
