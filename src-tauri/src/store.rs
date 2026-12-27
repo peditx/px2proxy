@@ -36,6 +36,17 @@ impl StoreFile {
         let mut changed = false;
         // v0.3.25: Discord merged into one catalog service.
         changed |= store.migrate_legacy_service_ids();
+        // Repair duplicate node ids persisted by the old subscription sync
+        // (distinct configs collapsed onto one id): first keeps the id so
+        // active/app assignments keep pointing at the same node.
+        changed |= store.ensure_unique_node_ids();
+        // v0.3.26: remote DNS default moved 1.1.1.1 -> 8.8.8.8 DoH.
+        // Only the exact old default is migrated; a resolver the user
+        // typed themselves is never overwritten.
+        if store.settings.remote_dns.trim() == "https://1.1.1.1/dns-query" {
+            store.settings.remote_dns = "https://8.8.8.8/dns-query".into();
+            changed = true;
+        }
         let n0 = store.nodes.len();
         // v0.3.0 shipped preset nodes/subscriptions pointing at
         // `px2proxy.net` — a domain that never resolved. Connecting to them
@@ -50,7 +61,9 @@ impl StoreFile {
         store.nodes.retain(|n| n.id != "aether-warp");
         changed |= store.nodes.len() != n0;
         let s0 = store.subscriptions.len();
-        store.subscriptions.retain(|s| !s.url.contains("px2proxy.net"));
+        store
+            .subscriptions
+            .retain(|s| !s.url.contains("px2proxy.net"));
         changed |= store.subscriptions.len() != s0;
         if !store.nodes.is_empty() && !store.nodes.iter().any(|n| n.id == store.active_node_id) {
             store.active_node_id = String::new();
@@ -63,7 +76,9 @@ impl StoreFile {
         // transport-related fields are touched; ids, latency and any user-edited
         // fields are preserved. Idempotent: once fixed it stops changing.
         for node in store.nodes.iter_mut() {
-            let Some(uri) = node.uri.clone() else { continue };
+            let Some(uri) = node.uri.clone() else {
+                continue;
+            };
             let is_uri = uri.starts_with("vless://")
                 || uri.starts_with("vmess://")
                 || uri.starts_with("trojan://")
@@ -87,7 +102,8 @@ impl StoreFile {
                 old_f.xhttp_mode = new_f.xhttp_mode;
                 if matches!(
                     new_f.transport,
-                    Some(crate::models::TransportKind::Ws) | Some(crate::models::TransportKind::Xhttp)
+                    Some(crate::models::TransportKind::Ws)
+                        | Some(crate::models::TransportKind::Xhttp)
                 ) {
                     old_f.obfs = new_f.obfs;
                     old_f.obfs_password = new_f.obfs_password;

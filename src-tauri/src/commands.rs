@@ -70,12 +70,10 @@ async fn full_state(state: &State<'_, AppState>) -> Result<FullState, String> {
     })
 }
 
-/// Ensure the local mixed proxy is running.
+/// Ensure the local mixed proxy is running with the CURRENT settings.
+/// A local_host/local_port/udp change restarts the listener (the old code
+/// kept the first listener forever, so a port change never applied).
 async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.proxy.lock().await;
-    if guard.is_some() {
-        return Ok(());
-    }
     let (host, port, udp) = {
         let s = state.store.read().await;
         (
@@ -84,8 +82,25 @@ async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
             s.settings.udp_quic_forward,
         )
     };
+    let mut guard = state.proxy.lock().await;
+    let mut cfg_guard = state.proxy_cfg.lock().await;
+    if guard.is_some() && cfg_guard.as_ref() == Some(&(host.clone(), port, udp)) {
+        return Ok(());
+    }
+    if let Some(mut old) = guard.take() {
+        old.stop();
+        logs::record(
+            LogLevel::Info,
+            "proxy",
+            "mixed proxy restarting with new settings",
+        );
+        // Give the accept task a moment to drop the listener so rebinding
+        // the same port (udp-only change) does not race it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    *cfg_guard = None;
     let cfg = proxy::ProxyConfig {
-        host,
+        host: host.clone(),
         port,
         username: None,
         password: None,
@@ -100,14 +115,426 @@ async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
                 format!("mixed proxy listening on {}", p.addr()),
             );
             *guard = Some(p);
+            *cfg_guard = Some((host, port, udp));
             Ok(())
         }
         Err(e) => Err(err(e)),
     }
 }
 
+/// Restart the mixed proxy only if it is already running (settings change
+/// while disconnected must not start a direct proxy nobody asked for).
+async fn restart_proxy_if_running(state: &State<'_, AppState>) -> Result<(), String> {
+    if state.proxy.lock().await.is_some() {
+        ensure_proxy(state).await
+    } else {
+        Ok(())
+    }
+}
+
 fn resource_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     app.path().resource_dir().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Windows system proxy (TunMode::SystemProxy)
+// ---------------------------------------------------------------------------
+
+fn system_proxy_backup_path(state: &State<'_, AppState>) -> std::path::PathBuf {
+    state.data_dir.join("system-proxy-backup.json")
+}
+
+/// Tell WinINet/Explorer the Internet Settings changed so browsers pick
+/// the new proxy up without a restart.
+#[cfg(windows)]
+fn notify_system_proxy_changed() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    let section: Vec<u16> = "Internet Settings"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut result: usize = 0;
+    // SAFETY: NUL-terminated UTF-16 section name; broadcast setting-change
+    // notification with a timeout, result written to a local.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            section.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            1000,
+            &mut result,
+        );
+    }
+}
+
+/// Point the Windows system proxy at our mixed proxy, remembering the
+/// previous values (in state + a backup file, so a crash can still be
+/// undone on the next connect/disconnect) for exact restore.
+#[cfg(windows)]
+async fn apply_system_proxy(state: &State<'_, AppState>, server: &str) -> Result<(), String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::RegKey;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            KEY_READ | KEY_WRITE,
+        )
+        .map_err(err)?;
+
+    let mut backup_guard = state.system_proxy_backup.lock().await;
+    if backup_guard.is_none() {
+        // A leftover backup file means a previous session died while it
+        // owned the system proxy: those are the user's original values,
+        // not the ones currently in the registry (which are ours).
+        let from_file = std::fs::read_to_string(system_proxy_backup_path(state))
+            .ok()
+            .and_then(|t| serde_json::from_str::<crate::state::SystemProxyBackup>(&t).ok());
+        let backup = from_file.unwrap_or_else(|| crate::state::SystemProxyBackup {
+            proxy_enable: key.get_value("ProxyEnable").ok(),
+            proxy_server: key.get_value("ProxyServer").ok(),
+            proxy_override: key.get_value("ProxyOverride").ok(),
+        });
+        if let Ok(body) = serde_json::to_string(&backup) {
+            let _ = std::fs::create_dir_all(&state.data_dir);
+            let _ = std::fs::write(system_proxy_backup_path(state), body);
+        }
+        *backup_guard = Some(backup);
+    }
+    let keep_override = backup_guard
+        .as_ref()
+        .and_then(|b| b.proxy_override.clone())
+        .filter(|s| !s.trim().is_empty());
+    key.set_value("ProxyServer", &server.to_string())
+        .map_err(err)?;
+    key.set_value(
+        "ProxyOverride",
+        &keep_override.unwrap_or_else(|| "<local>".to_string()),
+    )
+    .map_err(err)?;
+    key.set_value("ProxyEnable", &1u32).map_err(err)?;
+    notify_system_proxy_changed();
+    logs::record(
+        LogLevel::Info,
+        "tunnel",
+        format!("Windows system proxy set to {server}"),
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn apply_system_proxy(_state: &State<'_, AppState>, _server: &str) -> Result<(), String> {
+    Err("System Proxy mode is only supported on Windows".to_string())
+}
+
+/// Restore the system proxy values from before we took over. No-op when
+/// we never applied it. Safe to call on every teardown path.
+#[cfg(windows)]
+async fn restore_system_proxy(state: &State<'_, AppState>) -> Result<(), String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::RegKey;
+    let backup = {
+        let mut guard = state.system_proxy_backup.lock().await;
+        match guard.take() {
+            Some(b) => Some(b),
+            None => std::fs::read_to_string(system_proxy_backup_path(state))
+                .ok()
+                .and_then(|t| serde_json::from_str::<crate::state::SystemProxyBackup>(&t).ok()),
+        }
+    };
+    let Some(backup) = backup else {
+        return Ok(());
+    };
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            KEY_READ | KEY_WRITE,
+        )
+        .map_err(err)?;
+    let restore = |name: &str, value: Option<String>| -> Result<(), String> {
+        match value {
+            Some(v) => key.set_value(name, &v).map_err(err),
+            None => {
+                let _ = key.delete_value(name);
+                Ok(())
+            }
+        }
+    };
+    match backup.proxy_enable {
+        Some(v) => key.set_value("ProxyEnable", &v).map_err(err)?,
+        None => {
+            let _ = key.delete_value("ProxyEnable");
+        }
+    }
+    restore("ProxyServer", backup.proxy_server)?;
+    restore("ProxyOverride", backup.proxy_override)?;
+    notify_system_proxy_changed();
+    let _ = std::fs::remove_file(system_proxy_backup_path(state));
+    logs::record(LogLevel::Info, "tunnel", "Windows system proxy restored");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn restore_system_proxy(state: &State<'_, AppState>) -> Result<(), String> {
+    *state.system_proxy_backup.lock().await = None;
+    let _ = std::fs::remove_file(system_proxy_backup_path(state));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DNS status + Windows DNS cache
+// ---------------------------------------------------------------------------
+
+/// Fill the DNS fields of a status payload from the settings in effect,
+/// describing the resolver path honestly per engine:
+/// - Wintun: sing-box owns DNS (remote DoH detoured via the assigned/
+///   active node, direct names via the direct resolver).
+/// - WinDivert: captured apps' DNS follows their per-app route; domain
+///   services are resolved by DoH through the tunnel and pinned per
+///   domain (ipset-style); direct apps keep the system resolver.
+/// - SystemProxy: proxied apps resolve at the mixed proxy (remote, via
+///   the active node); bypassed/local names use the system resolver.
+fn apply_dns_status(payload: &mut ConnStatusPayload, settings: &ProxySettings) {
+    payload.dns_mode = Some(settings.dns_mode.as_str().to_string());
+    payload.dns_remote = Some(settings.remote_dns.clone());
+    payload.dns_direct = Some(format!(
+        "{} ({})",
+        settings.direct_dns,
+        settings.direct_dns_strategy.as_str()
+    ));
+    payload.dns_path = Some(match settings.tun_mode {
+        TunMode::Wintun => match settings.dns_mode {
+            DnsMode::RemoteDns => format!(
+                "Wintun/sing-box: all DNS via remote DoH {} through the tunnel",
+                settings.remote_dns
+            ),
+            DnsMode::DirectDns => format!(
+                "Wintun/sing-box: all DNS direct via {} ({})",
+                settings.direct_dns,
+                settings.direct_dns_strategy.as_str()
+            ),
+            DnsMode::SplitDns => format!(
+                "Wintun/sing-box split: proxied names via remote DoH {} through their node, direct names via {} ({})",
+                settings.remote_dns,
+                settings.direct_dns,
+                settings.direct_dns_strategy.as_str()
+            ),
+        },
+        TunMode::Windivert => match settings.dns_mode {
+            DnsMode::DirectDns => format!(
+                "WinDivert: app DNS follows per-app route; domain services pinned via DoH through the tunnel; direct resolver {} ({}) is not enforced on system DNS",
+                settings.direct_dns,
+                settings.direct_dns_strategy.as_str()
+            ),
+            _ => format!(
+                "WinDivert: proxied apps' DNS via their assigned node, domain services pinned per-domain via DoH through the tunnel (remote {}), direct apps via system resolver",
+                settings.remote_dns
+            ),
+        },
+        TunMode::SystemProxy => format!(
+            "System proxy: proxied apps resolve remotely via the active node ({}), bypassed/local names via system resolver",
+            settings.remote_dns
+        ),
+    });
+}
+
+/// Flush the Windows DNS client cache so stale/filtered answers from
+/// before the tunnel (or after it) are not reused. Best-effort: failure
+/// is logged, never fatal. No-op off Windows.
+#[cfg(windows)]
+async fn flush_dns_cache(reason: &str) {
+    let mut cmd = tokio::process::Command::new("ipconfig");
+    cmd.arg("/flushdns");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => logs::record(
+            LogLevel::Info,
+            "dns",
+            format!("Windows DNS cache flushed ({reason})"),
+        ),
+        Ok(Ok(out)) => logs::record(
+            LogLevel::Warn,
+            "dns",
+            format!(
+                "ipconfig /flushdns failed ({reason}): {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ),
+        Ok(Err(e)) => logs::record(
+            LogLevel::Warn,
+            "dns",
+            format!("could not run ipconfig /flushdns ({reason}): {e}"),
+        ),
+        Err(_) => logs::record(
+            LogLevel::Warn,
+            "dns",
+            format!("ipconfig /flushdns timed out ({reason})"),
+        ),
+    }
+}
+
+#[cfg(not(windows))]
+async fn flush_dns_cache(_reason: &str) {}
+
+// ---------------------------------------------------------------------------
+// Safe reconnect after mutations while connected
+// ---------------------------------------------------------------------------
+
+/// Connection-relevant state captured BEFORE a mutation, so
+/// `maybe_reconnect` can tell whether the mutation touched anything the
+/// live tunnel depends on.
+struct ConnSnapshot {
+    was_active: bool,
+    running: std::collections::HashSet<String>,
+    needed: std::collections::HashSet<String>,
+    active_id: String,
+    /// node id -> full config identity (see import::subscription::node_key)
+    fingerprints: std::collections::HashMap<String, String>,
+}
+
+async fn conn_snapshot(state: &State<'_, AppState>) -> ConnSnapshot {
+    let (running, tunnel_active) = {
+        let tunnel = state.tunnel.lock().await;
+        match tunnel.as_ref() {
+            Some(t) => (
+                t.node_socks.keys().cloned().collect(),
+                Some(t.active_node_id.clone()),
+            ),
+            None => (std::collections::HashSet::new(), None),
+        }
+    };
+    let store = state.store.read().await;
+    let status = state.status.read().await;
+    let was_active = tunnel_active.is_some()
+        || matches!(
+            status.status,
+            ConnStatus::Connecting | ConnStatus::Connected
+        );
+    let active_id = tunnel_active.unwrap_or_else(|| store.active_node_id.clone());
+    ConnSnapshot {
+        was_active,
+        running,
+        needed: store.needed_node_ids(&active_id).into_iter().collect(),
+        active_id,
+        fingerprints: store
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), import::subscription::node_key(n)))
+            .collect(),
+    }
+}
+
+/// After a mutation: if we were connected/connecting and the change affects
+/// the live tunnel — a running node was edited/removed, the active node
+/// changed, a now-needed node is not running, or `force` (settings the
+/// cores baked in, Wintun rule changes) — tear down and reconnect through
+/// the normal connect path (gate included), so the change actually
+/// applies and a deleted node stops serving. Unrelated changes (adding an
+/// unassigned node, renaming) just refresh the per-app engine rules.
+/// Returns Ok(true) when a reconnect happened; Err carries a clear
+/// message and the status payload already reflects Error.
+async fn maybe_reconnect(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    before: &ConnSnapshot,
+    force: bool,
+    reason: &str,
+) -> Result<bool, String> {
+    if !before.was_active {
+        refresh_engine_rules(state).await;
+        return Ok(false);
+    }
+    let (nodes_empty, active_id, needed, fingerprints) = {
+        let store = state.store.read().await;
+        (
+            store.nodes.is_empty(),
+            store.active_node_id.clone(),
+            store.needed_node_ids(&store.active_node_id),
+            store
+                .nodes
+                .iter()
+                .map(|n| (n.id.clone(), import::subscription::node_key(n)))
+                .collect::<std::collections::HashMap<_, _>>(),
+        )
+    };
+    let running_touched = before
+        .running
+        .iter()
+        .any(|id| fingerprints.get(id) != before.fingerprints.get(id));
+    // A node that became needed (new assignment / new active) or whose
+    // config changed while needed-but-not-running (edit/sync of a failed
+    // assigned node) must be (re)started. A permanently broken assigned
+    // node alone does NOT retrigger reconnects on unrelated changes.
+    let needed_gained_or_changed = needed.iter().any(|id| {
+        !before.needed.contains(id) || fingerprints.get(id) != before.fingerprints.get(id)
+    });
+    let active_changed = !active_id.is_empty() && active_id != before.active_id;
+    if !(force || running_touched || needed_gained_or_changed || active_changed) {
+        refresh_engine_rules(state).await;
+        return Ok(false);
+    }
+    if nodes_empty || active_id.is_empty() {
+        let msg = format!("disconnected: {reason} left no node to connect to");
+        let _ = disconnect_inner(state).await;
+        *state.status.write().await = ConnStatusPayload {
+            status: ConnStatus::Error,
+            error: Some(msg.clone()),
+            ..Default::default()
+        };
+        logs::record(LogLevel::Error, "tunnel", msg.clone());
+        return Err(msg);
+    }
+    logs::record(
+        LogLevel::Info,
+        "tunnel",
+        format!("{reason} while connected — reconnecting so the change applies"),
+    );
+    match connect_inner(app, state, Some(active_id)).await {
+        Ok(_) => Ok(true),
+        Err(e) => Err(format!("reconnect after {reason} failed: {e}")),
+    }
+}
+
+/// Rename incoming nodes whose id already exists in the store (or earlier
+/// in the same batch) so no two stored nodes ever share an id. Returns
+/// true when anything was renamed.
+fn uniquify_incoming(
+    existing_ids: &std::collections::HashSet<String>,
+    nodes: &mut [ProxyNode],
+) -> bool {
+    // Reserve existing + all incoming ids so a rename never steals the id
+    // of a later node in the same batch.
+    let mut reserved: std::collections::HashSet<String> = existing_ids.clone();
+    reserved.extend(nodes.iter().map(|n| n.id.clone()));
+    let mut seen = existing_ids.clone();
+    let mut changed = false;
+    for n in nodes.iter_mut() {
+        if n.id.trim().is_empty() {
+            n.id = format!("n-{}", uuid::Uuid::new_v4());
+            reserved.insert(n.id.clone());
+            changed = true;
+        }
+        if seen.insert(n.id.clone()) {
+            continue;
+        }
+        let base = n.id.clone();
+        let mut suffix = 2u32;
+        loop {
+            let candidate = format!("{base}-{suffix}");
+            if reserved.insert(candidate.clone()) {
+                seen.insert(candidate.clone());
+                n.id = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+        changed = true;
+    }
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -318,18 +745,62 @@ async fn inject_domain_ips(rules: &mut crate::windivert::capture::RuleSet, proxy
     }
     domains.sort();
     domains.dedup();
-    let resolved = crate::doh::resolve_all(proxy, &domains).await;
+    let resolved = crate::doh::resolve_all_detailed(proxy, &domains).await;
+    // Log DNS failures explicitly: an unresolved domain service silently
+    // falling back to exe/CIDR rules is exactly the kind of invisible
+    // DNS breakage that looks like "the tunnel does not work".
+    let unresolved: Vec<&str> = domains
+        .iter()
+        .map(|d| d.as_str())
+        .filter(|d| !resolved.contains_key(*d))
+        .collect();
+    if !unresolved.is_empty() {
+        logs::record(
+            LogLevel::Warn,
+            "dns",
+            format!(
+                "DoH through the tunnel failed for {} domain(s): {} — their traffic falls back to exe/CIDR rules",
+                unresolved.len(),
+                unresolved.join(", ")
+            ),
+        );
+    }
+    let mut pinned = 0usize;
     for (domain, ips) in &resolved {
-        for ip in ips {
-            if rules.domain_names.contains(domain) {
-                rules
-                    .domain_ips
-                    .insert(*ip, crate::windivert::capture::Action::Proxy);
-            }
-            if rules.shunt_domain_names.contains(domain) {
-                rules.shunt_domain_ips.insert(*ip);
+        // Per-domain route attribution (ipset-style): the answer IPs
+        // inherit THIS domain's route/node, so two domain services on
+        // different nodes coexist. Guarded by domain_names so shunt-only
+        // domains never become global proxy rules.
+        if rules.domain_names.contains(domain)
+            && !rules.insert_domain_ips_ttl(
+                domain,
+                ips.iter()
+                    .map(|r| (r.ip, std::time::Duration::from_secs(u64::from(r.ttl_secs)))),
+            )
+        {
+            logs::record(
+                LogLevel::Warn,
+                "dns",
+                format!("resolved {domain} but it has no domain route to pin IPs to"),
+            );
+        } else if rules.domain_names.contains(domain) {
+            pinned += ips.len();
+        }
+        if rules.shunt_domain_names.contains(domain) {
+            for record in ips {
+                rules.shunt_domain_ips.insert(record.ip);
             }
         }
+    }
+    if pinned > 0 {
+        logs::record(
+            LogLevel::Info,
+            "dns",
+            format!(
+                "pinned {pinned} IP(s) from {} resolved domain(s) to their per-domain routes",
+                resolved.len()
+            ),
+        );
     }
 }
 
@@ -595,7 +1066,12 @@ pub async fn check_updates() -> Result<UpdateInfo, String> {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn save_node(state: State<'_, AppState>, node: ProxyNode) -> Result<FullState, String> {
+pub async fn save_node(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    node: ProxyNode,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         match store.nodes.iter_mut().find(|n| n.id == node.id) {
@@ -610,11 +1086,19 @@ pub async fn save_node(state: State<'_, AppState>, node: ProxyNode) -> Result<Fu
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
+    // Editing a running/assigned node (or adding one that becomes needed)
+    // reconnects so the new config is what actually serves traffic.
+    let _ = maybe_reconnect(&app, &state, &before, false, "node change").await;
     full_state(&state).await
 }
 
 #[tauri::command]
-pub async fn delete_node(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
+pub async fn delete_node(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         store.nodes.retain(|n| n.id != id);
@@ -629,11 +1113,20 @@ pub async fn delete_node(state: State<'_, AppState>, id: String) -> Result<FullS
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
+    // A deleted active/assigned/running node must stop serving: reconnect
+    // without it (to the replacement active), or disconnect with a clear
+    // error when no node is left. Status payload carries the outcome.
+    let _ = maybe_reconnect(&app, &state, &before, false, "node deletion").await;
     full_state(&state).await
 }
 
 #[tauri::command]
-pub async fn set_active_node(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
+pub async fn set_active_node(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         if store.nodes.iter().any(|n| n.id == id) {
@@ -641,11 +1134,18 @@ pub async fn set_active_node(state: State<'_, AppState>, id: String) -> Result<F
         }
     }
     state.save_store().await.map_err(err)?;
+    // Switching the active node while connected restarts the tunnel on it.
+    let _ = maybe_reconnect(&app, &state, &before, false, "active node change").await;
     full_state(&state).await
 }
 
 #[tauri::command]
-pub async fn import_text(state: State<'_, AppState>, text: String) -> Result<ImportResult, String> {
+pub async fn import_text(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<ImportResult, String> {
+    let before = conn_snapshot(&state).await;
     let (mut nodes, skipped) = import::import_text(&text).map_err(err)?;
     for n in &mut nodes {
         n.is_custom = true;
@@ -653,6 +1153,9 @@ pub async fn import_text(state: State<'_, AppState>, text: String) -> Result<Imp
     let count = nodes.len();
     {
         let mut store = state.store.write().await;
+        let existing: std::collections::HashSet<String> =
+            store.nodes.iter().map(|n| n.id.clone()).collect();
+        uniquify_incoming(&existing, &mut nodes);
         store.nodes.extend(nodes.iter().cloned());
         if store.active_node_id.is_empty() && !store.nodes.is_empty() {
             store.active_node_id = store.nodes[0].id.clone();
@@ -665,16 +1168,27 @@ pub async fn import_text(state: State<'_, AppState>, text: String) -> Result<Imp
         "import",
         format!("imported {count} config(s)"),
     );
+    // New nodes are unassigned, so a live tunnel needs no restart; this
+    // only reconnects if the import somehow changed the active/needed set.
+    let mut warnings = vec![];
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "import").await {
+        warnings.push(e);
+    }
     Ok(ImportResult {
         nodes,
         subscription: None,
         skipped,
-        warnings: vec![],
+        warnings,
     })
 }
 
 #[tauri::command]
-pub async fn import_file(state: State<'_, AppState>, path: String) -> Result<ImportResult, String> {
+pub async fn import_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ImportResult, String> {
+    let before = conn_snapshot(&state).await;
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let lower = path.to_lowercase();
     // WireGuard .conf is a whole-file config.
@@ -686,6 +1200,9 @@ pub async fn import_file(state: State<'_, AppState>, path: String) -> Result<Imp
         node.is_custom = true;
         {
             let mut store = state.store.write().await;
+            let existing: std::collections::HashSet<String> =
+                store.nodes.iter().map(|n| n.id.clone()).collect();
+            uniquify_incoming(&existing, std::slice::from_mut(&mut node));
             store.nodes.push(node.clone());
             if store.active_node_id.is_empty() {
                 store.active_node_id = node.id.clone();
@@ -693,11 +1210,15 @@ pub async fn import_file(state: State<'_, AppState>, path: String) -> Result<Imp
             store.ensure_node_socks_ports();
         }
         state.save_store().await.map_err(err)?;
+        let mut warnings = vec![];
+        if let Err(e) = maybe_reconnect(&app, &state, &before, false, "import").await {
+            warnings.push(e);
+        }
         return Ok(ImportResult {
             nodes: vec![node],
             subscription: None,
             skipped: 0,
-            warnings: vec![],
+            warnings,
         });
     }
     let (mut nodes, skipped) = import::import_text(&text).map_err(err)?;
@@ -707,6 +1228,9 @@ pub async fn import_file(state: State<'_, AppState>, path: String) -> Result<Imp
     let count = nodes.len();
     {
         let mut store = state.store.write().await;
+        let existing: std::collections::HashSet<String> =
+            store.nodes.iter().map(|n| n.id.clone()).collect();
+        uniquify_incoming(&existing, &mut nodes);
         store.nodes.extend(nodes.iter().cloned());
         if store.active_node_id.is_empty() && !store.nodes.is_empty() {
             store.active_node_id = store.nodes[0].id.clone();
@@ -719,29 +1243,41 @@ pub async fn import_file(state: State<'_, AppState>, path: String) -> Result<Imp
         "import",
         format!("imported {count} config(s) from file"),
     );
+    let mut warnings = vec![];
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "import").await {
+        warnings.push(e);
+    }
     Ok(ImportResult {
         nodes,
         subscription: None,
         skipped,
-        warnings: vec![],
+        warnings,
     })
 }
 
 #[tauri::command]
 pub async fn add_subscription(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: String,
     name: Option<String>,
     user_agent: UserAgentKind,
     interval_hours: Option<u32>,
 ) -> Result<ImportResult, String> {
-    let (source, nodes, warnings) =
+    let before = conn_snapshot(&state).await;
+    let (source, mut nodes, mut warnings) =
         import::add_subscription(&url, name, user_agent, interval_hours.unwrap_or(24))
             .await
             .map_err(err)?;
     let count = nodes.len();
     {
         let mut store = state.store.write().await;
+        // Deterministic subscription ids can collide with a node already
+        // stored from another subscription/manual import of the same
+        // config: rename the newcomers, never duplicate an id.
+        let existing: std::collections::HashSet<String> =
+            store.nodes.iter().map(|n| n.id.clone()).collect();
+        uniquify_incoming(&existing, &mut nodes);
         store.subscriptions.push(source.clone());
         store.nodes.extend(nodes.iter().cloned());
         if store.active_node_id.is_empty() && !store.nodes.is_empty() {
@@ -755,6 +1291,9 @@ pub async fn add_subscription(
         "sub",
         format!("added subscription \"{}\" ({count} nodes)", source.name),
     );
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "subscription add").await {
+        warnings.push(e);
+    }
     Ok(ImportResult {
         nodes,
         subscription: Some(source),
@@ -765,9 +1304,11 @@ pub async fn add_subscription(
 
 #[tauri::command]
 pub async fn sync_subscription(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     sub_id: String,
 ) -> Result<ImportResult, String> {
+    let before = conn_snapshot(&state).await;
     let (url, ua, existing) = {
         let store = state.store.read().await;
         let sub = store
@@ -800,6 +1341,11 @@ pub async fn sync_subscription(
         for n in &mut merged {
             n.subscription_id = Some(sub_id.clone());
         }
+        // Merged ids are unique within the subscription; also keep them
+        // unique against every other stored node.
+        let other_ids: std::collections::HashSet<String> =
+            store.nodes.iter().map(|n| n.id.clone()).collect();
+        uniquify_incoming(&other_ids, &mut merged);
         store.nodes.extend(merged.iter().cloned());
         let node_count = store
             .nodes
@@ -839,19 +1385,27 @@ pub async fn sync_subscription(
             .cloned()
             .collect()
     };
+    // If the sync changed/removed a running, active or assigned node,
+    // reconnect so the old config stops serving; otherwise just refresh.
+    let mut warnings = outcome.warnings;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "subscription sync").await {
+        warnings.push(e);
+    }
     Ok(ImportResult {
         nodes,
         subscription: None,
         skipped: 0,
-        warnings: outcome.warnings,
+        warnings,
     })
 }
 
 #[tauri::command]
 pub async fn delete_subscription(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     sub_id: String,
 ) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         store.subscriptions.retain(|s| s.id != sub_id);
@@ -869,6 +1423,7 @@ pub async fn delete_subscription(
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
+    let _ = maybe_reconnect(&app, &state, &before, false, "subscription deletion").await;
     full_state(&state).await
 }
 
@@ -882,14 +1437,34 @@ pub async fn connect(
     state: State<'_, AppState>,
     node_id: Option<String>,
 ) -> Result<ConnStatusPayload, String> {
+    connect_inner(&app, &state, node_id).await
+}
+
+/// The one connect path — the command, tray, and every safe reconnect go
+/// through here, so the honest gate (Connecting until the end-to-end
+/// probe passes) applies identically to all of them.
+async fn connect_inner(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    node_id: Option<String>,
+) -> Result<ConnStatusPayload, String> {
     let mut tunnel = state.tunnel.lock().await;
 
     // Tear down any existing sessions first (main sing-box + external cores).
     if let Some(old) = tunnel.take() {
         stop_sessions(old.sessions).await;
     }
-    stop_wd_engine(&state).await;
+    stop_wd_engine(state).await;
     *state.upstream.write().await = Upstream::Direct;
+    // A previous SystemProxy session's registry values are restored before
+    // anything new is applied (reconnect may switch mode/port).
+    if let Err(e) = restore_system_proxy(state).await {
+        logs::record(
+            LogLevel::Warn,
+            "tunnel",
+            format!("could not restore previous system proxy: {e}"),
+        );
+    }
 
     // Resolve the active node, allocate stable per-node SOCKS ports for
     // every config, and snapshot everything the cores need.
@@ -925,33 +1500,58 @@ pub async fn connect(
     let active_id = node.id.clone();
     let ports = store_snapshot.node_socks_ports.clone();
 
-    *state.status.write().await = ConnStatusPayload {
-        status: ConnStatus::Connecting,
-        node_id: Some(node.id.clone()),
-        node_name: Some(node.name.clone()),
-        core: Some(format!("{:?}", node.core)),
-        ..Default::default()
-    };
+    {
+        let mut payload = ConnStatusPayload {
+            status: ConnStatus::Connecting,
+            node_id: Some(node.id.clone()),
+            node_name: Some(node.name.clone()),
+            core: Some(format!("{:?}", node.core)),
+            ..Default::default()
+        };
+        apply_dns_status(&mut payload, &settings);
+        *state.status.write().await = payload;
+    }
     logs::record(
         LogLevel::Info,
         "tunnel",
         format!(
-            "connecting — active {} ({}), starting {} config(s), each on its own SOCKS port",
+            "connecting — active {} ({}), starting {} needed config(s) of {} (active + app-assigned), each on its own SOCKS port",
             node.name,
             node.protocol,
+            store_snapshot.needed_node_ids(&node.id).len(),
             store_snapshot.nodes.len()
         ),
     );
 
-    ensure_proxy(&state).await?;
+    if let Err(e) = ensure_proxy(state).await {
+        *state.status.write().await = ConnStatusPayload {
+            status: ConnStatus::Error,
+            node_id: Some(node.id.clone()),
+            node_name: Some(node.name.clone()),
+            error: Some(e.clone()),
+            ..Default::default()
+        };
+        return Err(e);
+    }
     let started_at = crate::models::now_ms();
-    let rdir = resource_dir(&app);
+    let rdir = resource_dir(app);
 
+    // Only start nodes that are actually needed: the active node plus
+    // nodes app rules route through. Unassigned subscription configs stay
+    // off (they get started by a reconnect when assigned/activated).
+    let needed: std::collections::HashSet<String> = store_snapshot
+        .needed_node_ids(&active_id)
+        .into_iter()
+        .collect();
     // Classify: sing-box-family nodes share one process; Xray/PattN/Aether
     // each run as their own process on their assigned port.
     let mut singbox_nodes: Vec<(ProxyNode, u16)> = Vec::new();
     let mut external_nodes: Vec<(ProxyNode, u16)> = Vec::new();
-    for n in &store_snapshot.nodes {
+    for n in store_snapshot
+        .nodes
+        .iter()
+        .filter(|n| needed.contains(&n.id))
+    {
         let Some(&port) = ports.get(&n.id) else {
             continue;
         };
@@ -966,18 +1566,25 @@ pub async fn connect(
     let mut node_socks: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
     let mut failures: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
-    // External cores first, in parallel — sequential 20s waits per node
-    // would make connecting with several configs unusable. Individual
-    // failures are logged and excluded; only the active node's failure is
-    // fatal (checked below).
+    // External cores first, in parallel but capped: at most
+    // MAX_CONCURRENT_EXTERNAL_CORES start at once (each start can wait
+    // ~20s for its SOCKS port; spawning dozens of Xray/Aether processes
+    // simultaneously is a resource spike). Individual failures are
+    // recorded in `failures` (-> status.nodeErrors) and excluded; only
+    // the active node's failure is fatal (checked below).
+    const MAX_CONCURRENT_EXTERNAL_CORES: usize = 4;
     {
+        let semaphore =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EXTERNAL_CORES));
         let mut handles = Vec::new();
         for (n, port) in &external_nodes {
             let (n, port) = (n.clone(), *port);
             let settings = settings.clone();
             let data_dir = state.data_dir.clone();
             let rdir = rdir.clone();
+            let semaphore = semaphore.clone();
             handles.push(tokio::spawn(async move {
+                let _permit = semaphore.acquire_owned().await;
                 let r =
                     engine::start_external_node(&n, &settings, &data_dir, rdir.as_deref(), port)
                         .await;
@@ -1108,6 +1715,7 @@ pub async fn connect(
                         node_id: Some(node.id.clone()),
                         node_name: Some(node.name.clone()),
                         error: Some(msg.clone()),
+                        node_errors: failures.clone(),
                         ..Default::default()
                     };
                     return Err(msg);
@@ -1136,6 +1744,7 @@ pub async fn connect(
             node_id: Some(node.id.clone()),
             node_name: Some(node.name.clone()),
             error: Some(msg.clone()),
+            node_errors: failures.clone(),
             ..Default::default()
         };
         return Err(msg);
@@ -1155,15 +1764,8 @@ pub async fn connect(
     // fatal: the app's promise is enforcement, so a tunnel without it is an
     // error, not a silent downgrade.
     let exclude_pids: Vec<u32> = sessions.iter().filter_map(|s| s.pid()).collect();
-    if let Err(e) = maybe_start_wd_engine(
-        &app,
-        &state,
-        &settings,
-        &node_socks,
-        &active_id,
-        exclude_pids,
-    )
-    .await
+    if let Err(e) =
+        maybe_start_wd_engine(app, state, &settings, &node_socks, &active_id, exclude_pids).await
     {
         stop_sessions(sessions).await;
         *state.upstream.write().await = Upstream::Direct;
@@ -1173,6 +1775,7 @@ pub async fn connect(
             node_id: Some(node.id.clone()),
             node_name: Some(node.name.clone()),
             error: Some(msg.clone()),
+            node_errors: failures.clone(),
             ..Default::default()
         };
         logs::record(
@@ -1181,6 +1784,34 @@ pub async fn connect(
             format!("per-app engine failed: {msg}"),
         );
         return Err(msg);
+    }
+
+    // SystemProxy mode: actually set the Windows system proxy to the
+    // mixed proxy (restored on disconnect/gate failure/reconnect).
+    // Failure is fatal and honest, like the WinDivert engine above.
+    if tun_mode == TunMode::SystemProxy {
+        let host = if matches!(settings.local_host.as_str(), "0.0.0.0" | "::" | "[::]") {
+            "127.0.0.1".to_string()
+        } else {
+            settings.local_host.clone()
+        };
+        let server = format!("{host}:{}", settings.local_port);
+        if let Err(e) = apply_system_proxy(state, &server).await {
+            stop_sessions(sessions).await;
+            stop_wd_engine(state).await;
+            *state.upstream.write().await = Upstream::Direct;
+            let msg = format!("could not set Windows system proxy: {e}");
+            *state.status.write().await = ConnStatusPayload {
+                status: ConnStatus::Error,
+                node_id: Some(node.id.clone()),
+                node_name: Some(node.name.clone()),
+                error: Some(msg.clone()),
+                node_errors: failures.clone(),
+                ..Default::default()
+            };
+            logs::record(LogLevel::Error, "tunnel", msg.clone());
+            return Err(msg);
+        }
     }
 
     *tunnel = Some(crate::state::TunnelState {
@@ -1198,7 +1829,10 @@ pub async fn connect(
     // end-to-end through the active node's own SOCKS; the UI polls
     // get_status and shows Connecting, then Connected with the real
     // latency, or Error with the reason. Never a silent/fake Connected.
-    let status = ConnStatusPayload {
+    // Drop stale/filtered cached answers so apps re-resolve through the
+    // new DNS path (best-effort, logged).
+    flush_dns_cache("connect").await;
+    let mut status = ConnStatusPayload {
         status: ConnStatus::Connecting,
         node_id: Some(node.id.clone()),
         node_name: Some(node.name.clone()),
@@ -1211,7 +1845,10 @@ pub async fn connect(
         local_http: Some(settings.local_port),
         node_socks: node_socks.clone(),
         latency_ms: None,
+        node_errors: failures.clone(),
+        ..Default::default()
     };
+    apply_dns_status(&mut status, &settings);
     *state.status.write().await = status.clone();
     logs::record(
         LogLevel::Info,
@@ -1433,6 +2070,8 @@ async fn prune_dead_sessions(state: &State<'_, AppState>) {
         let mut st = state.status.write().await;
         for id in &dead {
             st.node_socks.remove(id);
+            st.node_errors
+                .insert(id.clone(), "core exited while connected".to_string());
         }
         drop(st);
         logs::record(
@@ -1463,28 +2102,62 @@ async fn gate_fail(state: &State<'_, AppState>, started_at: i64, msg: String) {
         stop_sessions(old.sessions).await;
     }
     drop(tunnel);
-    stop_wd_engine(&state).await;
+    stop_wd_engine(state).await;
     *state.upstream.write().await = Upstream::Direct;
+    if let Err(e) = restore_system_proxy(state).await {
+        logs::record(
+            LogLevel::Error,
+            "tunnel",
+            format!("could not restore system proxy: {e}"),
+        );
+    }
+    flush_dns_cache("connection failed").await;
+    let prev = state.status.read().await.clone();
     *state.status.write().await = ConnStatusPayload {
         status: ConnStatus::Error,
         error: Some(msg),
+        node_errors: prev.node_errors,
+        dns_mode: prev.dns_mode,
+        dns_remote: prev.dns_remote,
+        dns_direct: prev.dns_direct,
+        dns_path: prev.dns_path,
         ..Default::default()
     };
 }
 
-#[tauri::command]
-pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload, String> {
+/// Tear the tunnel down and restore the system proxy. Returns the
+/// restore error, if any (the tunnel is down either way).
+async fn disconnect_inner(state: &State<'_, AppState>) -> Option<String> {
     let mut tunnel = state.tunnel.lock().await;
     if let Some(old) = tunnel.take() {
         stop_sessions(old.sessions).await;
     }
     drop(tunnel);
-    stop_wd_engine(&state).await;
+    stop_wd_engine(state).await;
     *state.upstream.write().await = Upstream::Direct;
-    let status = ConnStatusPayload::default();
-    *state.status.write().await = status.clone();
+    let restore_err = restore_system_proxy(state).await.err();
+    if let Some(e) = &restore_err {
+        logs::record(
+            LogLevel::Error,
+            "tunnel",
+            format!("could not restore system proxy: {e}"),
+        );
+    }
+    flush_dns_cache("disconnect").await;
+    *state.status.write().await = ConnStatusPayload::default();
+    restore_err
+}
+
+#[tauri::command]
+pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload, String> {
+    let restore_err = disconnect_inner(&state).await;
     logs::record(LogLevel::Info, "tunnel", "disconnected");
-    Ok(status)
+    match restore_err {
+        Some(e) => Err(format!(
+            "disconnected, but restoring the Windows system proxy failed: {e}"
+        )),
+        None => Ok(ConnStatusPayload::default()),
+    }
 }
 
 #[tauri::command]
@@ -1556,6 +2229,7 @@ pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, S
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn set_app_rule(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     action: RoutingAction,
@@ -1567,6 +2241,7 @@ pub async fn set_app_rule(
     tcp_node_id: Option<String>,
     udp_node_id: Option<String>,
 ) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         // Start from the existing rule so byte counters and any field the
@@ -1600,16 +2275,22 @@ pub async fn set_app_rule(
         store.app_rules.insert(id, rule);
     }
     state.save_store().await.map_err(err)?;
-    refresh_engine_rules(&state).await;
+    // Assigning an app to a node that is not running starts it via a safe
+    // reconnect; in Wintun mode the rules are baked into the sing-box
+    // config, so any rule change reconnects. Otherwise hot-refresh.
+    let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
+    let _ = maybe_reconnect(&app, &state, &before, force, "app rule change").await;
     full_state(&state).await
 }
 
 #[tauri::command]
 pub async fn bulk_app_rule(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
     action: RoutingAction,
 ) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let catalog = state.catalog.read().await;
         let mut store = state.store.write().await;
@@ -1634,7 +2315,8 @@ pub async fn bulk_app_rule(
         }
     }
     state.save_store().await.map_err(err)?;
-    refresh_engine_rules(&state).await;
+    let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
+    let _ = maybe_reconnect(&app, &state, &before, force, "app rule change").await;
     full_state(&state).await
 }
 
@@ -1655,16 +2337,19 @@ pub async fn add_custom_app(
 
 #[tauri::command]
 pub async fn delete_custom_app(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         store.custom_services.retain(|a| a.id != id);
         store.app_rules.remove(&id);
     }
     state.save_store().await.map_err(err)?;
-    refresh_engine_rules(&state).await;
+    let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
+    let _ = maybe_reconnect(&app, &state, &before, force, "app removal").await;
     full_state(&state).await
 }
 
@@ -1708,25 +2393,37 @@ pub async fn toggle_favorite(state: State<'_, AppState>, id: String) -> Result<F
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn add_rule(state: State<'_, AppState>, rule: CustomRule) -> Result<FullState, String> {
+pub async fn add_rule(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    rule: CustomRule,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         store.custom_rules.retain(|r| r.id != rule.id);
         store.custom_rules.insert(0, rule);
     }
     state.save_store().await.map_err(err)?;
-    refresh_engine_rules(&state).await;
+    let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
+    let _ = maybe_reconnect(&app, &state, &before, force, "routing rule change").await;
     full_state(&state).await
 }
 
 #[tauri::command]
-pub async fn delete_rule(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
+pub async fn delete_rule(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         store.custom_rules.retain(|r| r.id != id);
     }
     state.save_store().await.map_err(err)?;
-    refresh_engine_rules(&state).await;
+    let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
+    let _ = maybe_reconnect(&app, &state, &before, force, "routing rule change").await;
     full_state(&state).await
 }
 
@@ -1736,14 +2433,13 @@ pub async fn delete_rule(state: State<'_, AppState>, id: String) -> Result<FullS
 
 #[tauri::command]
 pub async fn update_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     patch: serde_json::Value,
 ) -> Result<FullState, String> {
-    let (old_port, old_tun) = {
-        let s = state.store.read().await;
-        (s.settings.local_port, s.settings.tun_mode)
-    };
-    {
+    let before = conn_snapshot(&state).await;
+    let old = state.store.read().await.settings.clone();
+    let new = {
         let mut store = state.store.write().await;
         // Merge patch into settings via JSON round-trip.
         let mut val = serde_json::to_value(&store.settings).map_err(err)?;
@@ -1753,53 +2449,54 @@ pub async fn update_settings(
                 target.insert(k.clone(), v.clone());
             }
         }
-        store.settings = serde_json::from_value(val).map_err(err)?;
+        let merged: ProxySettings = serde_json::from_value(val).map_err(err)?;
+        // Validate BEFORE persisting: an invalid local_port / tun
+        // address / mtu is rejected and the store keeps the old settings.
+        merged.validate()?;
+        store.settings = merged.clone();
         // A local_port change can collide with assigned node SOCKS ports;
-        // repair assignments (running cores keep theirs until reconnect).
+        // repair assignments (the reconnect below restarts the cores).
         store.ensure_node_socks_ports();
-    }
-    state.save_store().await.map_err(err)?;
-    // Keep the engine in sync: listener port or tunnel mode changes need a
-    // full engine restart (next connect); everything else hot-swaps.
-    let (new_port, new_tun) = {
-        let s = state.store.read().await;
-        (s.settings.local_port, s.settings.tun_mode)
+        merged
     };
-    // The WinDivert session only exists on Windows; keep the condition
-    // compiling (and false) elsewhere.
-    #[cfg(windows)]
-    let engine_running = state.engine.lock().await.is_some();
-    #[cfg(not(windows))]
-    let engine_running = false;
-    if old_tun != TunMode::SystemProxy && (old_tun == TunMode::Windivert || engine_running) {
-        if new_tun == old_tun && new_port == old_port {
-            refresh_engine_rules(&state).await;
-        } else {
-            stop_wd_engine(&state).await;
-            logs::record(
-                LogLevel::Info,
-                "engine",
-                "settings changed — reconnect to (re)start the per-app engine",
-            );
+    state.save_store().await.map_err(err)?;
+
+    // Settings the running cores/listener baked in: changing any of these
+    // while connected forces a safe reconnect so it actually applies
+    // (previously local_port/tunMode changes silently did nothing until
+    // the user reconnected by hand, and the engine was just stopped).
+    let listener_changed = new.local_port != old.local_port
+        || new.local_host != old.local_host
+        || new.udp_quic_forward != old.udp_quic_forward;
+    let tunnel_changed = new.tun_mode != old.tun_mode
+        || new.tun_mtu != old.tun_mtu
+        || new.tun_address != old.tun_address;
+    // In Wintun mode routing/DNS choices are baked into the sing-box
+    // config; in WinDivert mode they hot-swap via refresh_engine_rules.
+    let wintun_baked_changed = (new.tun_mode == TunMode::Wintun || old.tun_mode == TunMode::Wintun)
+        && (new.routing_mode != old.routing_mode
+            || new.dns_mode != old.dns_mode
+            || new.remote_dns != old.remote_dns
+            || new.lan_bypass != old.lan_bypass
+            || new.ipv6_protection != old.ipv6_protection
+            || new.kill_switch != old.kill_switch
+            || new.strip_default_route_in_split != old.strip_default_route_in_split);
+    // DNS is first-class (PassWall2-style): any resolver change while
+    // connected reconnects so the new path is what actually resolves.
+    let dns_changed = new.dns_mode != old.dns_mode
+        || new.remote_dns != old.remote_dns
+        || new.direct_dns != old.direct_dns
+        || new.direct_dns_strategy != old.direct_dns_strategy;
+    let force = listener_changed || tunnel_changed || wintun_baked_changed || dns_changed;
+    if before.was_active {
+        let _ = maybe_reconnect(&app, &state, &before, force, "settings change").await;
+    } else {
+        // Disconnected: keep an already-running mixed proxy on the new
+        // listener settings; everything else applies at next connect.
+        if listener_changed {
+            restart_proxy_if_running(&state).await?;
         }
-    } else if new_tun == TunMode::Windivert {
-        logs::record(
-            LogLevel::Info,
-            "engine",
-            "per-app engine enabled — connect (or reconnect) to activate it",
-        );
-    } else if old_tun == TunMode::Wintun && new_tun != TunMode::Wintun {
-        logs::record(
-            LogLevel::Info,
-            "engine",
-            "TUN mode changed — reconnect to apply new tunnel settings",
-        );
-    } else if old_tun != TunMode::Wintun && new_tun == TunMode::Wintun {
-        logs::record(
-            LogLevel::Info,
-            "engine",
-            "Wintun TUN enabled — reconnect to activate virtual adapter",
-        );
+        refresh_engine_rules(&state).await;
     }
     full_state(&state).await
 }
@@ -1814,9 +2511,16 @@ pub async fn export_backup(state: State<'_, AppState>, path: String) -> Result<(
 }
 
 #[tauri::command]
-pub async fn import_backup(state: State<'_, AppState>, path: String) -> Result<FullState, String> {
+pub async fn import_backup(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     let text = std::fs::read_to_string(&path).map_err(err)?;
-    let store: Store = serde_json::from_str(&text).map_err(err)?;
+    let mut store: Store = serde_json::from_str(&text).map_err(err)?;
+    store.settings.validate()?;
+    store.ensure_unique_node_ids();
     {
         let mut cur = state.store.write().await;
         *cur = store;
@@ -1825,18 +2529,26 @@ pub async fn import_backup(state: State<'_, AppState>, path: String) -> Result<F
     }
     state.save_store().await.map_err(err)?;
     logs::record(LogLevel::Info, "backup", "imported backup");
-    refresh_engine_rules(&state).await;
+    // The whole store was replaced: reconnect on the imported state (or
+    // disconnect with a clear error if it has no node).
+    let _ = maybe_reconnect(&app, &state, &before, true, "backup import").await;
     full_state(&state).await
 }
 
 #[tauri::command]
-pub async fn reset_defaults(state: State<'_, AppState>) -> Result<FullState, String> {
+pub async fn reset_defaults(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FullState, String> {
+    let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
         *store = Store::default();
     }
     state.save_store().await.map_err(err)?;
-    refresh_engine_rules(&state).await;
+    // No nodes survive a reset: this disconnects with a clear error
+    // instead of leaving the old tunnel serving deleted configs.
+    let _ = maybe_reconnect(&app, &state, &before, true, "reset to defaults").await;
     full_state(&state).await
 }
 

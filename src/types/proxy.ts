@@ -202,7 +202,12 @@ export interface ProxySettings {
   autoResetListener: boolean;
 
   dnsMode: 'split-dns' | 'remote-dns' | 'direct-dns';
+  /** Remote DoH resolver queried through the tunnel. */
   remoteDns: string;
+  /** Direct resolver (IP/host) for non-tunnel names. */
+  directDns: string;
+  /** Transport for the direct resolver. */
+  directDnsStrategy: 'udp' | 'tcp' | 'tcp-udp';
   udpQuicForward: boolean;
   lanBypass: boolean;
   ipv6Protection: boolean;

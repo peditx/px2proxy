@@ -32,7 +32,11 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
         .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
         .user_agent(user_agent_for(ua))
         .build()?;
-    let resp = client.get(url).send().await.context("subscription fetch failed")?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .context("subscription fetch failed")?;
     let status = resp.status();
     if !status.is_success() {
         bail!("subscription HTTP {status}");
@@ -46,7 +50,11 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
     };
 
     // profile-title: may be `base64:<b64>` or plain (possibly urlencoded).
-    if let Some(v) = resp.headers().get("profile-title").and_then(|h| h.to_str().ok()) {
+    if let Some(v) = resp
+        .headers()
+        .get("profile-title")
+        .and_then(|h| h.to_str().ok())
+    {
         meta.title = Some(decode_title(v));
     }
     if meta.title.is_none() {
@@ -168,7 +176,7 @@ pub fn parse_body(body: &str) -> Result<(Vec<ProxyNode>, u32)> {
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(nodes) = parse_json_config(&v) {
-                return Ok((nodes, 0));
+                return Ok((dedupe_nodes(nodes), 0));
             }
         }
     }
@@ -178,7 +186,7 @@ pub fn parse_body(body: &str) -> Result<(Vec<ProxyNode>, u32)> {
         if decoded.contains("://") {
             let (nodes, skipped) = parse_many(&decoded)?;
             if !nodes.is_empty() {
-                return Ok((nodes, skipped));
+                return Ok((dedupe_nodes(nodes), skipped));
             }
         }
         // Maybe the decoded text is itself base64 of JSON.
@@ -186,7 +194,7 @@ pub fn parse_body(body: &str) -> Result<(Vec<ProxyNode>, u32)> {
             if decoded2.contains("://") || decoded2.starts_with('{') {
                 let (nodes, skipped) = parse_many(&decoded2)?;
                 if !nodes.is_empty() {
-                    return Ok((nodes, skipped));
+                    return Ok((dedupe_nodes(nodes), skipped));
                 }
             }
         }
@@ -197,7 +205,7 @@ pub fn parse_body(body: &str) -> Result<(Vec<ProxyNode>, u32)> {
     if nodes.is_empty() {
         bail!("no parsable configs found in subscription body");
     }
-    Ok((nodes, skipped))
+    Ok((dedupe_nodes(nodes), skipped))
 }
 
 /// Extract nodes from sing-box or xray JSON config.
@@ -231,7 +239,10 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
-    let port = ob.get("server_port").and_then(|p| p.as_u64()).unwrap_or(443) as u16;
+    let port = ob
+        .get("server_port")
+        .and_then(|p| p.as_u64())
+        .unwrap_or(443) as u16;
 
     let (proto_type, core, fields) = match protocol {
         "vless" => (
@@ -248,7 +259,10 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
                 uuid: ob.get("uuid").and_then(|u| u.as_str()).map(String::from),
-                alter_id: ob.get("alter_id").and_then(|a| a.as_u64()).map(|v| v as u32),
+                alter_id: ob
+                    .get("alter_id")
+                    .and_then(|a| a.as_u64())
+                    .map(|v| v as u32),
                 ..Default::default()
             },
         ),
@@ -256,7 +270,10 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Trojan,
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                password: ob.get("password").and_then(|p| p.as_str()).map(String::from),
+                password: ob
+                    .get("password")
+                    .and_then(|p| p.as_str())
+                    .map(String::from),
                 ..Default::default()
             },
         ),
@@ -265,7 +282,10 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
                 cipher: ob.get("method").and_then(|m| m.as_str()).map(String::from),
-                password: ob.get("password").and_then(|p| p.as_str()).map(String::from),
+                password: ob
+                    .get("password")
+                    .and_then(|p| p.as_str())
+                    .map(String::from),
                 ..Default::default()
             },
         ),
@@ -273,7 +293,10 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Hysteria2,
             CoreEngine::Hysteria2,
             crate::models::ManualProtocolFields {
-                password: ob.get("password").and_then(|p| p.as_str()).map(String::from),
+                password: ob
+                    .get("password")
+                    .and_then(|p| p.as_str())
+                    .map(String::from),
                 ..Default::default()
             },
         ),
@@ -281,7 +304,10 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::WireGuard,
             CoreEngine::Wireguard,
             crate::models::ManualProtocolFields {
-                private_key: ob.get("private_key").and_then(|p| p.as_str()).map(String::from),
+                private_key: ob
+                    .get("private_key")
+                    .and_then(|p| p.as_str())
+                    .map(String::from),
                 ..Default::default()
             },
         ),
@@ -293,8 +319,14 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             },
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                username: ob.get("username").and_then(|u| u.as_str()).map(String::from),
-                password: ob.get("password").and_then(|p| p.as_str()).map(String::from),
+                username: ob
+                    .get("username")
+                    .and_then(|u| u.as_str())
+                    .map(String::from),
+                password: ob
+                    .get("password")
+                    .and_then(|p| p.as_str())
+                    .map(String::from),
                 ..Default::default()
             },
         ),
@@ -325,14 +357,138 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
     })
 }
 
-/// Stable identity key for sync matching (survives remark edits).
+/// Full identity of a node for dedupe + sync matching. Includes EVERYTHING
+/// that changes how the core connects — the whole share link minus its
+/// `#remark`, the raw outbound JSON minus its `tag`, and all manual fields
+/// (transport, ws/xhttp host+path in obfs/obfs_password, SNI, Reality
+/// public key/short id, flow, …). The old key (protocol|host|port|uuid)
+/// collapsed distinct configs that share a server+uuid but differ in
+/// path/SNI/Reality; on sync they all matched the same old node and were
+/// assigned the SAME id. Display-only data (name, country, latency) is
+/// excluded so remark edits keep the identity.
 pub fn node_key(n: &ProxyNode) -> String {
-    let f = n.manual_fields.as_ref();
-    let id = f
-        .and_then(|f| f.uuid.as_deref().or(f.password.as_deref()))
-        .unwrap_or("");
+    let strip_fragment = |s: &str| s.split('#').next().unwrap_or(s).trim().to_string();
+    let uri = n.uri.as_deref().map(strip_fragment).unwrap_or_default();
+    let raw = match n.raw_config.as_deref() {
+        Some(r) => match serde_json::from_str::<serde_json::Value>(r) {
+            Ok(mut v) => {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("tag");
+                }
+                v.to_string()
+            }
+            Err(_) => r.trim().to_string(),
+        },
+        None => String::new(),
+    };
+    let fields = n.manual_fields.as_ref().map(|f| {
+        let mut f = f.clone();
+        if let Some(raw_link) = &f.raw {
+            f.raw = Some(strip_fragment(raw_link));
+        }
+        serde_json::to_string(&f).unwrap_or_default()
+    });
+    let aether = n
+        .aether
+        .as_ref()
+        .map(|a| serde_json::to_string(a).unwrap_or_default())
+        .unwrap_or_default();
     format!(
-        "{}|{}|{}|{}|{:?}",
-        n.protocol, n.host, n.port, id, n.core
+        "{}|{:?}|{}|{}|{}|{}|{}|{}",
+        n.protocol,
+        n.core,
+        n.host.to_ascii_lowercase(),
+        n.port,
+        uri,
+        raw,
+        fields.unwrap_or_default(),
+        aether
     )
+}
+
+/// Deterministic id for a subscription node: FNV-1a-128 of its full
+/// identity. Same config -> same id on every fetch/machine (so SOCKS port
+/// assignments and app assignments survive syncs); different path/SNI/
+/// Reality -> different id. (Not DefaultHasher: its keys are not stable
+/// across processes.)
+pub fn stable_node_id(n: &ProxyNode) -> String {
+    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
+    let prime: u128 = (1u128 << 88) + (1u128 << 8) + 0x3b;
+    for b in node_key(n).bytes() {
+        hash ^= b as u128;
+        hash = hash.wrapping_mul(prime);
+    }
+    format!("n-{hash:032x}")
+}
+
+/// Drop exact-duplicate configs (same full identity, remark aside) and give
+/// every survivor its stable id, suffixing `-2`, `-3`, … if an id is ever
+/// taken by a different config. Guarantees: no two returned nodes share
+/// an id, and re-fetching the same subscription yields the same ids.
+pub fn dedupe_nodes(nodes: Vec<ProxyNode>) -> Vec<ProxyNode> {
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for mut n in nodes {
+        if !seen_keys.insert(node_key(&n)) {
+            dropped += 1;
+            continue;
+        }
+        let base = stable_node_id(&n);
+        let mut id = base.clone();
+        let mut suffix = 2u32;
+        while !seen_ids.insert(id.clone()) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        n.id = id;
+        out.push(n);
+    }
+    if dropped > 0 {
+        log::warn!("subscription: dropped {dropped} duplicate config(s)");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vless(path: &str, sni: &str, remark: &str) -> String {
+        format!(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=ws&path={path}&sni={sni}&pbk=PUBKEY&sid=ab12#{remark}"
+        )
+    }
+
+    #[test]
+    fn same_server_uuid_different_path_or_sni_get_different_ids() {
+        // Regression: the old sync key collapsed these into one id.
+        let body = [
+            vless("%2Fa", "a.example.com", "One"),
+            vless("%2Fb", "a.example.com", "Two"),
+            vless("%2Fa", "b.example.com", "Three"),
+        ]
+        .join("\n");
+        let (nodes, _) = parse_body(&body).unwrap();
+        assert_eq!(nodes.len(), 3);
+        let ids: std::collections::HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn exact_duplicates_dedupe_and_ids_are_stable_across_fetches() {
+        let body = [
+            vless("%2Fa", "a.example.com", "One"),
+            vless("%2Fa", "a.example.com", "Same config, other remark"),
+        ]
+        .join("\n");
+        let (first, _) = parse_body(&body).unwrap();
+        let (second, _) = parse_body(&body).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, second[0].id);
+        // Remark-only change keeps identity (and therefore the id).
+        let (renamed, _) = parse_body(&vless("%2Fa", "a.example.com", "Renamed")).unwrap();
+        assert_eq!(renamed[0].id, first[0].id);
+    }
 }

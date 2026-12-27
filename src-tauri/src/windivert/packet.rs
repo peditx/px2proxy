@@ -109,18 +109,16 @@ pub fn attribute_l4(pkt: &[u8]) -> Option<L4Attribution> {
                         (pkt[off + 1] as usize + 2) * 4
                     }
                     _ => {
-                        let (src_port, dst_port) =
-                            if proto == PROTO_TCP || proto == PROTO_UDP {
-                                (
-                                    (off + 2 <= end)
-                                        .then(|| u16::from_be_bytes([pkt[off], pkt[off + 1]])),
-                                    (off + 4 <= end).then(|| {
-                                        u16::from_be_bytes([pkt[off + 2], pkt[off + 3]])
-                                    }),
-                                )
-                            } else {
-                                (None, None)
-                            };
+                        let (src_port, dst_port) = if proto == PROTO_TCP || proto == PROTO_UDP {
+                            (
+                                (off + 2 <= end)
+                                    .then(|| u16::from_be_bytes([pkt[off], pkt[off + 1]])),
+                                (off + 4 <= end)
+                                    .then(|| u16::from_be_bytes([pkt[off + 2], pkt[off + 3]])),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         return Some(L4Attribution {
                             proto,
                             src_port,
@@ -361,7 +359,7 @@ pub fn build_tcp_rst_v4(pkt: &[u8]) -> Option<Vec<u8>> {
     tcp[8..12].copy_from_slice(&ack.wrapping_add(payload).to_be_bytes());
     tcp[12] = 5 << 4;
     tcp[13] = 0x14; // RST | ACK
-    // Addresses, ports and checksums: as sent by the server to the program.
+                    // Addresses, ports and checksums: as sent by the server to the program.
     rewrite_tcp_v4(&mut out, info.dst, info.src)?;
     Some(out)
 }
@@ -407,6 +405,315 @@ pub fn is_local_scope(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// DNS wire format (for the capture layer's DNS hijack)
+// ---------------------------------------------------------------------------
+
+pub const DNS_TYPE_A: u16 = 1;
+pub const DNS_TYPE_AAAA: u16 = 28;
+
+/// The single question of a DNS query, lower-cased without a trailing dot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsQuestion {
+    pub qname: String,
+    pub qtype: u16,
+}
+
+/// One A/AAAA record from a DNS response's answer section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsAnswer {
+    /// Owner name (the CNAME target for records behind a CNAME chain).
+    pub name: String,
+    pub ip: IpAddr,
+    pub ttl: u32,
+}
+
+/// A parsed DNS response: its question plus every A/AAAA answer with TTL.
+/// Authority/additional records are not collected (glue must not pollute
+/// the caller's domain->IP map).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsResponse {
+    pub qname: String,
+    pub qtype: u16,
+    pub answers: Vec<DnsAnswer>,
+}
+
+/// Reads a possibly-compressed DNS name at `off`. Returns the lower-cased
+/// name (no trailing dot; empty for the root) and the offset just past the
+/// name *at its original location* (past the first pointer, if any).
+/// Pointer loops, oversized labels and non-hostname bytes yield None.
+fn read_dns_name(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
+    let mut name = String::new();
+    let mut next: Option<usize> = None;
+    let mut jumps = 0u8;
+    loop {
+        let len = *msg.get(off)? as usize;
+        if len == 0 {
+            return Some((name, next.unwrap_or(off + 1)));
+        }
+        if len & 0xc0 == 0xc0 {
+            let target = ((len & 0x3f) << 8) | *msg.get(off + 1)? as usize;
+            if next.is_none() {
+                next = Some(off + 2);
+            }
+            jumps += 1;
+            if jumps > 16 || target >= msg.len() {
+                return None;
+            }
+            off = target;
+            continue;
+        }
+        if len > 63 {
+            return None;
+        }
+        let label = msg.get(off + 1..off + 1 + len)?;
+        if !label
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'*'))
+        {
+            return None;
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        // Labels are validated ASCII above.
+        name.push_str(&std::str::from_utf8(label).ok()?.to_ascii_lowercase());
+        if name.len() > 253 {
+            return None;
+        }
+        off += 1 + len;
+    }
+}
+
+fn encode_dns_name(out: &mut Vec<u8>, name: &str) {
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+}
+
+fn dns_counts(msg: &[u8]) -> Option<[u16; 4]> {
+    if msg.len() < 12 {
+        return None;
+    }
+    Some([
+        u16::from_be_bytes([msg[4], msg[5]]),
+        u16::from_be_bytes([msg[6], msg[7]]),
+        u16::from_be_bytes([msg[8], msg[9]]),
+        u16::from_be_bytes([msg[10], msg[11]]),
+    ])
+}
+
+/// Parses the question of a DNS *query* (QR bit clear). None for responses,
+/// truncated packets and anything without a readable first question.
+pub fn parse_dns_question(msg: &[u8]) -> Option<DnsQuestion> {
+    let counts = dns_counts(msg)?;
+    if msg[2] & 0x80 != 0 || counts[0] == 0 {
+        return None;
+    }
+    let (qname, off) = read_dns_name(msg, 12)?;
+    let qtype = u16::from_be_bytes([*msg.get(off)?, *msg.get(off + 1)?]);
+    // qclass must be present too.
+    msg.get(off + 3)?;
+    Some(DnsQuestion { qname, qtype })
+}
+
+struct DnsRr<'a> {
+    name: String,
+    rtype: u16,
+    class: u16,
+    ttl: u32,
+    rdata: &'a [u8],
+    /// Offset of the rdata within the message (for expanding names in it).
+    rdata_off: usize,
+    next: usize,
+}
+
+fn read_dns_rr<'a>(msg: &'a [u8], off: usize) -> Option<DnsRr<'a>> {
+    let (name, off) = read_dns_name(msg, off)?;
+    let fixed = msg.get(off..off + 10)?;
+    let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
+    let rdata_off = off + 10;
+    let rdata = msg.get(rdata_off..rdata_off + rdlen)?;
+    Some(DnsRr {
+        name,
+        rtype: u16::from_be_bytes([fixed[0], fixed[1]]),
+        class: u16::from_be_bytes([fixed[2], fixed[3]]),
+        ttl: u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]),
+        rdata,
+        rdata_off,
+        next: rdata_off + rdlen,
+    })
+}
+
+/// Skips the question section, returning (first qname, first qtype, offset).
+fn skip_dns_questions(msg: &[u8], qd: u16) -> Option<(String, u16, usize)> {
+    let mut off = 12usize;
+    let mut first = (String::new(), 0u16);
+    for i in 0..qd {
+        let (qname, after) = read_dns_name(msg, off)?;
+        let qtype = u16::from_be_bytes([*msg.get(after)?, *msg.get(after + 1)?]);
+        msg.get(after + 3)?;
+        if i == 0 {
+            first = (qname, qtype);
+        }
+        off = after + 4;
+    }
+    Some((first.0, first.1, off))
+}
+
+/// Parses a DNS *response* (QR bit set): question plus A/AAAA answers.
+/// A malformed record anywhere in the answer section fails the whole
+/// parse; authority/additional sections are not inspected.
+pub fn parse_dns_response(msg: &[u8]) -> Option<DnsResponse> {
+    let counts = dns_counts(msg)?;
+    if msg[2] & 0x80 == 0 {
+        return None;
+    }
+    let (qname, qtype, mut off) = skip_dns_questions(msg, counts[0])?;
+    let mut answers = Vec::new();
+    for _ in 0..counts[1] {
+        let rr = read_dns_rr(msg, off)?;
+        off = rr.next;
+        let ip = match (rr.rtype, rr.rdata.len()) {
+            (DNS_TYPE_A, 4) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(rr.rdata).unwrap())),
+            (DNS_TYPE_AAAA, 16) => {
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(rr.rdata).unwrap()))
+            }
+            _ => continue,
+        };
+        answers.push(DnsAnswer {
+            name: rr.name,
+            ip,
+            ttl: rr.ttl,
+        });
+    }
+    Some(DnsResponse {
+        qname,
+        qtype,
+        answers,
+    })
+}
+
+/// Synthesizes an empty NOERROR answer to a query (NODATA): header +
+/// question, no records. Used to answer AAAA queries of programs whose
+/// IPv6 path is blocked/proxied, so they fall back to IPv4 at once
+/// instead of trying an IPv6 flow the engine must drop.
+pub fn empty_dns_response(query: &[u8]) -> Option<Vec<u8>> {
+    let q = parse_dns_question(query)?;
+    let counts = dns_counts(query)?;
+    if counts[0] != 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(query.len());
+    out.extend_from_slice(&query[0..2]); // id
+                                         // QR=1, opcode + RD copied, RA=1, rcode=NOERROR.
+    out.push(0x80 | (query[2] & 0x79));
+    out.push(0x80);
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    encode_dns_name(&mut out, &q.qname);
+    out.extend_from_slice(&q.qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // class IN
+    Some(out)
+}
+
+/// Removes every AAAA record from a DNS response (all sections), or — for
+/// an AAAA question — returns an empty NOERROR answer. Names are
+/// re-encoded uncompressed, so dropping records cannot dangle a
+/// compression pointer; record types whose rdata may contain compressed
+/// names we do not expand make the whole rewrite fail (None) instead of
+/// emitting a corrupt packet.
+pub fn strip_dns_aaaa(msg: &[u8]) -> Option<Vec<u8>> {
+    let counts = dns_counts(msg)?;
+    if msg[2] & 0x80 == 0 {
+        return None;
+    }
+    let (qname, qtype, mut off) = skip_dns_questions(msg, counts[0])?;
+    if qtype == DNS_TYPE_AAAA {
+        // Rebuild as NODATA from the response header + question.
+        let mut out = Vec::with_capacity(12 + qname.len() + 6);
+        out.extend_from_slice(&msg[0..4]);
+        out.extend_from_slice(&counts[0].to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        encode_dns_name(&mut out, &qname);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        return Some(out);
+    }
+    // Re-encode the question section verbatim (names expanded).
+    let mut body = Vec::with_capacity(msg.len());
+    {
+        let mut qoff = 12usize;
+        for _ in 0..counts[0] {
+            let (name, after) = read_dns_name(msg, qoff)?;
+            encode_dns_name(&mut body, &name);
+            body.extend_from_slice(msg.get(after..after + 4)?);
+            qoff = after + 4;
+        }
+    }
+    let mut kept = [0u16; 3];
+    for (section, count) in counts[1..].iter().enumerate() {
+        for _ in 0..*count {
+            let rr = read_dns_rr(msg, off)?;
+            off = rr.next;
+            if rr.rtype == DNS_TYPE_AAAA {
+                continue;
+            }
+            // Rdata name expansion for the types that carry one compressed
+            // name (CNAME/NS/PTR), or a fixed prefix + name (MX/SRV), or
+            // two names + counters (SOA). Other types are copied raw only
+            // when their rdata cannot contain compression pointers.
+            let mut rdata = Vec::with_capacity(rr.rdata.len());
+            match rr.rtype {
+                2 | 5 | 12 => {
+                    let (name, _) = read_dns_name(msg, rr.rdata_off)?;
+                    encode_dns_name(&mut rdata, &name);
+                }
+                15 => {
+                    rdata.extend_from_slice(rr.rdata.get(..2)?);
+                    let (name, _) = read_dns_name(msg, rr.rdata_off + 2)?;
+                    encode_dns_name(&mut rdata, &name);
+                }
+                33 => {
+                    rdata.extend_from_slice(rr.rdata.get(..6)?);
+                    let (name, _) = read_dns_name(msg, rr.rdata_off + 6)?;
+                    encode_dns_name(&mut rdata, &name);
+                }
+                6 => {
+                    let (mname, after) = read_dns_name(msg, rr.rdata_off)?;
+                    let (rname, after) = read_dns_name(msg, after)?;
+                    encode_dns_name(&mut rdata, &mname);
+                    encode_dns_name(&mut rdata, &rname);
+                    rdata.extend_from_slice(msg.get(after..rr.next)?);
+                }
+                // A, TXT, OPT (EDNS), HTTPS/SVCB, DS, DNSKEY, RRSIG, NSEC:
+                // rdata names, where present, are uncompressed by RFC.
+                1 | 16 | 41 | 43 | 46 | 47 | 48 | 64 | 65 => {
+                    rdata.extend_from_slice(rr.rdata);
+                }
+                _ => return None,
+            }
+            encode_dns_name(&mut body, &rr.name);
+            body.extend_from_slice(&rr.rtype.to_be_bytes());
+            body.extend_from_slice(&rr.class.to_be_bytes());
+            body.extend_from_slice(&rr.ttl.to_be_bytes());
+            body.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            body.extend_from_slice(&rdata);
+            kept[section] += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(12 + body.len());
+    out.extend_from_slice(&msg[0..4]);
+    out.extend_from_slice(&counts[0].to_be_bytes());
+    for k in kept {
+        out.extend_from_slice(&k.to_be_bytes());
+    }
+    out.extend_from_slice(&body);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -458,15 +765,13 @@ mod tests {
         .unwrap();
         out[6] |= 0x20; // more fragments
         assert!(parse_udp(&out).is_none());
-        assert!(
-            build_udp(
-                "1.2.3.4:1".parse().unwrap(),
-                "[::1]:2".parse().unwrap(),
-                b"x",
-                &mut out,
-            )
-            .is_none()
-        );
+        assert!(build_udp(
+            "1.2.3.4:1".parse().unwrap(),
+            "[::1]:2".parse().unwrap(),
+            b"x",
+            &mut out,
+        )
+        .is_none());
         assert!(parse_udp(&[0x45, 0, 0]).is_none());
         assert!(parse_udp(&[]).is_none());
     }
@@ -511,8 +816,8 @@ mod tests {
             0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, TCP, 0, 0, 10, 0, 0, 2, 93, 184, 216, 34,
         ];
         pkt.extend_from_slice(&[
-            0xc3, 0x50, 0x01, 0xbb, 0, 0, 0x03, 0xe8, 0, 0, 0x13, 0x88, 0x50, 0x18, 0xff, 0xff,
-            0, 0, 0, 0,
+            0xc3, 0x50, 0x01, 0xbb, 0, 0, 0x03, 0xe8, 0, 0, 0x13, 0x88, 0x50, 0x18, 0xff, 0xff, 0,
+            0, 0, 0,
         ]);
         pkt.extend_from_slice(b"abc");
         let len = pkt.len() as u16;
@@ -523,8 +828,16 @@ mod tests {
         assert_eq!(info.src, "93.184.216.34:443".parse().unwrap());
         assert_eq!(info.dst, "10.0.0.2:50000".parse().unwrap());
         assert!(info.rst && info.ack && !info.syn);
-        assert_eq!(&rst[24..28], &5000u32.to_be_bytes(), "seq = what the program acked");
-        assert_eq!(&rst[28..32], &1003u32.to_be_bytes(), "ack = its seq + payload");
+        assert_eq!(
+            &rst[24..28],
+            &5000u32.to_be_bytes(),
+            "seq = what the program acked"
+        );
+        assert_eq!(
+            &rst[28..32],
+            &1003u32.to_be_bytes(),
+            "ack = its seq + payload"
+        );
         assert_eq!(fold(sum(&rst[..20], 0)), 0, "IP checksum");
         let pseudo = sum(&rst[16..20], sum(&rst[12..16], 0)) + TCP as u32 + 20;
         assert_eq!(fold(sum(&rst[20..], pseudo)), 0, "TCP checksum");
@@ -534,8 +847,8 @@ mod tests {
     fn attribute_v6_tcp_ext_headers_and_fragments() {
         // Plain IPv6 TCP: source port readable.
         let mut pkt = vec![0x60, 0, 0, 0, 0, 20, TCP, 64];
-        pkt.extend_from_slice(&[0x20, 0x01, 0xdb, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        pkt.extend_from_slice(&[0x20, 0x01, 0xdb, 0x8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        pkt.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         pkt.extend_from_slice(&50000u16.to_be_bytes());
         pkt.extend_from_slice(&[0u8; 18]);
         let a = attribute_l4(&pkt).unwrap();
@@ -580,7 +893,10 @@ mod tests {
         out[6] = 0x20;
         out[7] = 0;
         let a = attribute_l4(&out).unwrap();
-        assert_eq!((a.proto, a.src_port, a.fragmented), (PROTO_UDP, Some(50000), true));
+        assert_eq!(
+            (a.proto, a.src_port, a.fragmented),
+            (PROTO_UDP, Some(50000), true)
+        );
         // Non-first fragment: unattributable by port.
         out[6] = 0x20;
         out[7] = 1;
@@ -607,5 +923,136 @@ mod tests {
         for ip in ["8.8.8.8", "2001:4860::8888"] {
             assert!(!is_local_scope(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    fn dns_query(qname: &str, qtype: u16) -> Vec<u8> {
+        let mut out = vec![0x12, 0x34, 0x01, 0x00];
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        encode_dns_name(&mut out, qname);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out
+    }
+
+    /// Response: www.example.com --CNAME(ttl 300)--> cdn.example.net,
+    /// A ttl 60 + AAAA ttl 120 on the target, plus an EDNS OPT additional.
+    fn dns_response(qtype: u16) -> Vec<u8> {
+        let mut out = vec![0x12, 0x34, 0x81, 0x80];
+        out.extend_from_slice(&1u16.to_be_bytes()); // qd
+        out.extend_from_slice(&3u16.to_be_bytes()); // an
+        out.extend_from_slice(&0u16.to_be_bytes()); // ns
+        out.extend_from_slice(&1u16.to_be_bytes()); // ar
+        encode_dns_name(&mut out, "www.example.com");
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        // CNAME: owner = pointer to question, target as labels.
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&5u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&300u32.to_be_bytes());
+        let mut target = Vec::new();
+        encode_dns_name(&mut target, "cdn.example.net");
+        out.extend_from_slice(&(target.len() as u16).to_be_bytes());
+        out.extend_from_slice(&target);
+        // A + AAAA on the target name (labels again, no pointer).
+        for (rtype, ttl, rdata) in [
+            (DNS_TYPE_A, 60u32, vec![93, 184, 216, 34]),
+            (
+                DNS_TYPE_AAAA,
+                120u32,
+                "2606:2800:220:1:248:1893:25c8:1946"
+                    .parse::<Ipv6Addr>()
+                    .unwrap()
+                    .octets()
+                    .to_vec(),
+            ),
+        ] {
+            encode_dns_name(&mut out, "cdn.example.net");
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+        // EDNS OPT: root name, type 41, udp size 1232, no options.
+        out.push(0);
+        out.extend_from_slice(&41u16.to_be_bytes());
+        out.extend_from_slice(&1232u16.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn dns_question_and_response_parse() {
+        let q = parse_dns_question(&dns_query("WWW.Example.COM", DNS_TYPE_AAAA)).unwrap();
+        assert_eq!(q.qname, "www.example.com");
+        assert_eq!(q.qtype, DNS_TYPE_AAAA);
+        // A response is not a query and vice versa.
+        assert!(parse_dns_question(&dns_response(DNS_TYPE_A)).is_none());
+        assert!(parse_dns_response(&dns_query("example.com", DNS_TYPE_A)).is_none());
+
+        let r = parse_dns_response(&dns_response(DNS_TYPE_A)).unwrap();
+        assert_eq!(r.qname, "www.example.com");
+        assert_eq!(r.qtype, DNS_TYPE_A);
+        assert_eq!(
+            r.answers,
+            vec![
+                DnsAnswer {
+                    name: "cdn.example.net".into(),
+                    ip: "93.184.216.34".parse().unwrap(),
+                    ttl: 60,
+                },
+                DnsAnswer {
+                    name: "cdn.example.net".into(),
+                    ip: "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap(),
+                    ttl: 120,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_strip_aaaa_and_empty_answer() {
+        // A question: AAAA record dropped, A + CNAME + OPT kept, counts fixed.
+        let stripped = strip_dns_aaaa(&dns_response(DNS_TYPE_A)).unwrap();
+        assert_eq!(dns_counts(&stripped), Some([1, 2, 0, 1]));
+        let r = parse_dns_response(&stripped).unwrap();
+        assert_eq!(r.answers.len(), 1);
+        assert_eq!(r.answers[0].ip, "93.184.216.34".parse::<IpAddr>().unwrap());
+        assert_eq!(r.answers[0].ttl, 60);
+
+        // AAAA question: empty NOERROR (NODATA), question preserved.
+        let stripped = strip_dns_aaaa(&dns_response(DNS_TYPE_AAAA)).unwrap();
+        assert_eq!(dns_counts(&stripped), Some([1, 0, 0, 0]));
+        assert!(parse_dns_response(&stripped).unwrap().answers.is_empty());
+
+        // Synthesized empty answer to a raw query.
+        let empty = empty_dns_response(&dns_query("example.com", DNS_TYPE_AAAA)).unwrap();
+        assert_eq!(empty[0..2], [0x12, 0x34]);
+        assert_eq!(dns_counts(&empty), Some([1, 0, 0, 0]));
+        let r = parse_dns_response(&empty).unwrap();
+        assert_eq!((r.qname.as_str(), r.qtype), ("example.com", DNS_TYPE_AAAA));
+    }
+
+    #[test]
+    fn dns_parser_rejects_garbage() {
+        assert!(parse_dns_question(&[]).is_none());
+        assert!(parse_dns_question(&[0x12, 0x34, 0x01]).is_none());
+        assert!(parse_dns_response(&dns_response(DNS_TYPE_A)[..20]).is_none());
+        // Compression pointer loop: question name points at itself.
+        let mut pkt = vec![
+            0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1,
+        ];
+        assert!(parse_dns_response(&pkt).is_none());
+        // Pointer past the end of the packet.
+        pkt[13] = 0xff;
+        assert!(parse_dns_response(&pkt).is_none());
+        // Oversized label.
+        let mut q = dns_query("example.com", DNS_TYPE_A);
+        q[12] = 64;
+        assert!(parse_dns_question(&q).is_none());
+        assert!(strip_dns_aaaa(&dns_query("example.com", DNS_TYPE_A)).is_none());
     }
 }

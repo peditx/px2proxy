@@ -72,23 +72,53 @@ pub async fn sync_subscription(
     let (body, meta) = subscription::fetch(url, ua).await?;
     let (fresh, skipped) = subscription::parse_body(&body)?;
 
-    let old_by_key: HashMap<String, ProxyNode> = existing
-        .iter()
-        .cloned()
-        .map(|n| (subscription::node_key(&n), n))
-        .collect();
+    // Group existing nodes by FULL identity (see subscription::node_key).
+    // A queue per key: pre-fix stores may hold several nodes that the old
+    // coarse key collapsed onto one id — each fresh node may claim at most
+    // one old node, and an old id may be reused at most once, so merged
+    // ids are always unique.
+    let mut old_by_key: HashMap<String, std::collections::VecDeque<ProxyNode>> = HashMap::new();
+    for n in existing {
+        old_by_key
+            .entry(subscription::node_key(n))
+            .or_default()
+            .push_back(n.clone());
+    }
 
     let mut merged = Vec::new();
-    let mut seen_keys = HashSet::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut claimed_old: HashSet<usize> = HashSet::new();
     for mut n in fresh {
         let k = subscription::node_key(&n);
-        seen_keys.insert(k.clone());
-        if let Some(old) = old_by_key.get(&k) {
+        let mut id_claimed = false;
+        if let Some(old) = old_by_key.get_mut(&k).and_then(|q| q.pop_front()) {
             // Keep the stable id + measured latency; refresh the rest.
-            n.id = old.id.clone();
+            // (Fresh nodes already carry a deterministic id; the old id
+            // wins so SOCKS ports / app assignments survive the sync.)
+            if used_ids.insert(old.id.clone()) {
+                n.id = old.id.clone();
+                id_claimed = true;
+            }
             n.latency_ms = old.latency_ms;
             n.loss_percent = old.loss_percent;
             n.gaming_ready = old.gaming_ready;
+            if let Some(pos) = existing.iter().position(|e| e.id == old.id) {
+                claimed_old.insert(pos);
+            }
+        }
+        // Guarantee uniqueness even against a claimed old id colliding
+        // with another node's deterministic id.
+        if !id_claimed && !used_ids.insert(n.id.clone()) {
+            let base = n.id.clone();
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{base}-{suffix}");
+                if used_ids.insert(candidate.clone()) {
+                    n.id = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
         }
         n.subscription_id = existing.first().and_then(|e| e.subscription_id.clone());
         if n.name.trim().is_empty() {
@@ -97,9 +127,11 @@ pub async fn sync_subscription(
         merged.push(n);
     }
 
-    let removed_ids: Vec<String> = old_by_key
+    let merged_ids: HashSet<&str> = merged.iter().map(|n| n.id.as_str()).collect();
+    let removed_ids: Vec<String> = existing
         .iter()
-        .filter(|(k, _)| !seen_keys.contains(*k))
+        .enumerate()
+        .filter(|(i, n)| !claimed_old.contains(i) && !merged_ids.contains(n.id.as_str()))
         .map(|(_, n)| n.id.clone())
         .collect();
 

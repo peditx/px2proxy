@@ -4,8 +4,8 @@
 //! hysteria://, socks5://, socks://, http(s)://, wireguard:// (base64 INI),
 //! and raw WireGuard INI text detection.
 use crate::models::{
-    CoreEngine, ImportSource, ManualProtocolFields, ProtocolType, ProxyNode, Region,
-    TransportKind, TlsKind,
+    CoreEngine, ImportSource, ManualProtocolFields, ProtocolType, ProxyNode, Region, TlsKind,
+    TransportKind,
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -54,10 +54,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(byte) = u8::from_str_radix(
-                std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""),
-                16,
-            ) {
+            if let Ok(byte) =
+                u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(byte);
                 i += 3;
                 continue;
@@ -107,9 +106,15 @@ fn region_from_country(country: &str) -> Region {
         "de" | "fr" | "gb" | "nl" | "pl" | "se" | "it" | "es" | "tr" | "ru" | "ua" | "cz"
     ) {
         Region::Europe
-    } else if matches!(c.as_str(), "ae" | "ir" | "qa" | "om" | "kw" | "bh" | "jo" | "iq" | "il" | "sa") {
+    } else if matches!(
+        c.as_str(),
+        "ae" | "ir" | "qa" | "om" | "kw" | "bh" | "jo" | "iq" | "il" | "sa"
+    ) {
         Region::MiddleEast
-    } else if matches!(c.as_str(), "cn" | "jp" | "kr" | "sg" | "in" | "hk" | "tw" | "th" | "my") {
+    } else if matches!(
+        c.as_str(),
+        "cn" | "jp" | "kr" | "sg" | "in" | "hk" | "tw" | "th" | "my"
+    ) {
         Region::Asia
     } else if matches!(c.as_str(), "us" | "ca" | "br" | "mx") {
         Region::NorthAmerica
@@ -340,9 +345,15 @@ fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
             _ => Some(TransportKind::Tcp),
         },
         tls: Some(TlsKind::Tls),
-        sni: q.get("sni").or_else(|| q.get("peer")).or_else(|| q.get("sni")).cloned(),
+        sni: q
+            .get("sni")
+            .or_else(|| q.get("peer"))
+            .or_else(|| q.get("sni"))
+            .cloned(),
         fingerprint: q.get("fp").cloned(),
-        allow_insecure: q.get("allowInsecure").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        allow_insecure: q
+            .get("allowInsecure")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         ..Default::default()
     };
     if network.as_deref() == Some("ws") || network.as_deref() == Some("xhttp") {
@@ -370,7 +381,12 @@ fn parse_ss(base: &str, name: &str) -> Result<ProxyNode> {
     let (method, password, host, port) = if let Some((b64part, hostport)) = rest.split_once('@') {
         let decoded = b64_decode(b64part).unwrap_or_else(|| b64part.to_string());
         let (m, p) = decoded.split_once(':').unwrap_or((decoded.as_str(), ""));
-        let (h, pt) = hostport.split(['/', '?']).next().unwrap_or(hostport).rsplit_once(':').unwrap_or((hostport, "8388"));
+        let (h, pt) = hostport
+            .split(['/', '?'])
+            .next()
+            .unwrap_or(hostport)
+            .rsplit_once(':')
+            .unwrap_or((hostport, "8388"));
         (
             m.to_string(),
             p.to_string(),
@@ -416,11 +432,19 @@ fn parse_hysteria2(base: &str, name: &str) -> Result<ProxyNode> {
     let f = ManualProtocolFields {
         password: Some(auth.to_string()).filter(|s| !s.is_empty()),
         sni: q.get("sni").cloned(),
-        allow_insecure: q.get("insecure").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        allow_insecure: q
+            .get("insecure")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         obfs: q.get("obfs").cloned(),
         obfs_password: q.get("obfs-password").cloned(),
-        up_mbps: q.get("up").or_else(|| q.get("upmbps")).and_then(|v| v.parse().ok()),
-        down_mbps: q.get("down").or_else(|| q.get("downmbps")).and_then(|v| v.parse().ok()),
+        up_mbps: q
+            .get("up")
+            .or_else(|| q.get("upmbps"))
+            .and_then(|v| v.parse().ok()),
+        down_mbps: q
+            .get("down")
+            .or_else(|| q.get("downmbps"))
+            .and_then(|v| v.parse().ok()),
         ..Default::default()
     };
     Ok(make_node(
@@ -445,15 +469,23 @@ fn parse_hysteria1(base: &str, name: &str) -> Result<ProxyNode> {
         sni: q.get("peer").cloned(),
         obfs: q.get("obfs").cloned(),
         obfs_password: q.get("obfs-password").cloned(),
-        up_mbps: q.get("up_mbps").or_else(|| q.get("up")).and_then(|v| v.parse().ok()),
-        down_mbps: q.get("down_mbps").or_else(|| q.get("down")).and_then(|v| v.parse().ok()),
+        up_mbps: q
+            .get("up_mbps")
+            .or_else(|| q.get("up"))
+            .and_then(|v| v.parse().ok()),
+        down_mbps: q
+            .get("down_mbps")
+            .or_else(|| q.get("down"))
+            .and_then(|v| v.parse().ok()),
         ..Default::default()
     };
     Ok(make_node(
         name.to_string(),
         ProtocolType::Hysteria2,
         CoreEngine::Hysteria2,
-        host.trim_start_matches('[').trim_end_matches(']').to_string(),
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
         port.parse().unwrap_or(443),
         f,
         Some(base.to_string()),
@@ -524,7 +556,9 @@ fn parse_wireguard_ini(ini: &str, name: &str) -> Result<ProxyNode> {
         }
     }
     let endpoint = endpoint.context("wireguard config has no [Peer] Endpoint")?;
-    let (host, port) = endpoint.rsplit_once(':').unwrap_or((endpoint.as_str(), "51820"));
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .unwrap_or((endpoint.as_str(), "51820"));
     let f = ManualProtocolFields {
         private_key,
         public_key,
@@ -541,7 +575,9 @@ fn parse_wireguard_ini(ini: &str, name: &str) -> Result<ProxyNode> {
         },
         ProtocolType::WireGuard,
         CoreEngine::Wireguard,
-        host.trim_start_matches('[').trim_end_matches(']').to_string(),
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string(),
         port.parse().unwrap_or(51820),
         f,
         None,

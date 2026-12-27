@@ -74,6 +74,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [cores, setCores] = useState<Array<{ engine: string; bin: string; installed: boolean; path: string | null }>>([]);
   const [installing, setInstalling] = useState<string | null>(null);
   const [coreMsg, setCoreMsg] = useState('');
+  // Text/number settings commit on blur/Enter, not per keystroke: the
+  // backend validates them (and reconnects if connected), so intermediate
+  // values like "2" while typing "2080" must never be sent.
+  const [localHostText, setLocalHostText] = useState(settings.localHost);
+  const [localPortText, setLocalPortText] = useState(String(settings.localPort));
+  const [tunAddressText, setTunAddressText] = useState(settings.tunAddress);
+  useEffect(() => setLocalHostText(settings.localHost), [settings.localHost]);
+  useEffect(() => setLocalPortText(String(settings.localPort)), [settings.localPort]);
+  useEffect(() => setTunAddressText(settings.tunAddress), [settings.tunAddress]);
+  const [remoteDnsText, setRemoteDnsText] = useState(settings.remoteDns);
+  const [directDnsText, setDirectDnsText] = useState(settings.directDns);
+  useEffect(() => setRemoteDnsText(settings.remoteDns), [settings.remoteDns]);
+  useEffect(() => setDirectDnsText(settings.directDns), [settings.directDns]);
+  const commitOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') e.currentTarget.blur();
+  };
 
   const refreshCores = () => {
     void api.coreStatus().then(setCores).catch(() => undefined);
@@ -183,8 +199,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="text"
                 dir="ltr"
-                value={settings.localHost}
-                onChange={(e) => onUpdateSettings({ localHost: e.target.value })}
+                value={localHostText}
+                onChange={(e) => setLocalHostText(e.target.value)}
+                onBlur={() => {
+                  if (localHostText !== settings.localHost)
+                    onUpdateSettings({ localHost: localHostText.trim() });
+                }}
+                onKeyDown={commitOnEnter}
                 className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-2.5 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
               />
             </div>
@@ -195,10 +216,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 dir="ltr"
                 min={1024}
                 max={65535}
-                value={settings.localPort}
-                onChange={(e) =>
-                  onUpdateSettings({ localPort: Number(e.target.value) || 2080 })
-                }
+                value={localPortText}
+                onChange={(e) => setLocalPortText(e.target.value)}
+                onBlur={() => {
+                  const port = Number(localPortText);
+                  if (port !== settings.localPort) onUpdateSettings({ localPort: port });
+                }}
+                onKeyDown={commitOnEnter}
                 className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-2.5 font-mono text-xs tnum text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
               />
             </div>
@@ -207,8 +231,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="text"
                 dir="ltr"
-                value={settings.tunAddress}
-                onChange={(e) => onUpdateSettings({ tunAddress: e.target.value })}
+                value={tunAddressText}
+                onChange={(e) => setTunAddressText(e.target.value)}
+                onBlur={() => {
+                  if (tunAddressText !== settings.tunAddress)
+                    onUpdateSettings({ tunAddress: tunAddressText.trim() });
+                }}
+                onKeyDown={commitOnEnter}
                 className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-2.5 font-mono text-xs tnum text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
               />
             </div>
@@ -225,6 +254,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </select>
             </div>
           </div>
+          {settings.tunMode === 'system-proxy' && (
+            <p className="text-[11px] leading-relaxed text-[#9BA6B6]">
+              {t.settings.systemProxyHint}
+            </p>
+          )}
           <ToggleRow
             title={t.settings.autoReset}
             desc={t.settings.autoResetDesc}
@@ -299,12 +333,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <input
                 type="text"
                 dir="ltr"
-                value={settings.remoteDns}
-                onChange={(e) => onUpdateSettings({ remoteDns: e.target.value })}
+                value={remoteDnsText}
+                onChange={(e) => setRemoteDnsText(e.target.value)}
+                onBlur={() => {
+                  if (remoteDnsText !== settings.remoteDns)
+                    onUpdateSettings({ remoteDns: remoteDnsText.trim() });
+                }}
+                onKeyDown={commitOnEnter}
                 className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-2.5 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
               />
             </div>
+            <div>
+              <label className="block text-[11px] text-[#9BA6B6]">{t.settings.directDns}</label>
+              <input
+                type="text"
+                dir="ltr"
+                value={directDnsText}
+                onChange={(e) => setDirectDnsText(e.target.value)}
+                onBlur={() => {
+                  if (directDnsText !== settings.directDns)
+                    onUpdateSettings({ directDns: directDnsText.trim() });
+                }}
+                onKeyDown={commitOnEnter}
+                className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-2.5 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#9BA6B6]">
+                {t.settings.directDnsStrategy}
+              </label>
+              <select
+                value={settings.directDnsStrategy}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    directDnsStrategy: e.target.value as ProxySettings['directDnsStrategy'],
+                  })
+                }
+                className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-2.5 font-mono text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
+              >
+                <option value="tcp-udp">TCP + UDP</option>
+                <option value="udp">UDP</option>
+                <option value="tcp">TCP</option>
+              </select>
+            </div>
           </div>
+          <p className="mb-3 text-[11px] leading-relaxed text-[#9BA6B6]">{t.settings.dnsHint}</p>
 
           <ToggleRow
             title={t.settings.udpQuic}

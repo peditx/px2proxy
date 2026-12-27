@@ -56,7 +56,9 @@ const DEFAULT_SETTINGS: ProxySettings = {
   routingMode: 'split',
   autoResetListener: true,
   dnsMode: 'split-dns',
-  remoteDns: 'https://1.1.1.1/dns-query',
+  remoteDns: 'https://8.8.8.8/dns-query',
+  directDns: '1.1.1.1',
+  directDnsStrategy: 'tcp-udp',
   udpQuicForward: true,
   lanBypass: true,
   ipv6Protection: true,
@@ -88,6 +90,7 @@ const IDLE_STATUS: ConnStatusPayload = {
   localHttp: null,
   nodeSocks: {},
   latencyMs: null,
+  nodeErrors: {},
 };
 
 // Display-only node shown until the user imports their first profile.
@@ -384,6 +387,7 @@ export default function App() {
         await reload();
       } catch (e) {
         showWindowHint(String(e));
+        await reload();
       }
     },
     [reload, showWindowHint],
@@ -395,9 +399,10 @@ export default function App() {
         applyFull(await api.deleteSubscription(subId));
       } catch (e) {
         showWindowHint(String(e));
+        void reload();
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, reload, showWindowHint],
   );
 
   // Persist an app rule, preserving every field the caller did not change
@@ -620,49 +625,19 @@ export default function App() {
       try {
         applyFull(await api.updateSettings(patch as Record<string, unknown>));
       } catch (e) {
+        // Validation rejected the patch: show the reason and revert the
+        // controls to the persisted settings.
         showWindowHint(String(e));
+        void reload();
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, reload, showWindowHint],
   );
 
-  // Wintun mode always runs a sing-box TUN (whatever core the node uses), with
-  // the routing rules baked into its config, so a change made while connected
-  // only takes effect once the tunnel is restarted.
-  const routingKey = JSON.stringify([
-    settings.routingMode,
-    settings.dnsMode,
-    settings.lanBypass,
-    settings.ipv6Protection,
-    customRules,
-    Object.keys(appRules)
-      .sort()
-      .map((id) => [
-        id,
-        appRules[id].action,
-        appRules[id].udpBoost,
-        appRules[id].nodeId ?? null,
-        appRules[id].routingMode ?? 'full',
-        appRules[id].tcpRoute ?? 'config',
-        appRules[id].udpRoute ?? 'config',
-        appRules[id].tcpNodeId ?? null,
-        appRules[id].udpNodeId ?? null,
-      ]),
-  ]);
-  const appliedRoutingKey = useRef(routingKey);
-  useEffect(() => {
-    // Keep a change made mid-connect pending until the connection is up.
-    if (appliedRoutingKey.current === routingKey || status.status === 'connecting') return;
-    appliedRoutingKey.current = routingKey;
-    if (settings.tunMode !== 'wintun' || status.status !== 'connected') return;
-    void api
-      .connect(status.nodeId ?? null)
-      .then(setStatus)
-      .catch((e) => {
-        setConnectError(String(e));
-        void reload();
-      });
-  }, [routingKey, settings.tunMode, status.status, status.nodeId, showWindowHint, reload]);
+  // Rule/settings changes while connected are applied by the backend
+  // itself (safe reconnect when a needed node is not running or Wintun
+  // baked the rules into its config; hot-refresh otherwise) — the
+  // returned FullState/status already reflects the outcome.
 
   const handleRestartAdmin = useCallback(() => {
     void api.restartAsAdmin().catch((e) => showWindowHint(String(e)));
@@ -694,17 +669,12 @@ export default function App() {
   const handleSelectNode = useCallback(
     async (id: string) => {
       if (busy) return;
-      const changed = id !== activeNodeId;
-      const wasConnected = status.status === 'connected';
       setBusy(true);
       try {
+        // The backend restarts the tunnel on the new node when connected
+        // (status comes back Connecting, then the gate flips it).
         applyFull(await api.setActiveNode(id));
-        // Switching the profile while the tunnel is up has to restart it, or the
-        // traffic keeps flowing through the old node's config.
-        if (changed && wasConnected) {
-          setStatus(await api.connect(id));
-          if (settings.healthCheckEnabled) void handleRunHealthCheck();
-        }
+        if (settings.healthCheckEnabled) void handleRunHealthCheck();
       } catch (e) {
         showWindowHint(String(e));
         void reload();
@@ -730,9 +700,10 @@ export default function App() {
         applyFull(await api.deleteNode(id));
       } catch (e) {
         showWindowHint(String(e));
+        void reload();
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, reload, showWindowHint],
   );
 
   const handleAddRule = useCallback(
@@ -894,6 +865,14 @@ export default function App() {
                 <span>{activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}</span>
                 <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
               </div>
+              {status.dnsPath && (
+                <div
+                  className="truncate font-mono text-[10px] text-[#6C7787]"
+                  title={status.dnsPath}
+                >
+                  DNS {status.dnsMode} · {status.dnsRemote} / {status.dnsDirect}
+                </div>
+              )}
             </div>
             {/* Made by PeDitX */}
             <div className="rounded-md px-3 py-2 text-center font-display text-[10px] font-semibold uppercase tracking-wide text-[#6C7787]">

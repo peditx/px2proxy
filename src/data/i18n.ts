@@ -98,6 +98,8 @@ export interface TranslationDict {
     copySocksEndpoint: string;
     socksCopy: string;
     socksCopied: string;
+    nodeFailed: string;
+    nodeNotStarted: string;
   };
   routes: {
     title: string;
@@ -143,10 +145,14 @@ export interface TranslationDict {
     tunMtu: string;
     localHost: string;
     localPort: string;
+    systemProxyHint: string;
     autoReset: string;
     autoResetDesc: string;
     dnsMode: string;
     remoteDns: string;
+    directDns: string;
+    directDnsStrategy: string;
+    dnsHint: string;
     udpQuic: string;
     udpQuicDesc: string;
     lanBypass: string;
@@ -312,6 +318,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copySocksEndpoint: 'Copy SOCKS5 endpoint',
       socksCopy: 'Copy',
       socksCopied: 'Copied',
+      nodeFailed: 'Failed to start',
+      nodeNotStarted: 'Not started — only the active and app-assigned configs run',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -357,10 +365,14 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       tunMtu: 'TUN MTU Size',
       localHost: 'Local Proxy Host',
       localPort: 'Mixed Proxy Port',
+      systemProxyHint: 'Sets the Windows system proxy to the mixed proxy while connected and restores your previous settings on disconnect. Per-app routing does not apply in this mode.',
       autoReset: 'Auto-reset stale listener',
       autoResetDesc: 'Cleanly restarts 127.0.0.1 listener when switching profiles or waking from sleep.',
       dnsMode: 'DNS Routing Mode',
       remoteDns: 'Remote DoH / DNS Server',
+      directDns: 'Direct DNS Server',
+      directDnsStrategy: 'Direct DNS Transport',
+      dnsHint: 'Remote names resolve through the tunnel (DoH); direct names use the direct resolver. Changing DNS while connected reconnects and flushes the Windows DNS cache.',
       udpQuic: 'UDP / QUIC Forwarding',
       udpQuicDesc: 'Enable SOCKS5 UDP associate and QUIC routing for Discord voice and games.',
       lanBypass: 'Bypass Local LAN',
@@ -524,6 +536,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copySocksEndpoint: 'کپی اندپوینت SOCKS5',
       socksCopy: 'کپی',
       socksCopied: 'کپی شد',
+      nodeFailed: 'شروع نشد',
+      nodeNotStarted: 'شروع نشده — فقط کانفیگ فعال و کانفیگ‌های تخصیص‌یافته به برنامه‌ها اجرا می‌شوند',
     },
     routes: {
       title: 'مسیرهای اسپلیت و خروجی JSON',
@@ -569,10 +583,14 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       tunMtu: 'اندازه MTU',
       localHost: 'هاست پروکسی محلی',
       localPort: 'پورت پروکسی ترکیبی',
+      systemProxyHint: 'هنگام اتصال، پروکسی سیستم ویندوز روی پروکسی ترکیبی تنظیم و هنگام قطع، تنظیمات قبلی شما برگردانده می‌شود. مسیریابی به‌ازای هر برنامه در این حالت اعمال نمی‌شود.',
       autoReset: 'ریست خودکار شنونده قدیمی',
       autoResetDesc: 'راه‌اندازی مجدد تمیز 127.0.0.1 هنگام تعویض سرور.',
       dnsMode: 'حالت مسیریابی DNS',
       remoteDns: 'سرور DNS / DoH',
+      directDns: 'سرور DNS مستقیم',
+      directDnsStrategy: 'روش انتقال DNS مستقیم',
+      dnsHint: 'نام‌های ریموت از داخل تونل (DoH) حل می‌شوند و نام‌های مستقیم با DNS مستقیم. تغییر DNS هنگام اتصال، اتصال را تازه و کش DNS ویندوز را پاک می‌کند.',
       udpQuic: 'فوروارد UDP / QUIC',
       udpQuicDesc: 'لازم برای ویس دیسکورد و بازی‌های آنلاین.',
       lanBypass: 'بای‌پس شبکه محلی LAN',
@@ -736,6 +754,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copySocksEndpoint: 'Copy SOCKS5 endpoint',
       socksCopy: 'Copy',
       socksCopied: 'Copied',
+      nodeFailed: 'Failed to start',
+      nodeNotStarted: 'Not started — only the active and app-assigned configs run',
     },
     routes: {
       title: 'Маршруты и экспорт JSON',
@@ -781,10 +801,14 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       tunMtu: 'MTU интерфейса',
       localHost: 'Локальный хост',
       localPort: 'Порт mixed прокси',
+      systemProxyHint: 'Sets the Windows system proxy while connected and restores the previous settings on disconnect.',
       autoReset: 'Автосброс слушателя',
       autoResetDesc: 'Перезапуск 127.0.0.1 при смене профиля.',
       dnsMode: 'Режим DNS',
       remoteDns: 'Удалённый DNS / DoH',
+      directDns: 'Direct DNS Server',
+      directDnsStrategy: 'Direct DNS Transport',
+      dnsHint: 'Remote names resolve through the tunnel (DoH); direct names use the direct resolver.',
       udpQuic: 'Проброс UDP / QUIC',
       udpQuicDesc: 'Необходимо для голоса Discord и игр.',
       lanBypass: 'Обход локальной сети LAN',
@@ -948,6 +972,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copySocksEndpoint: 'Copy SOCKS5 endpoint',
       socksCopy: 'Copy',
       socksCopied: 'Copied',
+      nodeFailed: 'Failed to start',
+      nodeNotStarted: 'Not started — only the active and app-assigned configs run',
     },
     routes: {
       title: '分流规则与 JSON 导出',
@@ -993,10 +1019,14 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       tunMtu: 'MTU 大小',
       localHost: '本地监听地址',
       localPort: '混合代理端口',
+      systemProxyHint: 'Sets the Windows system proxy while connected and restores the previous settings on disconnect.',
       autoReset: '自动重置陈旧监听',
       autoResetDesc: '切换节点或唤醒时干净重启 127.0.0.1。',
       dnsMode: 'DNS 路由模式',
       remoteDns: '远程 DNS / DoH',
+      directDns: 'Direct DNS Server',
+      directDnsStrategy: 'Direct DNS Transport',
+      dnsHint: 'Remote names resolve through the tunnel (DoH); direct names use the direct resolver.',
       udpQuic: 'UDP / QUIC 转发',
       udpQuicDesc: 'Discord 语音与在线游戏必需。',
       lanBypass: '绕过局域网 LAN',

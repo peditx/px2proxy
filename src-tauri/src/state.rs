@@ -63,11 +63,26 @@ pub struct EngineSession {
     pub flush_task: tokio::task::JoinHandle<()>,
 }
 
+/// Windows system-proxy values as they were before we overwrote them
+/// (SystemProxy tun mode), so disconnect can restore them exactly.
+/// `None` fields mean the registry value did not exist.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemProxyBackup {
+    pub proxy_enable: Option<u32>,
+    pub proxy_server: Option<String>,
+    pub proxy_override: Option<String>,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub store_file: StoreFile,
     pub store: RwLock<Store>,
     pub proxy: Mutex<Option<RunningProxy>>,
+    /// (host, port, udp_enabled) the mixed proxy was started with, so a
+    /// settings change can restart it instead of silently keeping the old
+    /// listener. None when it has never run.
+    pub proxy_cfg: Mutex<Option<(String, u16, bool)>>,
     pub upstream: UpstreamRef,
     pub tunnel: Mutex<Option<TunnelState>>,
     /// Catalog pushed by the UI (built-in services + custom ones).
@@ -75,6 +90,8 @@ pub struct AppState {
     #[cfg(windows)]
     pub engine: Mutex<Option<EngineSession>>,
     pub status: RwLock<ConnStatusPayload>,
+    /// Set while WE own the Windows system proxy; restored on disconnect.
+    pub system_proxy_backup: Mutex<Option<SystemProxyBackup>>,
     pub health: RwLock<HealthSnapshot>,
     pub log_tx: broadcast::Sender<crate::models::LogEntry>,
 }
@@ -90,12 +107,14 @@ impl AppState {
             store_file,
             store: RwLock::new(store),
             proxy: Mutex::new(None),
+            proxy_cfg: Mutex::new(None),
             upstream: Arc::new(RwLock::new(crate::proxy::Upstream::Direct)),
             tunnel: Mutex::new(None),
             catalog: RwLock::new(Vec::new()),
             #[cfg(windows)]
             engine: Mutex::new(None),
             status: RwLock::new(ConnStatusPayload::default()),
+            system_proxy_backup: Mutex::new(None),
             health: RwLock::new(HealthSnapshot::default()),
             log_tx,
         }

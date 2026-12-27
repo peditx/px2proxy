@@ -812,6 +812,17 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
                       {node.gamingReady ? ` · ${t.profiles.gamingReady}` : ''}
                     </div>
+                    {(status.status === 'connected' || status.status === 'connecting') &&
+                      status.nodeSocks?.[node.id] === undefined &&
+                      (status.nodeErrors?.[node.id] ? (
+                        <div className="mt-1.5 text-[10px] leading-relaxed text-[#F87171]">
+                          {t.profiles.nodeFailed}: {status.nodeErrors[node.id]}
+                        </div>
+                      ) : (
+                        <div className="mt-1.5 text-[10px] leading-relaxed text-[#6C7787]">
+                          {t.profiles.nodeNotStarted}
+                        </div>
+                      ))}
                     {status.nodeSocks?.[node.id] !== undefined && (
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                         <span className="text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">

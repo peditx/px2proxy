@@ -30,6 +30,15 @@ export interface ConnStatusPayload {
   nodeSocks: Record<string, number>;
   /** Real gate-probe latency; null until verified end-to-end. */
   latencyMs: number | null;
+  /** Why a needed node is not running (node id -> reason). Nodes absent
+   *  from both nodeSocks and nodeErrors while connected were not needed
+   *  (not active/assigned) and were never started. */
+  nodeErrors?: Record<string, string>;
+  /** DNS mode/resolvers/path in effect for this session. */
+  dnsMode?: string | null;
+  dnsRemote?: string | null;
+  dnsDirect?: string | null;
+  dnsPath?: string | null;
 }
 
 export interface HealthSnapshot {

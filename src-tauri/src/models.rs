@@ -460,6 +460,46 @@ pub enum DnsMode {
     DirectDns,
 }
 
+impl DnsMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DnsMode::SplitDns => "split-dns",
+            DnsMode::RemoteDns => "remote-dns",
+            DnsMode::DirectDns => "direct-dns",
+        }
+    }
+}
+
+/// How the direct (non-tunnel) resolver is queried, PassWall2-style:
+/// plain UDP, plain TCP, or UDP with TCP fallback (default — survives
+/// networks that drop/truncate UDP DNS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DirectDnsStrategy {
+    Udp,
+    Tcp,
+    #[default]
+    TcpUdp,
+}
+
+impl DirectDnsStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DirectDnsStrategy::Udp => "udp",
+            DirectDnsStrategy::Tcp => "tcp",
+            DirectDnsStrategy::TcpUdp => "tcp-udp",
+        }
+    }
+}
+
+fn default_remote_dns() -> String {
+    "https://8.8.8.8/dns-query".into()
+}
+
+fn default_direct_dns() -> String {
+    "1.1.1.1".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettings {
@@ -472,7 +512,18 @@ pub struct ProxySettings {
     pub routing_mode: RoutingMode,
     pub auto_reset_listener: bool,
     pub dns_mode: DnsMode,
+    /// Remote resolver (DoH URL) queried THROUGH the tunnel for proxied
+    /// names. Default Google DoH by bare IP, so no bootstrap lookup of
+    /// the resolver's own hostname is needed.
+    #[serde(default = "default_remote_dns")]
     pub remote_dns: String,
+    /// Direct resolver (IP or host, optional :port) for names that must
+    /// NOT go through the tunnel. Absent in old store.json = 1.1.1.1.
+    #[serde(default = "default_direct_dns")]
+    pub direct_dns: String,
+    /// Transport for `direct_dns`. Absent in old store.json = tcp-udp.
+    #[serde(default)]
+    pub direct_dns_strategy: DirectDnsStrategy,
     pub udp_quic_forward: bool,
     pub lan_bypass: bool,
     pub ipv6_protection: bool,
@@ -491,6 +542,105 @@ pub struct ProxySettings {
     pub sanitize_logs: bool,
 }
 
+impl ProxySettings {
+    /// Reject settings that cannot work, with a message naming the field.
+    /// Called by `update_settings` BEFORE anything is persisted, so an
+    /// invalid patch never reaches the store (or a reconnect).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.local_port < 1024 {
+            return Err(format!(
+                "localPort must be between 1024 and 65535 (got {})",
+                self.local_port
+            ));
+        }
+        if self.local_host.trim().parse::<std::net::IpAddr>().is_err() {
+            return Err(format!(
+                "localHost must be an IP address (got {:?})",
+                self.local_host
+            ));
+        }
+        if !(576..=9000).contains(&self.tun_mtu) {
+            return Err(format!(
+                "tunMtu must be between 576 and 9000 (got {})",
+                self.tun_mtu
+            ));
+        }
+        // tun_address is a comma list of CIDRs (sing-box TUN `address`);
+        // every entry must be a real addr/prefix, v4 or v6.
+        let addrs: Vec<&str> = self
+            .tun_address
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if addrs.is_empty() {
+            return Err("tunAddress must not be empty (e.g. 172.19.0.1/30)".into());
+        }
+        for a in addrs {
+            let Some((ip, prefix)) = a.rsplit_once('/') else {
+                return Err(format!("tunAddress entry {a:?} is not CIDR (addr/prefix)"));
+            };
+            let Ok(ip) = ip.trim().parse::<std::net::IpAddr>() else {
+                return Err(format!("tunAddress entry {a:?} has an invalid IP address"));
+            };
+            let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+            match prefix.trim().parse::<u32>() {
+                Ok(p) if p <= max_prefix => {}
+                _ => {
+                    return Err(format!(
+                        "tunAddress entry {a:?} has an invalid prefix (0..={max_prefix})"
+                    ))
+                }
+            }
+        }
+        // Remote DNS: a DoH URL with a real host (bare IP preferred — a
+        // hostname needs a bootstrap resolver before the tunnel exists).
+        let remote = self.remote_dns.trim();
+        let remote_host = remote
+            .strip_prefix("https://")
+            .or_else(|| remote.strip_prefix("http://"))
+            .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("");
+        if remote_host.is_empty() || remote.chars().any(|c| c.is_whitespace()) {
+            return Err(format!(
+                "remoteDns must be a DoH URL like https://8.8.8.8/dns-query (got {:?})",
+                self.remote_dns
+            ));
+        }
+        // Direct DNS: IP or hostname, optional :port, no URL scheme/path.
+        let direct = self.direct_dns.trim();
+        let direct_host = direct
+            .strip_prefix('[')
+            .and_then(|d| d.split(']').next())
+            .unwrap_or_else(|| direct.rsplit_once(':').map(|(h, _)| h).unwrap_or(direct));
+        let direct_port_ok = match direct.rsplit_once(':') {
+            Some((_, port)) if !direct.starts_with('[') || direct.contains("]:") => {
+                port.parse::<u16>().is_ok_and(|p| p > 0)
+            }
+            _ => true,
+        };
+        if direct.is_empty()
+            || direct.contains("://")
+            || direct.contains(['/', '?', '#'])
+            || direct.chars().any(|c| c.is_whitespace())
+            || direct_host.is_empty()
+            || !direct_port_ok
+        {
+            return Err(format!(
+                "directDns must be an IP or host with optional :port (got {:?})",
+                self.direct_dns
+            ));
+        }
+        if self.health_check_interval_sec == 0 || self.health_check_interval_sec > 3600 {
+            return Err(format!(
+                "healthCheckIntervalSec must be between 1 and 3600 (got {})",
+                self.health_check_interval_sec
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ProxySettings {
     fn default() -> Self {
         Self {
@@ -505,7 +655,9 @@ impl Default for ProxySettings {
             routing_mode: RoutingMode::Split,
             auto_reset_listener: true,
             dns_mode: DnsMode::SplitDns,
-            remote_dns: "https://1.1.1.1/dns-query".into(),
+            remote_dns: default_remote_dns(),
+            direct_dns: default_direct_dns(),
+            direct_dns_strategy: DirectDnsStrategy::TcpUdp,
             udp_quic_forward: true,
             lan_bypass: true,
             ipv6_protection: true,
@@ -672,6 +824,101 @@ impl Store {
         changed
     }
 
+    /// Nodes that must actually run for a connection: the active node plus
+    /// every node an app rule routes through (assigned node, and in Custom
+    /// mode the per-protocol overrides for protocols routed via config;
+    /// `udp_boost` counts its assigned node). Everything else stays off —
+    /// starting every imported config (dozens of Xray/Aether processes from
+    /// a big subscription) is wasteful and makes connect slow/fragile.
+    /// Favorites are service ids, not nodes, so they add nothing here.
+    /// Order: active first, then assigned ids in sorted service order, so
+    /// the result is deterministic. Ids not present in `nodes` are dropped.
+    pub fn needed_node_ids(&self, active_id: &str) -> Vec<String> {
+        let exists = |id: &str| self.nodes.iter().any(|n| n.id == id);
+        let mut out: Vec<String> = Vec::new();
+        let push = |id: Option<&str>, out: &mut Vec<String>| {
+            if let Some(id) = id {
+                if exists(id) && !out.iter().any(|x| x == id) {
+                    out.push(id.to_string());
+                }
+            }
+        };
+        push(Some(active_id), &mut out);
+        let mut service_ids: Vec<&String> = self.app_rules.keys().collect();
+        service_ids.sort();
+        for sid in service_ids {
+            let rule = &self.app_rules[sid];
+            match rule.action {
+                RoutingAction::Block => {}
+                RoutingAction::Direct => {
+                    if rule.udp_boost {
+                        push(rule.node_id.as_deref(), &mut out);
+                    }
+                }
+                RoutingAction::Proxy => match rule.routing_mode {
+                    // TCP goes via config in all presets, so the assigned
+                    // node is needed even when UDP is direct (GameplayDirect).
+                    AppRoutingMode::Full
+                    | AppRoutingMode::Shunt
+                    | AppRoutingMode::GameplayDirect => {
+                        push(rule.node_id.as_deref(), &mut out);
+                    }
+                    AppRoutingMode::Custom => {
+                        if rule.tcp_route == ProtocolRoute::Config {
+                            push(
+                                rule.tcp_node_id.as_deref().or(rule.node_id.as_deref()),
+                                &mut out,
+                            );
+                        }
+                        if rule.udp_route == ProtocolRoute::Config {
+                            push(
+                                rule.udp_node_id.as_deref().or(rule.node_id.as_deref()),
+                                &mut out,
+                            );
+                        }
+                    }
+                },
+            }
+        }
+        out
+    }
+
+    /// Guarantee no two nodes share an id. The first node with an id keeps
+    /// it (active/app assignments already point at it); later duplicates
+    /// are renamed `id-2`, `id-3`, … skipping ids already taken. Empty ids
+    /// get a generated one. Returns true when anything changed.
+    pub fn ensure_unique_node_ids(&mut self) -> bool {
+        // Reserve every id already present so a rename never steals the
+        // id of a later node (x, x, x-2 -> x, x-3, x-2, not x-2-2).
+        let mut reserved: std::collections::HashSet<String> =
+            self.nodes.iter().map(|n| n.id.clone()).collect();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut changed = false;
+        for node in self.nodes.iter_mut() {
+            if node.id.trim().is_empty() {
+                node.id = format!("n-{}", uuid::Uuid::new_v4());
+                reserved.insert(node.id.clone());
+                changed = true;
+            }
+            if seen.insert(node.id.clone()) {
+                continue;
+            }
+            let base = node.id.clone();
+            let mut n = 2u32;
+            loop {
+                let candidate = format!("{base}-{n}");
+                if reserved.insert(candidate.clone()) {
+                    seen.insert(candidate.clone());
+                    node.id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+            changed = true;
+        }
+        changed
+    }
+
     /// Drop per-node ports and app node assignments that point at nodes
     /// which no longer exist. Returns true when anything changed.
     pub fn prune_node_refs(&mut self) -> bool {
@@ -729,6 +976,28 @@ pub struct ConnStatusPayload {
     /// UI must not show a ping before then.
     #[serde(default)]
     pub latency_ms: Option<f64>,
+    /// Why a needed node is NOT running (node id -> reason): its core
+    /// failed to start, it was skipped while generating the sing-box
+    /// config, the external-core cap was hit, or its core died later.
+    /// Nodes absent from both `node_socks` and `node_errors` while
+    /// connected simply were not needed (not active, not assigned) and
+    /// were never started. Additive field: old frontends ignore it.
+    #[serde(default)]
+    pub node_errors: HashMap<String, String>,
+    /// DNS mode in effect for this session ("split-dns" | "remote-dns" |
+    /// "direct-dns"). Additive; None when disconnected/old backend.
+    #[serde(default)]
+    pub dns_mode: Option<String>,
+    /// Remote (through-tunnel) resolver, e.g. the DoH URL.
+    #[serde(default)]
+    pub dns_remote: Option<String>,
+    /// Direct resolver + strategy, e.g. "1.1.1.1 (tcp-udp)".
+    #[serde(default)]
+    pub dns_direct: Option<String>,
+    /// Human-readable resolver path for this engine/mode, so the UI can
+    /// show exactly where names are resolved (never a fake claim).
+    #[serde(default)]
+    pub dns_path: Option<String>,
 }
 
 /// Result of a subscription/URI/file import.
@@ -979,5 +1248,96 @@ mod tests {
             store.app_rules["overwatch2"].routing_mode,
             AppRoutingMode::Full
         );
+    }
+
+    #[test]
+    fn needed_nodes_are_active_plus_assigned_only() {
+        let mut store = Store::default();
+        store.nodes = vec![node("a"), node("b"), node("c"), node("d"), node("e")];
+        // Full proxy on b, custom TCP-direct/UDP-via-e, direct+boost on c,
+        // block on d (not needed), unassigned proxy (follows active a).
+        store.app_rules.insert(
+            "g1".into(),
+            app_rule(RoutingAction::Proxy, Some("b"), AppRoutingMode::Full),
+        );
+        let mut custom = app_rule(RoutingAction::Proxy, Some("d"), AppRoutingMode::Custom);
+        custom.tcp_route = ProtocolRoute::Direct;
+        custom.udp_route = ProtocolRoute::Config;
+        custom.udp_node_id = Some("e".into());
+        store.app_rules.insert("g2".into(), custom);
+        let mut boost = app_rule(RoutingAction::Direct, Some("c"), AppRoutingMode::Full);
+        boost.udp_boost = true;
+        store.app_rules.insert("g3".into(), boost);
+        store.app_rules.insert(
+            "g4".into(),
+            app_rule(RoutingAction::Block, Some("d"), AppRoutingMode::Full),
+        );
+        store.app_rules.insert(
+            "g5".into(),
+            app_rule(RoutingAction::Proxy, None, AppRoutingMode::Full),
+        );
+        assert_eq!(store.needed_node_ids("a"), vec!["a", "b", "e", "c"]);
+    }
+
+    #[test]
+    fn duplicate_node_ids_are_renamed_not_dropped() {
+        let mut store = Store::default();
+        store.nodes = vec![node("x"), node("x"), node("x-2"), node("x"), node("")];
+        assert!(store.ensure_unique_node_ids());
+        let ids: Vec<&str> = store.nodes.iter().map(|n| n.id.as_str()).collect();
+        let unique: std::collections::HashSet<&&str> = ids.iter().collect();
+        assert_eq!(ids.len(), unique.len());
+        assert_eq!(ids[0], "x");
+        assert_eq!(ids[2], "x-2");
+        assert!(!store.ensure_unique_node_ids());
+    }
+
+    #[test]
+    fn settings_validation_rejects_bad_port_mtu_and_tun_address() {
+        assert!(ProxySettings::default().validate().is_ok());
+        let bad = |f: &dyn Fn(&mut ProxySettings)| {
+            let mut s = ProxySettings::default();
+            f(&mut s);
+            assert!(s.validate().is_err(), "expected rejection");
+        };
+        bad(&|s| s.local_port = 0);
+        bad(&|s| s.local_port = 80);
+        bad(&|s| s.local_host = "not-an-ip".into());
+        bad(&|s| s.tun_mtu = 100);
+        bad(&|s| s.tun_mtu = 20000);
+        bad(&|s| s.tun_address = "".into());
+        bad(&|s| s.tun_address = "172.19.0.1".into());
+        bad(&|s| s.tun_address = "999.1.1.1/30".into());
+        bad(&|s| s.tun_address = "172.19.0.1/33".into());
+        bad(&|s| s.tun_address = "fd00::1/129".into());
+        let mut s = ProxySettings::default();
+        s.tun_address = "172.19.0.1/30, fdfe:dcba:9876::1/126".into();
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn dns_defaults_and_old_settings_json() {
+        let d = ProxySettings::default();
+        assert_eq!(d.remote_dns, "https://8.8.8.8/dns-query");
+        assert_eq!(d.direct_dns, "1.1.1.1");
+        assert_eq!(d.direct_dns_strategy, DirectDnsStrategy::TcpUdp);
+        // Old store.json has no directDns/directDnsStrategy fields.
+        let mut v = serde_json::to_value(&d).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("directDns");
+        obj.remove("directDnsStrategy");
+        let back: ProxySettings = serde_json::from_value(v).unwrap();
+        assert_eq!(back.direct_dns, "1.1.1.1");
+        assert_eq!(back.direct_dns_strategy, DirectDnsStrategy::TcpUdp);
+        // Validation rejects nonsense resolvers.
+        let mut bad = ProxySettings::default();
+        bad.remote_dns = "8.8.8.8".into();
+        assert!(bad.validate().is_err());
+        let mut bad = ProxySettings::default();
+        bad.direct_dns = "https://1.1.1.1/dns-query".into();
+        assert!(bad.validate().is_err());
+        let mut ok = ProxySettings::default();
+        ok.direct_dns = "1.1.1.1:5353".into();
+        assert!(ok.validate().is_ok());
     }
 }
