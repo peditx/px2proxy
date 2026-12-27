@@ -161,6 +161,11 @@ fn install_close_handler(app: tauri::AppHandle, w: tauri::WebviewWindow) {
                     if let Some(state) = handle.try_state::<AppState>() {
                         let _ = commands::disconnect(state).await;
                     }
+                    // Handles are closed by disconnect; unload the driver
+                    // service too so WinDivert64.sys is not locked for the
+                    // next upgrade install.
+                    #[cfg(windows)]
+                    windivert::wd::stop_driver_service();
                     handle.exit(0);
                 });
             }
@@ -322,6 +327,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     if let Some(state) = handle.try_state::<AppState>() {
                         let _ = commands::disconnect(state).await;
                     }
+                    // Handles are closed by disconnect; unload the driver
+                    // service too so WinDivert64.sys is not locked for the
+                    // next upgrade install.
+                    #[cfg(windows)]
+                    windivert::wd::stop_driver_service();
                     handle.exit(0);
                 });
             }

@@ -143,6 +143,42 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
+/// True once this process has opened a WinDivert handle, i.e. the driver
+/// service may be loaded because of us.
+static DRIVER_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Best-effort: stop the WinDivert driver service on clean app exit so
+/// WinDivert64.sys is unloaded and unlocked — otherwise the next upgrade
+/// install dies with "Error opening file for writing: WinDivert64.sys"
+/// even though px2proxy is closed. No-op if we never opened a handle.
+/// If another program still holds the driver open, `sc stop` fails and
+/// we leave it alone; the installer hooks rename the locked file aside.
+pub fn stop_driver_service() {
+    use std::os::windows::process::CommandExt;
+    if !DRIVER_USED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    for name in ["WinDivert", "WinDivert64"] {
+        match std::process::Command::new("sc.exe")
+            .args(["stop", name])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                log::info!("WinDivert driver service {name} stopped on exit");
+            }
+            Ok(out) => {
+                // 1060 = no such service, 1062 = not started: both fine.
+                log::debug!(
+                    "sc stop {name} exited with {:?} (driver left as-is)",
+                    out.status.code()
+                );
+            }
+            Err(e) => log::debug!("sc stop {name} could not run: {e}"),
+        }
+    }
+}
+
 /// Locate and load `WinDivert.dll` from the first candidate directory that has it.
 /// Called once at engine start with the bundled resource dirs.
 pub fn init(dll_dirs: &[PathBuf]) -> Result<()> {
@@ -218,6 +254,7 @@ impl Handle {
             // SAFETY: valid NUL-terminated filter string.
             let raw = unsafe { (api.open)(c.as_ptr(), layer, priority, flags) };
             if raw != INVALID_HANDLE_VALUE && !raw.is_null() {
+                DRIVER_USED.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok(Arc::new(Handle { raw, api }));
             }
             let code = unsafe { GetLastError() };
