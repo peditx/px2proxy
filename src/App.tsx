@@ -133,8 +133,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [sessionSeconds, setSessionSeconds] = useState(0);
-  // Real throughput: engine stats polled every second while connected,
-  // converted to Mbps deltas (the chart's unit).
+  // Real throughput: engine stats polled twice a second while connected,
+  // stored as bytes/second deltas; the UI auto-scales B/KB/MB per second
+  // so even small game traffic is visible (Mbps hid it as 0.0).
   const [throughputHistory, setThroughputHistory] = useState<Array<{ down: number; up: number }>>(
     Array.from({ length: 28 }, () => ({ down: 0, up: 0 })),
   );
@@ -322,14 +323,14 @@ export default function App() {
           const prev = prevStats.current;
           if (prev) {
             const dt = Math.max(0.25, (now - prev.at) / 1000);
-            const down = Math.max(0, ((s.proxiedDown - prev.down) * 8) / dt / 1e6);
-            const up = Math.max(0, ((s.proxiedUp - prev.up) * 8) / dt / 1e6);
+            const down = Math.max(0, (s.proxiedDown - prev.down) / dt);
+            const up = Math.max(0, (s.proxiedUp - prev.up) / dt);
             setThroughputHistory((h) => [...h.slice(1), { down, up }]);
           }
           prevStats.current = { up: s.proxiedUp, down: s.proxiedDown, at: now };
         })
         .catch(() => undefined);
-    }, 1000);
+    }, 500);
     return () => window.clearInterval(t);
   }, [isConnected]);
 

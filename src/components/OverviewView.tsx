@@ -68,6 +68,16 @@ function formatDuration(totalSeconds: number): string {
   return [hrs, mins, secs].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
+/** Auto-scaled live rate: small traffic must be visible, not 0.0 Mbps. */
+export function formatRate(bytesPerSec: number): { value: string; unit: string } {
+  const v = Math.max(0, bytesPerSec);
+  if (v < 1024) return { value: String(Math.round(v)), unit: 'B/s' };
+  if (v < 1024 * 1024) return { value: (v / 1024).toFixed(v < 10 * 1024 ? 1 : 0), unit: 'KB/s' };
+  if (v < 1024 * 1024 * 1024)
+    return { value: (v / (1024 * 1024)).toFixed(v < 10 * 1024 * 1024 ? 2 : 1), unit: 'MB/s' };
+  return { value: (v / (1024 * 1024 * 1024)).toFixed(2), unit: 'GB/s' };
+}
+
 function DualTelemetryChart({
   history,
 }: {
@@ -75,7 +85,10 @@ function DualTelemetryChart({
 }) {
   const width = 320;
   const height = 84;
-  const maxVal = 72;
+  // Dynamic scale (bytes/s) with a small floor so idle noise does not
+  // fill the chart and real bursts are not clipped flat.
+  const peak = Math.max(...history.map((h) => Math.max(h.down, h.up)), 0);
+  const maxVal = Math.max(peak * 1.15, 8 * 1024);
   const step = history.length > 1 ? width / (history.length - 1) : width;
 
   const buildPath = (vals: number[]) => {
@@ -413,34 +426,34 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         <div className="flex flex-col gap-4 lg:col-span-6">
           {/* Active Server Hop Display */}
           <section className="chamfer-card panel-ridge border border-[#242E3F] bg-[#0E131B] p-4">
-            <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
+            <div className="flex flex-col gap-3">
+              <div className="min-w-0 w-full">
                 <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#A3E635]">
                   <Zap className="h-3.5 w-3.5" />
                   <span>{t.home.activeProfile}</span>
                 </div>
-                <div className="mt-1 truncate font-display text-xl font-bold tracking-wide text-[#F1F5F9]">
+                <div className="mt-1 break-words font-display text-xl font-bold leading-snug tracking-wide text-[#F1F5F9]" title={activeNode.name}>
                   {activeNode.name}
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#8B97AA]">
-                  <span className="text-[#CBD5E1]">
+                  <span className="whitespace-nowrap text-[#CBD5E1]">
                     {activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}
                   </span>
                   <span aria-hidden="true">/</span>
-                  <span>{activeNode.core}</span>
+                  <span className="whitespace-nowrap">{activeNode.core}</span>
                   <span aria-hidden="true">/</span>
-                  <span>{settings.tunMode}</span>
+                  <span className="whitespace-nowrap">{settings.tunMode}</span>
                   <span aria-hidden="true">/</span>
-                  <span className="tnum">MTU {settings.tunMtu}</span>
+                  <span className="whitespace-nowrap tnum">MTU {settings.tunMtu}</span>
                 </div>
               </div>
-              <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+              <div className="flex w-full flex-wrap items-center gap-1.5">
                 <select
                   aria-label={t.home.activeProfile}
                   value={activeNode.id}
                   disabled={nodes.length === 0}
                   onChange={(e) => onSelectNode(e.target.value)}
-                  className="h-8 max-w-[170px] rounded border border-[#2F3C50] bg-[#141B26] px-2 text-[11px] font-semibold text-[#F1F5F9] disabled:opacity-50"
+                  className="h-8 min-w-0 flex-1 basis-44 rounded border border-[#2F3C50] bg-[#141B26] px-2 text-[11px] font-semibold text-[#F1F5F9] disabled:opacity-50"
                 >
                   {nodes.length === 0 && <option value="">{activeNode.name}</option>}
                   {nodes.map((n) => (
@@ -451,20 +464,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </select>
                 <button
                   onClick={() => onNavigate('diagnostics')}
-                  className="h-8 rounded border border-[#2F3C50] bg-[#141B26] px-3 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
+                  className="h-8 shrink-0 whitespace-nowrap rounded border border-[#2F3C50] bg-[#141B26] px-3 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
                 >
                   {t.nav.diagnostics}
                 </button>
                 <button
                   onClick={onOpenImport}
-                  className="chamfer-sm inline-flex h-8 items-center gap-1 bg-[#A3E635] px-3 font-display text-[11px] font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
+                  className="chamfer-sm inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap bg-[#A3E635] px-3 font-display text-[11px] font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>Import</span>
                 </button>
                 <button
                   onClick={() => onNavigate('profiles')}
-                  className="h-8 rounded border border-[#2F3C50] bg-[#141B26] px-3 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
+                  className="h-8 shrink-0 whitespace-nowrap rounded border border-[#2F3C50] bg-[#141B26] px-3 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
                 >
                   {t.home.change}
                 </button>
@@ -473,11 +486,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
             {/* Visual Route Hop Strip */}
             <div className="mt-3.5 flex items-center justify-between gap-2 rounded-md border border-[#1E2736] bg-[#07090D] px-3 py-2 font-mono text-[10px]">
-              <span className="text-[#9BA6B6]">LOCAL PC</span>
-              <span className="h-px flex-1 bg-gradient-to-r from-[#2F3C50] via-[#A3E635]/60 to-[#2F3C50]" />
-              <span className="text-[#A3E635] tnum">{settings.localHost}:{settings.localPort}</span>
-              <span className="h-px flex-1 bg-gradient-to-r from-[#2F3C50] via-[#38BDF8]/60 to-[#2F3C50]" />
-              <span className="text-[#F1F5F9] truncate max-w-[130px]">{activeNode.city}</span>
+              <span className="shrink-0 whitespace-nowrap text-[#9BA6B6]">LOCAL PC</span>
+              <span className="h-px min-w-3 flex-1 bg-gradient-to-r from-[#2F3C50] via-[#A3E635]/60 to-[#2F3C50]" />
+              <span className="shrink-0 whitespace-nowrap text-[#A3E635] tnum">{settings.localHost}:{settings.localPort}</span>
+              <span className="h-px min-w-3 flex-1 bg-gradient-to-r from-[#2F3C50] via-[#38BDF8]/60 to-[#2F3C50]" />
+              <span className="min-w-0 truncate text-[#F1F5F9]" title={activeNode.city}>{activeNode.city}</span>
             </div>
           </section>
 
@@ -488,16 +501,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <div className="flex items-center gap-1.5">
                   <ArrowDown className="h-3.5 w-3.5 text-[#A3E635]" />
                   <span className="font-mono text-sm font-bold tnum text-[#F1F5F9]">
-                    {latest.down.toFixed(1)}
+                    {formatRate(latest.down).value}
                   </span>
-                  <span className="text-[10px] text-[#6C7787]">Mbps DL</span>
+                  <span className="text-[10px] text-[#6C7787]">{formatRate(latest.down).unit} DL</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <ArrowUp className="h-3.5 w-3.5 text-[#38BDF8]" />
                   <span className="font-mono text-sm font-bold tnum text-[#F1F5F9]">
-                    {latest.up.toFixed(1)}
+                    {formatRate(latest.up).value}
                   </span>
-                  <span className="text-[10px] text-[#6C7787]">Mbps UL</span>
+                  <span className="text-[10px] text-[#6C7787]">{formatRate(latest.up).unit} UL</span>
                 </div>
               </div>
               <span className="font-mono text-[10px] uppercase tracking-wider text-[#6C7787]">
