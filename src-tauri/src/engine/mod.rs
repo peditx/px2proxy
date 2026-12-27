@@ -262,6 +262,75 @@ fn ensure_wintun_dll(bin: &Path, resource_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Validate a generated config with the core itself before spawning
+/// (`xray run -test`, `sing-box check`). Upstream cores remove config
+/// formats between releases (Xray 26.12.22 dropped settings.vnext);
+/// catching that here turns a buried exit-23 into a clear, immediate
+/// error naming the core, its version and the exact complaint.
+async fn validate_config(bin: &Path, engine: CoreEngine, config_path: &Path) -> Result<()> {
+    let args: Vec<String> = match engine {
+        CoreEngine::Xray | CoreEngine::PattN => vec![
+            "run".into(),
+            "-test".into(),
+            "-c".into(),
+            config_path.to_string_lossy().to_string(),
+        ],
+        CoreEngine::SingBox | CoreEngine::Hysteria2 | CoreEngine::Wireguard => vec![
+            "check".into(),
+            "-c".into(),
+            config_path.to_string_lossy().to_string(),
+        ],
+        CoreEngine::Aether => return Ok(()),
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(&args)
+        .current_dir(dest_parent(bin))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("{} config check timed out", engine_label(engine)))?
+        .with_context(|| format!("run {} config check", bin.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let mut text = String::from_utf8_lossy(&out.stderr).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).rev().take(4).collect();
+    bail!(
+        "{} rejected the generated config ({}): {} — the installed core may be newer than this app's config format; update px2proxy or reinstall the core",
+        engine_label(engine),
+        out.status,
+        tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+    )
+}
+
+/// Best-effort core version string for logs/diagnostics.
+pub async fn core_version(bin: &Path, engine: CoreEngine) -> Option<String> {
+    let arg = match engine {
+        CoreEngine::Aether => "--version",
+        _ => "version",
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg(arg).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines().next().map(|l| l.trim().to_string()).filter(|l| !l.is_empty())
+}
+
 /// Spawn a core process and wait until it serves (or dies trying).
 async fn spawn_core(
     bin: &Path,
@@ -275,6 +344,10 @@ async fn spawn_core(
     // one inbound per node; all of them are verified, not just the first).
     verify_ports: &[u16],
 ) -> Result<StartedCore> {
+    if let Some(v) = core_version(bin, engine).await {
+        log::info!("starting {} — {v}", engine_label(engine));
+    }
+    validate_config(bin, engine, &config_path).await?;
     let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let tail = log_tail.clone();
 
@@ -614,7 +687,14 @@ fn spawn_drain<R>(
             if line.trim().is_empty() {
                 continue;
             }
-            log::debug!("core: {line}");
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("error") || lower.contains("fatal") || lower.contains("failed") {
+                log::error!("core: {line}");
+            } else if lower.contains("warn") {
+                log::warn!("core: {line}");
+            } else {
+                log::info!("core: {line}");
+            }
             let mut t = tail.lock().await;
             if t.len() >= 200 {
                 t.remove(0);

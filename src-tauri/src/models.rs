@@ -312,7 +312,7 @@ pub struct SubscriptionSource {
     pub total_gb: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceApp {
     pub id: String,

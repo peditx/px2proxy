@@ -161,7 +161,7 @@ pub async fn accept_loop(
                             let _ = outbound.set_nodelay(true);
                             pump(inbound, outbound).await
                         }
-                        Err(e) => log::debug!("tcp {peer} -> {orig}: {e:#}"),
+                        Err(e) => log::warn!("tcp {peer} -> {orig} via socks failed: {e:#}"),
                     }
                     if let Some(e) = table2.map.lock().get_mut(&peer.port()) {
                         e.closed_at = Some(Instant::now());

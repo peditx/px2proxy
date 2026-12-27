@@ -1090,7 +1090,13 @@ pub async fn set_catalog(
     state: State<'_, AppState>,
     services: Vec<ServiceApp>,
 ) -> Result<(), String> {
-    *state.catalog.write().await = services;
+    {
+        let mut cat = state.catalog.write().await;
+        if *cat == services {
+            return Ok(());
+        }
+        *cat = services;
+    }
     refresh_engine_rules(&state).await;
     Ok(())
 }
@@ -1330,7 +1336,7 @@ pub async fn save_node(
     state.save_store().await.map_err(err)?;
     // Editing a running/assigned node (or adding one that becomes needed)
     // reconnects so the new config is what actually serves traffic.
-    let _ = maybe_reconnect(&app, &state, &before, false, "node change").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "node change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -1358,7 +1364,7 @@ pub async fn delete_node(
     // A deleted active/assigned/running node must stop serving: reconnect
     // without it (to the replacement active), or disconnect with a clear
     // error when no node is left. Status payload carries the outcome.
-    let _ = maybe_reconnect(&app, &state, &before, false, "node deletion").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "node deletion").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -1377,7 +1383,7 @@ pub async fn set_active_node(
     }
     state.save_store().await.map_err(err)?;
     // Switching the active node while connected restarts the tunnel on it.
-    let _ = maybe_reconnect(&app, &state, &before, false, "active node change").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "active node change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -1665,7 +1671,7 @@ pub async fn delete_subscription(
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
-    let _ = maybe_reconnect(&app, &state, &before, false, "subscription deletion").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, false, "subscription deletion").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -2281,7 +2287,10 @@ async fn connect_inner(
                 .kill_switch_active
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                firewall::set_blocking(&state.data_dir, false).await;
+                if !firewall::set_blocking(&state.data_dir, false).await {
+                    logs::record(LogLevel::Error, "kill-switch", "could not unblock proxied apps after tunnel verification — they may stay blocked; disconnect to remove firewall rules");
+                    state.status.write().await.error = Some("kill switch could not unblock proxied apps — disconnect to remove its firewall rules".into());
+                }
             }
             // Flip to Connected only if this is still the same session.
             {
@@ -2998,6 +3007,9 @@ pub async fn set_app_rule(
         if let Some(v) = udp_boost {
             rule.udp_boost = v;
         }
+        if action != RoutingAction::Proxy && udp_boost.is_none() {
+            rule.udp_boost = false;
+        }
         rule.node_id = node_id;
         if let Some(v) = routing_mode {
             rule.routing_mode = v;
@@ -3017,7 +3029,7 @@ pub async fn set_app_rule(
     // reconnect; in Wintun mode the rules are baked into the sing-box
     // config, so any rule change reconnects. Otherwise hot-refresh.
     let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
-    let _ = maybe_reconnect(&app, &state, &before, force, "app rule change").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, force, "app rule change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -3049,12 +3061,15 @@ pub async fn bulk_app_rule(
                     ..Default::default()
                 });
             rule.action = action;
+            if action != RoutingAction::Proxy {
+                rule.udp_boost = false;
+            }
             store.app_rules.insert(id, rule);
         }
     }
     state.save_store().await.map_err(err)?;
     let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
-    let _ = maybe_reconnect(&app, &state, &before, force, "app rule change").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, force, "app rule change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -3087,7 +3102,7 @@ pub async fn delete_custom_app(
     }
     state.save_store().await.map_err(err)?;
     let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
-    let _ = maybe_reconnect(&app, &state, &before, force, "app removal").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, force, "app removal").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -3144,7 +3159,7 @@ pub async fn add_rule(
     }
     state.save_store().await.map_err(err)?;
     let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
-    let _ = maybe_reconnect(&app, &state, &before, force, "routing rule change").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, force, "routing rule change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -3161,7 +3176,7 @@ pub async fn delete_rule(
     }
     state.save_store().await.map_err(err)?;
     let force = state.store.read().await.settings.tun_mode == TunMode::Wintun;
-    let _ = maybe_reconnect(&app, &state, &before, force, "routing rule change").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, force, "routing rule change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -3237,7 +3252,7 @@ pub async fn update_settings(
         || dns_changed
         || kill_switch_changed;
     if before.was_active {
-        let _ = maybe_reconnect(&app, &state, &before, force, "settings change").await;
+        if let Err(e) = maybe_reconnect(&app, &state, &before, force, "settings change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     } else {
         // Disconnected: keep an already-running mixed proxy on the new
         // listener settings; everything else applies at next connect.
@@ -3279,7 +3294,7 @@ pub async fn import_backup(
     logs::record(LogLevel::Info, "backup", "imported backup");
     // The whole store was replaced: reconnect on the imported state (or
     // disconnect with a clear error if it has no node).
-    let _ = maybe_reconnect(&app, &state, &before, true, "backup import").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, true, "backup import").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 
@@ -3296,7 +3311,7 @@ pub async fn reset_defaults(
     state.save_store().await.map_err(err)?;
     // No nodes survive a reset: this disconnects with a clear error
     // instead of leaving the old tunnel serving deleted configs.
-    let _ = maybe_reconnect(&app, &state, &before, true, "reset to defaults").await;
+    if let Err(e) = maybe_reconnect(&app, &state, &before, true, "reset to defaults").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     full_state(&state).await
 }
 

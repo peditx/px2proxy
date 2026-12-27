@@ -47,7 +47,7 @@ pub const TCP: u8 = 6;
 pub const UDP: u8 = 17;
 
 /// Don't rescan the system tables more often than this on lookup misses.
-const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const SNAPSHOT_MIN_INTERVAL: Duration = Duration::from_millis(5);
 /// PIDs are reused by Windows; re-resolve names (and re-validate the process
 /// creation time) after this long. Kept short: a stale name routes the new
 /// owner's traffic by the old owner's rule.
@@ -59,7 +59,7 @@ const NAME_FAIL_TTL: Duration = Duration::from_secs(1);
 /// parent is kept until the child's creation time changes (PID reuse).
 const PARENT_FAIL_TTL: Duration = Duration::from_secs(10);
 /// Rate limit for [`ProcessMap::recheck`].
-const RECHECK_MIN_INTERVAL: Duration = Duration::from_millis(20);
+const RECHECK_MIN_INTERVAL: Duration = Duration::from_millis(2);
 
 /// One row of a system TCP/UDP owner table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

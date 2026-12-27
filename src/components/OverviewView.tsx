@@ -119,6 +119,8 @@ const STREAM_DECK_IDS = [
   'fortnite',
   'minecraft',
   'discord',
+  'overwatch2',
+  'battlenet',
   'steam',
   'epic',
   'chatgpt',
@@ -307,7 +309,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               {/* Main physical tactile Connect button */}
               <button
                 onClick={onToggleConnection}
-                disabled={isConnecting}
+                disabled={false}
                 aria-label={isConnected ? t.disconnect : t.connect}
                 className={`group relative flex h-36 w-36 flex-col items-center justify-center gap-1.5 rounded-full border-2 transition-all duration-200 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#A3E635]/40 ${
                   isConnected
@@ -328,7 +330,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               </button>
             </div>
 
-            {connectError && !isConnecting && !isConnected && (
+            {connectError && (
               <div
                 role="alert"
                 className="relative z-10 mx-auto mt-1 max-w-md rounded-lg border border-[#7F1D1D] bg-[#2A0E0E]/90 px-3 py-2 text-center text-xs leading-snug text-[#FCA5A5]"
@@ -409,7 +411,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     {activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}
                   </span>
                   <span aria-hidden="true">/</span>
-                  <span>{activeNode.core === 'aether' ? 'aether' : settings.coreEngine}</span>
+                  <span>{activeNode.core}</span>
                   <span aria-hidden="true">/</span>
                   <span>{settings.tunMode}</span>
                   <span aria-hidden="true">/</span>

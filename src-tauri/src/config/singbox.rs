@@ -909,7 +909,7 @@ fn config_multi_inner(
     // dns_config), never via `direct`: a connected client must not leak
     // the names it meant to resolve through the tunnel.
     let mut root = json!({
-        "log": {"disabled": false, "level": "warn", "timestamp": true},
+        "log": {"disabled": false, "level": "info", "timestamp": true},
         "dns": dns_config(settings, store, catalog, active_tag.as_deref(), &tag_map, &domain_groups, tun, split),
         "inbounds": inbounds,
         "outbounds": outbounds,

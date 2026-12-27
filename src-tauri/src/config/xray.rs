@@ -54,13 +54,17 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
                     _ => Value::Null,
                 }
             };
-            let mut user = json!({"id": uuid, "encryption": "none"});
+            // Xray >= 26.12.22 removed nested settings.vnext[]; flat
+            // settings (address/port/id/encryption/flow) is required.
+            let mut settings = json!({
+                "address": server, "port": port, "id": uuid, "encryption": "none"
+            });
             if !flow.is_null() {
-                user["flow"] = flow;
+                settings["flow"] = flow;
             }
             let ob = json!({
                 "protocol": "vless",
-                "settings": {"vnext": [{"address": server, "port": port, "users": [user]}]},
+                "settings": settings,
                 "streamSettings": stream_settings(&f, network),
             });
             Ok(ob)
@@ -70,7 +74,7 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             let network = network_name(&f);
             let ob = json!({
                 "protocol": "vmess",
-                "settings": {"vnext": [{"address": server, "port": port, "users": [{"id": uuid, "alterId": f.alter_id.unwrap_or(0), "security": f.cipher.clone().unwrap_or_else(|| "auto".into())}]}]},
+                "settings": {"address": server, "port": port, "id": uuid, "security": f.cipher.clone().unwrap_or_else(|| "auto".into())},
                 "streamSettings": stream_settings(&f, network),
             });
             Ok(ob)
@@ -80,7 +84,7 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             let network = network_name(&f);
             Ok(json!({
                 "protocol": "trojan",
-                "settings": {"servers": [{"address": server, "port": port, "password": password}]},
+                "settings": {"address": server, "port": port, "password": password},
                 "streamSettings": stream_settings(&f, network),
             }))
         }
@@ -89,7 +93,7 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             let password = f.password.clone().ok_or_else(|| anyhow::anyhow!("missing password"))?;
             Ok(json!({
                 "protocol": "shadowsocks",
-                "settings": {"servers": [{"address": server, "port": port, "method": method, "password": password, "udp": true}]}
+                "settings": {"address": server, "port": port, "method": method, "password": password, "udp": true}
             }))
         }
         other => anyhow::bail!("{} is not supported by xray-core; use sing-box", other_label(other)),
@@ -115,7 +119,14 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     let mut ss = json!({"network": network, "security": security});
 
     if security == "tls" || security == "reality" {
-        let tls = json!({"serverName": f.sni.clone().unwrap_or_default(), "allowInsecure": f.allow_insecure.unwrap_or(false), "fingerprint": f.fingerprint.clone().unwrap_or_default()});
+        // allowInsecure was removed from Xray (fatal when true in
+        // 26.x); never emit it. Certificate verification stays on.
+        let mut tls = json!({"serverName": f.sni.clone().unwrap_or_default(), "fingerprint": f.fingerprint.clone().unwrap_or_default()});
+        if f.allow_insecure == Some(true) {
+            if let Some(sni) = f.sni.as_deref().filter(|s| !s.is_empty()) {
+                tls["verifyPeerCertByName"] = json!(sni);
+            }
+        }
         ss["tlsSettings"] = tls;
     }
     if security == "reality" {
@@ -175,5 +186,36 @@ mod tests {
         assert_eq!(ss["xhttpSettings"]["path"], "/xhttp");
         assert_eq!(ss["xhttpSettings"]["host"], "cdn.example.com");
         assert_eq!(ss["xhttpSettings"]["mode"], "packet-up");
+    }
+
+    #[test]
+    fn all_outbounds_use_flat_settings_no_legacy_nesting() {
+        // Xray 26.12.22 rejects settings.vnext[] / settings.servers[]
+        // (exit 23) and allowInsecure:true. Every protocol we emit
+        // must be flat.
+        let uris = [
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.com&allowInsecure=1#V",
+            "trojan://secret@1.2.3.4:443?security=tls&sni=example.com#T",
+            "ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388#S",
+        ];
+        for uri in uris {
+            let node = parse_uri(uri).unwrap().unwrap();
+            let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+            let text = cfg.to_string();
+            assert!(!text.contains("vnext"), "{uri}: {text}");
+            assert!(!text.contains("\"servers\""), "{uri}: {text}");
+            assert!(!text.contains("allowInsecure"), "{uri}: {text}");
+            let settings = &cfg["outbounds"][0]["settings"];
+            assert_eq!(settings["address"], "1.2.3.4", "{uri}");
+            assert!(settings["port"].is_number(), "{uri}");
+        }
+        // VMess via manual fields (share-link form varies).
+        let mut node = xhttp_node();
+        node.protocol = ProtocolType::Vmess;
+        let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+        let settings = &cfg["outbounds"][0]["settings"];
+        assert!(settings.get("vnext").is_none());
+        assert_eq!(settings["address"], "1.2.3.4");
+        assert!(settings["id"].is_string());
     }
 }

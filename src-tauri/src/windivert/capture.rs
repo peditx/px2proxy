@@ -61,8 +61,9 @@
 //! Adapted from pingless (MIT License, (c) 2026 Del-Iternenko),
 //! https://github.com/Del-Iternenko/pingless — `openlag-capture/src/capture.rs`.
 
+use crate::logs;
 use crate::models::{
-    AppRoutingMode, ProcessTraffic, ProtocolRoute, RoutingAction, RoutingMode, RuleListType,
+    AppRoutingMode, LogLevel, ProcessTraffic, ProtocolRoute, RoutingAction, RoutingMode, RuleListType,
     RuleType, ServiceApp, Store, WdStats,
 };
 use crate::windivert::packet::{
@@ -1554,6 +1555,7 @@ struct Shared {
     tcp_redirected: AtomicU64,
     /// Rate limiter for DNS failure/event logs: (last logged, suppressed).
     dns_log: Mutex<(Option<Instant>, u64)>,
+    flow_log: Mutex<(Option<Instant>, u64)>,
     /// Self-reference so capture threads (which own the Arc) can hand it to
     /// spawned UDP flow tasks. Set once in [`start`].
     me: std::sync::OnceLock<std::sync::Weak<Shared>>,
@@ -1641,6 +1643,7 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
         queue_drops: AtomicU64::new(0),
         tcp_redirected: AtomicU64::new(0),
         dns_log: Mutex::new((None, 0)),
+        flow_log: Mutex::new((None, 0)),
         me: std::sync::OnceLock::new(),
     });
     let _ = shared.me.set(std::sync::Arc::downgrade(&shared));
@@ -2020,6 +2023,24 @@ impl Shared {
         }
     }
 
+    fn log_flow(&self, msg: String) {
+        let now = Instant::now();
+        let mut state = self.flow_log.lock();
+        match state.0 {
+            Some(last) if now - last < Duration::from_millis(250) => { state.1 += 1; }
+            _ => {
+                let suppressed = std::mem::take(&mut state.1);
+                state.0 = Some(now);
+                drop(state);
+                if suppressed > 0 {
+                    logs::record(LogLevel::Info, "flow", format!("{msg} (+{suppressed} flow decision(s) suppressed)"));
+                } else {
+                    logs::record(LogLevel::Info, "flow", msg);
+                }
+            }
+        }
+    }
+
     /// Kill-switch gate while the engine is stopping (see
     /// [`RuleSet::stopping_decision`]).
     fn stopping_guard(&self, rules: &RuleSet, decision: Decision) -> Decision {
@@ -2367,6 +2388,10 @@ impl Shared {
                 }
             ));
         }
+        self.log_flow(format!(
+            "udp {} -> {} verdict={:?} socks={:?} pid={:?}",
+            if name.is_empty() { "unknown" } else { &name }, udp.dst, decision.action, decision.socks, pid
+        ));
         match decision.action {
             Action::Direct => {
                 self.direct_packets.fetch_add(1, Ordering::Relaxed);
@@ -2521,6 +2546,10 @@ impl Shared {
             }
         };
         let verdict = verdict.expect("port 53 yields a DNS verdict");
+        self.log_flow(format!(
+            "dns {} qname={} -> {} verdict={:?} socks={:?}",
+            if name.is_empty() { "unknown" } else { &name }, qname.unwrap_or("?"), dst, decision.action, decision.socks
+        ));
         match decision.action {
             Action::Direct => {
                 self.direct_packets.fetch_add(1, Ordering::Relaxed);
@@ -2657,6 +2686,12 @@ impl Shared {
                     .is_some_and(|f| f.generation == generation);
             if !cached_direct {
                 let owner = self.tcp_owner_decision(t.src, t.dst, is_syn);
+                if is_syn {
+                    self.log_flow(format!(
+                        "tcp {} -> {} verdict={:?} socks={:?} pid={:?}",
+                        owner.name.as_deref().unwrap_or("unknown"), t.dst, owner.decision.action, owner.decision.socks, owner.pid
+                    ));
+                }
                 match owner.decision.action {
                     Action::Proxy if is_syn => {
                         // The entry stores this program's node endpoint; the
@@ -2707,6 +2742,11 @@ impl Shared {
                         // Remember the verdict (excluded/core flows too,
                         // so their packets stay one map lookup) until the
                         // rules change.
+                        if owner.name.is_none() && !owner.excluded {
+                            // Unknown owner: never pin a Direct verdict;
+                            // next packet re-attributes (burst sockets).
+                            return false;
+                        }
                         let mut direct = self.direct_tcp.lock();
                         if direct.len() > 16_384 && !direct.contains_key(&(t.src, t.dst)) {
                             direct.clear();
@@ -2987,85 +3027,51 @@ async fn dns_tcp_flow(
     exe: String,
     mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
 ) {
-    let clean = SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT);
-    loop {
-        let mut stream = match socks::connect(socks, clean).await {
-            Ok(s) => s,
-            Err(e) => {
-                shared.log_dns(format!(
-                    "dns: clean-resolver connect via {socks} failed for {}: {e:#}",
-                    if exe.is_empty() {
-                        "unknown program"
-                    } else {
-                        &exe
-                    }
-                ));
-                // Drain for a second so the queue cannot fill with stale queries
-                // while the tunnel is down, then retry.
-                let retry = tokio::time::sleep(Duration::from_secs(1));
-                tokio::pin!(retry);
-                loop {
-                    tokio::select! {
-                        _ = &mut retry => break,
-                        m = rx.recv() => if m.is_none() { return },
-                    }
-                }
-                continue;
-            }
-        };
-        // Relay queries one at a time over this reused connection; a broken
-        // or silent connection drops the in-flight query and reconnects.
-        // The per-query bound matters: without it one wedged resolver
-        // connection stalls every later query behind it in the queue.
-        loop {
-            let Some((_dst, payload)) = rx.recv().await else {
-                return; // engine gone
-            };
-            // DNS-over-TCP framing: 2-byte big-endian length prefix.
-            let mut req = Vec::with_capacity(payload.len() + 2);
-            req.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-            req.extend_from_slice(&payload);
-            let exchange = async {
-                stream.write_all(&req).await.ok()?;
-                let mut len_buf = [0u8; 2];
-                stream.read_exact(&mut len_buf).await.ok()?;
-                let len = u16::from_be_bytes(len_buf) as usize;
-                let mut resp = vec![0u8; len];
-                stream.read_exact(&mut resp).await.ok()?;
-                Some(resp)
-            };
-            let resp = match tokio::time::timeout(Duration::from_secs(5), exchange).await {
-                Ok(Some(resp)) => resp,
-                _ => {
-                    shared.log_dns(format!(
-                        "dns: clean-resolver exchange failed/timed out for {} (query dropped, not leaked direct)",
-                        if exe.is_empty() { "unknown program" } else { &exe }
-                    ));
+    // Parallel per-query relay: svchost shares one socket for many
+    // programs, so a serial relay head-of-line blocks every query
+    // behind one slow exchange. Each query gets its own connection
+    // through the node SOCKS (retry once on a fresh connection).
+    while let Some((_dst, payload)) = rx.recv().await {
+        let shared = shared.clone();
+        let exe = exe.clone();
+        tokio::spawn(async move {
+            let clean = SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT);
+            let mut resp = None;
+            for _ in 0..2 {
+                let exchange = async {
+                    let mut stream = socks::connect(socks, clean).await.ok()?;
+                    let mut req = Vec::with_capacity(payload.len() + 2);
+                    req.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                    req.extend_from_slice(&payload);
+                    stream.write_all(&req).await.ok()?;
+                    let mut len_buf = [0u8; 2];
+                    stream.read_exact(&mut len_buf).await.ok()?;
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut buf = vec![0u8; len];
+                    stream.read_exact(&mut buf).await.ok()?;
+                    Some(buf)
+                };
+                if let Ok(Some(r)) = tokio::time::timeout(Duration::from_secs(5), exchange).await {
+                    resp = Some(r);
                     break;
                 }
+            }
+            let Some(resp) = resp else {
+                shared.log_dns(format!(
+                    "dns: clean-resolver exchange via {socks} failed/timed out for {} (query dropped, not leaked direct)",
+                    if exe.is_empty() { "unknown program" } else { &exe }
+                ));
+                return;
             };
             record_dns_answer(&shared, &resp);
-            let strip = shared
-                .flows
-                .lock()
-                .get(&key)
-                .is_some_and(|f| f.dns_strip_aaaa);
+            let strip = shared.flows.lock().get(&key).is_some_and(|f| f.dns_strip_aaaa);
             let resp = if strip {
-                match strip_dns_aaaa(&resp) {
-                    Some(stripped) => stripped,
-                    None => {
-                        shared.log_dns(
-                            "dns: AAAA strip failed, forwarding clean-resolver answer as-is".into(),
-                        );
-                        resp
-                    }
-                }
+                strip_dns_aaaa(&resp).unwrap_or(resp)
             } else {
                 resp
             };
-            // The answer must appear to come from the program's own DNS server.
             shared.inject_udp(&key, key.remote, &resp, &exe);
-        }
+        });
     }
 }
 
@@ -3090,7 +3096,7 @@ async fn udp_flow_task(
         let assoc = match socks::Association::open(socks).await {
             Ok(a) => a,
             Err(e) => {
-                log::debug!("udp flow {key:?}: association open failed: {e:#}");
+                log::warn!("udp flow {key:?} exe={exe}: SOCKS UDP association via {socks} failed: {e:#}");
                 // Keep draining so the queue does not fill with stale packets.
                 let retry = tokio::time::sleep(Duration::from_secs(1));
                 tokio::pin!(retry);

@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS: ProxySettings = {
   localHost: '127.0.0.1',
   localPort: 2080,
   coreEngine: 'sing-box',
-  tunMode: 'wintun',
+  tunMode: 'windivert',
   tunMtu: 1400,
   tunAddress: '172.19.0.1/30',
   routingMode: 'split',
@@ -152,6 +152,20 @@ export default function App() {
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
   // Persistent connection error (never a silent failure / tiny toast).
   const [connectError, setConnectError] = useState<string | null>(null);
+  const [pendingMutations, setPendingMutations] = useState(0);
+  const appRulesRef = useRef(appRules);
+  appRulesRef.current = appRules;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const mutationQueue = useRef<Promise<unknown>>(Promise.resolve());
+  // Serialize backend mutations: rapid dashboard clicks must not queue
+  // N full tunnel restarts or revert each other via stale closures.
+  const enqueueMutation = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    setPendingMutations((n) => n + 1);
+    const run = mutationQueue.current.then(fn, fn);
+    mutationQueue.current = run.catch(() => undefined);
+    return run.finally(() => setPendingMutations((n) => Math.max(0, n - 1)));
+  }, []);
 
   const showWindowHint = useCallback((msg: string) => {
     setWindowNotice(msg);
@@ -159,6 +173,7 @@ export default function App() {
   }, []);
 
   const applyFull = useCallback((fs: FullState) => {
+    if (fs.status.status === 'error' && fs.status.error) setConnectError(fs.status.error);
     setCustomServices(fs.store.customServices);
     setAppRules(fs.store.appRules);
     setNodes(fs.store.nodes);
@@ -312,11 +327,15 @@ export default function App() {
   }, []);
 
   const handleToggleConnection = useCallback(async () => {
-    if (busy || status.status === 'connecting') return;
+    const disconnecting =
+      status.status === 'connected' ||
+      status.status === 'reconnecting' ||
+      status.status === 'connecting';
+    if (busy && !disconnecting) return;
     setBusy(true);
     setConnectError(null);
     try {
-      if (status.status === 'connected' || status.status === 'reconnecting') {
+      if (disconnecting) {
         setStatus(await api.disconnect());
         setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false });
       } else {
@@ -414,28 +433,47 @@ export default function App() {
   // (assigned config, routing preset, per-protocol routes/configs).
   const saveAppRule = useCallback(
     async (id: string, patch: Partial<AppRuleState>) => {
-      const cur = appRules[id];
+      // Optimistic: reflect the click instantly (dashboard selections
+      // must never look dead while a reconnect runs), then serialize
+      // the backend write through the mutation queue. The tuple sent
+      // is read from the latest ref at execution time, so rapid
+      // clicks merge instead of reverting each other.
       const svc = allServices.find((x) => x.id === id);
-      applyFull(
-        await api.setAppRule(
-          id,
-          patch.action ?? cur?.action ?? 'direct',
-          patch.udpBoost ?? cur?.udpBoost ?? null,
-          patch.nodeId !== undefined ? patch.nodeId : (cur?.nodeId ?? null),
-          // First time this app gets a rule, apply its preset (Overwatch
-          // full, Fortnite/CS2/Dota 2/GTA V gameplay-direct).
-          patch.routingMode ??
-            cur?.routingMode ??
-            svc?.defaultRoutingMode ??
-            'full',
-          patch.tcpRoute ?? cur?.tcpRoute ?? 'config',
-          patch.udpRoute ?? cur?.udpRoute ?? 'config',
-          patch.tcpNodeId !== undefined ? patch.tcpNodeId : (cur?.tcpNodeId ?? null),
-          patch.udpNodeId !== undefined ? patch.udpNodeId : (cur?.udpNodeId ?? null),
-        ),
+      const prev = appRulesRef.current[id];
+      const merged: AppRuleState = Object.assign(
+        {
+          action: 'direct' as const,
+          udpBoost: false,
+          bytesDown: 0,
+          bytesUp: 0,
+          routingMode: svc?.defaultRoutingMode ?? ('full' as const),
+          tcpRoute: 'config' as const,
+          udpRoute: 'config' as const,
+        },
+        prev,
+        patch,
       );
+      if (merged.action !== 'proxy' && patch.udpBoost === undefined) merged.udpBoost = false;
+      appRulesRef.current = { ...appRulesRef.current, [id]: merged };
+      setAppRules(appRulesRef.current);
+      await enqueueMutation(async () => {
+        const cur = appRulesRef.current[id] ?? merged;
+        applyFull(
+          await api.setAppRule(
+            id,
+            cur.action,
+            cur.udpBoost ?? null,
+            cur.nodeId ?? null,
+            cur.routingMode ?? svc?.defaultRoutingMode ?? 'full',
+            cur.tcpRoute ?? 'config',
+            cur.udpRoute ?? 'config',
+            cur.tcpNodeId ?? null,
+            cur.udpNodeId ?? null,
+          ),
+        );
+      });
     },
-    [applyFull, appRules, allServices],
+    [applyFull, allServices, enqueueMutation],
   );
 
   const handleSetAppAction = useCallback(
@@ -464,7 +502,7 @@ export default function App() {
 
   const handleToggleAppQuick = useCallback(
     async (id: string) => {
-      const current = appRules[id]?.action ?? 'direct';
+      const current = appRulesRef.current[id]?.action ?? 'direct';
       void handleSetAppAction(id, current === 'proxy' ? 'direct' : 'proxy');
     },
     [appRules, handleSetAppAction],
@@ -531,7 +569,7 @@ export default function App() {
 
   const handleToggleUdp = useCallback(
     async (id: string) => {
-      const cur = appRules[id];
+      const cur = appRulesRef.current[id];
       try {
         await saveAppRule(id, { udpBoost: !(cur?.udpBoost ?? false) });
       } catch (e) {
@@ -543,13 +581,31 @@ export default function App() {
 
   const handleBulkAction = useCallback(
     async (ids: string[], action: RoutingAction) => {
+      const next = { ...appRulesRef.current };
+      for (const id of ids) {
+        const svc = allServices.find((x) => x.id === id);
+        next[id] = {
+          action,
+          udpBoost: action === 'proxy' ? Boolean(svc?.udpRecommended) : false,
+          bytesDown: next[id]?.bytesDown ?? 0,
+          bytesUp: next[id]?.bytesUp ?? 0,
+          routingMode: next[id]?.routingMode ?? svc?.defaultRoutingMode ?? 'full',
+          tcpRoute: next[id]?.tcpRoute ?? 'config',
+          udpRoute: next[id]?.udpRoute ?? 'config',
+          nodeId: next[id]?.nodeId ?? null,
+          tcpNodeId: next[id]?.tcpNodeId ?? null,
+          udpNodeId: next[id]?.udpNodeId ?? null,
+        };
+      }
+      appRulesRef.current = next;
+      setAppRules(next);
       try {
-        applyFull(await api.bulkAppRule(ids, action));
+        await enqueueMutation(async () => applyFull(await api.bulkAppRule(ids, action)));
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, showWindowHint, allServices, enqueueMutation],
   );
 
   const handleToggleCategoryPreset = useCallback(
@@ -627,16 +683,18 @@ export default function App() {
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<ProxySettings>) => {
+      settingsRef.current = { ...settingsRef.current, ...patch };
+      setSettings(settingsRef.current);
       try {
-        applyFull(await api.updateSettings(patch as Record<string, unknown>));
+        await enqueueMutation(async () =>
+          applyFull(await api.updateSettings(patch as Record<string, unknown>)),
+        );
       } catch (e) {
-        // Validation rejected the patch: show the reason and revert the
-        // controls to the persisted settings.
         showWindowHint(String(e));
         void reload();
       }
     },
-    [applyFull, reload, showWindowHint],
+    [applyFull, reload, showWindowHint, enqueueMutation],
   );
 
   // Rule/settings changes while connected are applied by the backend
@@ -673,18 +731,13 @@ export default function App() {
 
   const handleSelectNode = useCallback(
     async (id: string) => {
-      if (busy) return;
-      setBusy(true);
+      setActiveNodeId(id);
       try {
-        // The backend restarts the tunnel on the new node when connected
-        // (status comes back Connecting, then the gate flips it).
-        applyFull(await api.setActiveNode(id));
-        if (settings.healthCheckEnabled) void handleRunHealthCheck();
+        await enqueueMutation(async () => applyFull(await api.setActiveNode(id)));
+        if (settingsRef.current.healthCheckEnabled) void handleRunHealthCheck();
       } catch (e) {
         showWindowHint(String(e));
         void reload();
-      } finally {
-        setBusy(false);
       }
     },
     [
@@ -788,7 +841,7 @@ export default function App() {
             px2<span className="text-[#A3E635]">proxy</span>
           </span>
           <span className="hidden sm:inline font-mono text-[10px] text-[#6C7787]">
-            {settings.coreEngine} · {settings.tunMode}
+            {status.core ?? settings.coreEngine} · {settings.tunMode}{pendingMutations > 0 ? ` · applying ${pendingMutations}…` : ''}
           </span>
           {admin ? (
             <span className="hidden md:inline-flex items-center gap-1 font-mono text-[10px] text-[#A3E635]/90">
@@ -918,6 +971,26 @@ export default function App() {
         {/* Scrollable Content Viewport */}
         <main className="gaming-grid-bg flex-1 overflow-y-auto bg-[#07090D] p-4 sm:p-5">
           <div className="mx-auto max-w-6xl">
+            {(connectError || status.error) && status.status !== 'connected' && (
+              <div role="alert" className="mb-4 rounded-xl border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-2.5 text-xs text-[#FCA5A5]">
+                <span className="font-semibold">{t.connectFailed}: </span>
+                <span className="break-words">{connectError ?? status.error}</span>
+              </div>
+            )}
+            {Object.entries(status.nodeErrors ?? ({} as Record<string, string>)).length > 0 && (
+              <div role="alert" className="mb-4 rounded-xl border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-2.5 text-xs text-[#FCA5A5]">
+                {Object.entries(status.nodeErrors ?? {}).map(([id, err]) => (
+                  <div key={id} className="break-words">
+                    {nodes.find((n) => n.id === id)?.name ?? id}: {err}
+                  </div>
+                ))}
+              </div>
+            )}
+            {pendingMutations > 0 && (
+              <div className="mb-4 rounded-xl border border-[#334155] bg-[#0D1219] px-3 py-2 text-xs text-[#CBD5E1]">
+                Applying {pendingMutations} change{pendingMutations === 1 ? '' : 's'}…
+              </div>
+            )}
             {isReconnecting && (
               <div className="mb-4 flex flex-wrap items-center gap-2.5 rounded-xl border border-[#F59E0B]/40 bg-[#1C1608] px-3 py-2.5 text-xs text-[#FCD34D]">
                 <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />

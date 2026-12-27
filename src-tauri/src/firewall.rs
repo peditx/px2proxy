@@ -437,6 +437,8 @@ pub async fn apply(data_dir: &Path, programs: &[String]) -> ApplyOutcome {
         programs.truncate(MAX_PROGRAMS);
     }
     if programs.is_empty() {
+        // Never leave a previous session's rules blocking.
+        remove(data_dir, true).await;
         // No global fallback: a global/DNS block would break core
         // bootstrap and direct DNS (see module docs). Say so honestly.
         logs::record(
@@ -491,6 +493,9 @@ pub async fn apply(data_dir: &Path, programs: &[String]) -> ApplyOutcome {
         // Different set: remove the old rules before arming the new.
         remove(data_dir, true).await;
     }
+    // Delete any leftover/duplicate rules with our prefix first:
+    // netsh allows duplicate names and set/delete then hit only one.
+    remove(data_dir, true).await;
     let specs = rule_specs(&programs);
     let backup = FirewallBackup {
         version: 1,
@@ -582,6 +587,12 @@ pub async fn set_blocking(data_dir: &Path, blocking: bool) -> bool {
                 ),
             );
         }
+    }
+    if !all_ok && !blocking {
+        // A rule we cannot disable must not keep blocking proxied
+        // apps while the tunnel is verified: delete them outright.
+        logs::record(LogLevel::Warn, "kill-switch", "could not disable kill-switch rules — deleting them so proxied apps are not blocked while connected");
+        return remove(data_dir, true).await;
     }
     if all_ok {
         logs::record(
@@ -704,7 +715,10 @@ mod tests {
             r"C:\Games\Overwatch.exe".to_string(),
             r"D:\Steam\steamapps\common\CS2\cs2.exe".to_string(),
         ];
-        let specs = rule_specs(&programs);
+        // Delete any leftover/duplicate rules with our prefix first:
+    // netsh allows duplicate names and set/delete then hit only one.
+    remove(data_dir, true).await;
+    let specs = rule_specs(&programs);
         assert_eq!(specs.len(), 6);
         assert_eq!(specs, rule_specs(&programs));
         for spec in &specs {
