@@ -775,7 +775,12 @@ async fn inject_domain_ips(rules: &mut crate::windivert::capture::RuleSet, proxy
             && !rules.insert_domain_ips_ttl(
                 domain,
                 ips.iter()
-                    .map(|r| (r.ip, std::time::Duration::from_secs(u64::from(r.ttl_secs)))),
+                    .map(|r| {
+                        (
+                            r.ip,
+                            std::time::Duration::from_secs(u64::from(r.ttl_secs.unwrap_or(300))),
+                        )
+                    }),
             )
         {
             logs::record(
