@@ -19,6 +19,7 @@ export type ViewTab =
   | 'profiles'
   | 'routes'
   | 'logs'
+  | 'diagnostics'
   | 'settings'
   | 'help';
 

@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Gamepad2,
   HelpCircle,
   LayoutDashboard,
   Minus,
+  RefreshCw,
   Route,
   ScanSearch,
   ScrollText,
@@ -38,6 +40,7 @@ import { AppsCatalogView } from './components/AppsCatalogView';
 import { NodesView } from './components/NodesView';
 import { RoutingView } from './components/RoutingView';
 import { LogsView } from './components/LogsView';
+import { DiagnosticsView } from './components/DiagnosticsView';
 import { SettingsView } from './components/SettingsView';
 import { HelpView } from './components/HelpView';
 import { ImportProfileModal } from './components/ImportProfileModal';
@@ -192,7 +195,7 @@ export default function App() {
         .then((s) => {
           setStatus(s);
           if (s.status === 'error' && s.error) setConnectError(s.error);
-          if (s.status === 'connected') setConnectError(null);
+          if (s.status === 'connected' || s.status === 'reconnecting') setConnectError(null);
         })
         .catch(() => undefined);
     }, 1000);
@@ -219,7 +222,8 @@ export default function App() {
 
   const t = TRANSLATIONS[settings.language];
   const isConnected = status.status === 'connected';
-  const isConnecting = status.status === 'connecting' || busy;
+  const isReconnecting = status.status === 'reconnecting';
+  const isConnecting = status.status === 'connecting' || isReconnecting || busy;
 
   useEffect(() => {
     document.documentElement.dir = settings.language === 'fa' ? 'rtl' : 'ltr';
@@ -312,7 +316,7 @@ export default function App() {
     setBusy(true);
     setConnectError(null);
     try {
-      if (status.status === 'connected') {
+      if (status.status === 'connected' || status.status === 'reconnecting') {
         setStatus(await api.disconnect());
         setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false });
       } else {
@@ -364,6 +368,7 @@ export default function App() {
         if (e.key === '4') setActiveTab('profiles');
         if (e.key === '5') setActiveTab('routes');
         if (e.key === '6') setActiveTab('logs');
+        if (e.key === '7') setActiveTab('diagnostics');
         if (e.key === ',') {
           e.preventDefault();
           setActiveTab('settings');
@@ -745,6 +750,7 @@ export default function App() {
     { id: 'profiles', icon: Server },
     { id: 'routes', icon: Route },
     { id: 'logs', icon: ScrollText },
+    { id: 'diagnostics', icon: Activity },
     { id: 'settings', icon: Settings },
     { id: 'help', icon: HelpCircle },
   ];
@@ -854,8 +860,22 @@ export default function App() {
             <div className="chamfer-sm border border-[#1E2736] bg-[#07090D] p-3 space-y-1.5">
               <div className="flex items-center justify-between text-[10px] font-mono uppercase">
                 <span className="text-[#6C7787]">State</span>
-                <span className={isConnected ? 'font-bold text-[#A3E635]' : 'text-[#8B97AA]'}>
-                  {isConnecting ? 'SYNC' : isConnected ? 'ACTIVE' : 'IDLE'}
+                <span
+                  className={
+                    isConnected
+                      ? 'font-bold text-[#A3E635]'
+                      : isReconnecting
+                        ? 'font-bold text-[#F59E0B]'
+                        : 'text-[#8B97AA]'
+                  }
+                >
+                  {isReconnecting
+                    ? `RETRY${status.reconnectAttempt ? ` ${status.reconnectAttempt}` : ''}`
+                    : isConnecting
+                      ? 'SYNC'
+                      : isConnected
+                        ? 'ACTIVE'
+                        : 'IDLE'}
                 </span>
               </div>
               <div className="truncate font-display text-xs font-semibold text-[#F1F5F9]">
@@ -865,6 +885,12 @@ export default function App() {
                 <span>{activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}</span>
                 <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
               </div>
+              {status.killSwitchActive && (
+                <div className="flex items-center gap-1 text-[10px] font-semibold text-[#F59E0B]">
+                  <Shield className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{t.killSwitchActive}</span>
+                </div>
+              )}
               {status.dnsPath && (
                 <div
                   className="truncate font-mono text-[10px] text-[#6C7787]"
@@ -892,6 +918,30 @@ export default function App() {
         {/* Scrollable Content Viewport */}
         <main className="gaming-grid-bg flex-1 overflow-y-auto bg-[#07090D] p-4 sm:p-5">
           <div className="mx-auto max-w-6xl">
+            {isReconnecting && (
+              <div className="mb-4 flex flex-wrap items-center gap-2.5 rounded-xl border border-[#F59E0B]/40 bg-[#1C1608] px-3 py-2.5 text-xs text-[#FCD34D]">
+                <RefreshCw className="h-4 w-4 shrink-0 animate-spin" />
+                <span className="min-w-0 flex-1 break-words">
+                  <span className="font-semibold">{t.reconnecting}</span>
+                  {status.reconnectAttempt !== undefined && status.reconnectAttempt > 0 && (
+                    <span className="ms-1.5 font-mono tnum">
+                      {t.reconnectAttempt.replace('{attempt}', String(status.reconnectAttempt))}
+                    </span>
+                  )}
+                  {status.reconnectReason && (
+                    <span dir="ltr" className="ms-1.5 break-words font-mono text-[11px]">
+                      {status.reconnectReason}
+                    </span>
+                  )}
+                </span>
+                <button
+                  onClick={() => void handleToggleConnection()}
+                  className="shrink-0 rounded-lg border border-[#F59E0B]/50 px-2.5 py-1 font-display text-[10px] font-bold uppercase tracking-wide text-[#FCD34D] hover:bg-[#2A2008]"
+                >
+                  {t.disconnect}
+                </button>
+              </div>
+            )}
             {activeTab === 'home' && (
               <OverviewView
                 t={t}
@@ -981,9 +1031,13 @@ export default function App() {
                 sanitizeEnabled={settings.sanitizeLogs}
                 services={allServices}
                 appRules={appRules}
+                appTraffic={status.appTraffic}
+                appTrafficNote={status.appTrafficNote}
                 onClearLogs={handleClearLogs}
               />
             )}
+
+            {activeTab === 'diagnostics' && <DiagnosticsView t={t} />}
 
             {activeTab === 'settings' && (
               <SettingsView
@@ -1011,7 +1065,7 @@ export default function App() {
 
       {/* Mobile Bottom Nav */}
       <nav className="flex md:hidden h-12 shrink-0 items-center justify-around border-t border-[#1C2432] bg-[#0B0E14] px-1">
-        {navItems.slice(0, 6).map(({ id, icon: Icon }) => {
+        {navItems.slice(0, 7).map(({ id, icon: Icon }) => {
           const active = activeTab === id;
           return (
             <button

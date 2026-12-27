@@ -4,6 +4,7 @@ use crate::proxy::{RunningProxy, UpstreamRef};
 use crate::store::StoreFile;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
@@ -94,6 +95,19 @@ pub struct AppState {
     pub system_proxy_backup: Mutex<Option<SystemProxyBackup>>,
     pub health: RwLock<HealthSnapshot>,
     pub log_tx: broadcast::Sender<crate::models::LogEntry>,
+    /// True after the user explicitly disconnects, until the next manual
+    /// (or settings/mutation-triggered) connect. Auto-reconnect must
+    /// never resurrect a connection the user just killed.
+    pub user_disconnect: AtomicBool,
+    /// Bumped on every user-intent change (manual connect, user
+    /// disconnect, mutation-triggered reconnect). Gate watchers and the
+    /// auto-reconnect loop capture it and abort when it moves, so a
+    /// stale watcher can never fight the user's latest action.
+    pub connect_generation: AtomicU64,
+    /// Kill-switch firewall rules are created (armed) right now. Mirrors
+    /// `ConnStatusPayload::kill_switch_active`; kept in state so cleanup
+    /// paths can tell live rules from crash leftovers.
+    pub kill_switch_active: AtomicBool,
 }
 
 impl AppState {
@@ -117,7 +131,34 @@ impl AppState {
             system_proxy_backup: Mutex::new(None),
             health: RwLock::new(HealthSnapshot::default()),
             log_tx,
+            user_disconnect: AtomicBool::new(false),
+            connect_generation: AtomicU64::new(0),
+            kill_switch_active: AtomicBool::new(false),
         }
+    }
+
+    /// Current user-intent generation (see `connect_generation`).
+    pub fn generation(&self) -> u64 {
+        self.connect_generation.load(Ordering::SeqCst)
+    }
+
+    /// Record a user-initiated connect intent: clears the disconnect
+    /// latch and invalidates watchers/reconnect loops from before it.
+    /// Returns the new generation.
+    pub fn note_user_connect(&self) -> u64 {
+        self.user_disconnect.store(false, Ordering::SeqCst);
+        self.connect_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Record a user-initiated disconnect: latches `user_disconnect` so
+    /// auto-reconnect aborts, and invalidates stale watchers.
+    pub fn note_user_disconnect(&self) -> u64 {
+        self.user_disconnect.store(true, Ordering::SeqCst);
+        self.connect_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn user_disconnected(&self) -> bool {
+        self.user_disconnect.load(Ordering::SeqCst)
     }
 
     pub async fn save_store(&self) -> anyhow::Result<()> {

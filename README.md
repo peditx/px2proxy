@@ -7,7 +7,7 @@ management, multi-protocol support and full UDP forwarding.
 
 Built with [Tauri 2](https://tauri.app) + React.
 
-Designed by [PeDitX](https://peditx.ir)
+Made by [PeDitX](https://peditx.ir)
 
 **English** | [فارسی](README-fa.md)
 
@@ -57,6 +57,13 @@ Designed by [PeDitX](https://peditx.ir)
 ### Connectivity tools
 - Node latency probing (parallel, bounded), health checks through the tunnel
   (Google / Cloudflare / custom targets), **exit IP + country** detection.
+- **Diagnostics page**: per-config exit IP/country, real latency and UDP
+  probe, direct-vs-tunnel exit comparison, DNS resolver-path and leak
+  heuristic check, and a redacted diagnostics bundle export (no secrets).
+- **Auto-reconnect** with backoff after a verified session drops (core
+  death or failed end-to-end probe), per-app session traffic stats
+  (WinDivert), and a Windows Firewall kill switch that blocks proxied
+  apps while the tunnel is not verified, with crash-recovery cleanup.
 
 ### Routing & apps
 - Per-app catalog (games, Discord, launchers, AI, music, social) with proxy / direct / block

@@ -951,7 +951,21 @@ pub enum ConnStatus {
     Idle,
     Connecting,
     Connected,
+    /// A verified connection dropped and auto-reconnect is retrying the
+    /// same node (see `reconnect_attempt` / `reconnect_reason`).
+    Reconnecting,
     Error,
+}
+
+/// Session-only traffic of one catalog service (reset on every connect).
+/// Measured by the WinDivert per-app engine; empty in modes that cannot
+/// attribute traffic per app (see `ConnStatusPayload::app_traffic_note`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppTraffic {
+    pub service_id: String,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -998,6 +1012,30 @@ pub struct ConnStatusPayload {
     /// show exactly where names are resolved (never a fake claim).
     #[serde(default)]
     pub dns_path: Option<String>,
+    /// Auto-reconnect attempt in progress (1-based), only while
+    /// `status == Reconnecting`. Additive; None otherwise.
+    #[serde(default)]
+    pub reconnect_attempt: Option<u32>,
+    /// Why the connection dropped / the last reconnect attempt failed.
+    /// Set while Reconnecting, and kept on the final Error payload.
+    #[serde(default)]
+    pub reconnect_reason: Option<String>,
+    /// True when kill-switch firewall rules are actually created (armed)
+    /// for this session. Armed rules block proxied-app traffic whenever
+    /// the tunnel is not verified-connected (Connecting / Reconnecting /
+    /// dropped) and are disabled while Connected so proxied traffic can
+    /// flow; they are deleted on disconnect / final failure. False when
+    /// the setting is off, unsupported, or rule creation failed.
+    #[serde(default)]
+    pub kill_switch_active: bool,
+    /// Per-service session traffic (WinDivert mode only; reset each
+    /// connect, sorted by total bytes descending).
+    #[serde(default)]
+    pub app_traffic: Vec<AppTraffic>,
+    /// Honest limitation note when `app_traffic` cannot be measured in
+    /// the current mode (Wintun / SystemProxy / non-Windows).
+    #[serde(default)]
+    pub app_traffic_note: Option<String>,
 }
 
 /// Result of a subscription/URI/file import.

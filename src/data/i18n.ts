@@ -6,6 +6,9 @@ export interface TranslationDict {
   disconnect: string;
   connecting: string;
   connectFailed: string;
+  reconnecting: string;
+  reconnectAttempt: string;
+  killSwitchActive: string;
   connected: string;
   disconnected: string;
   protected: string;
@@ -125,8 +128,59 @@ export interface TranslationDict {
     copyAll: string;
     sanitizeNotice: string;
     perAppTraffic: string;
+    sessionTraffic: string;
+    sessionTrafficHint: string;
     emptyLogs: string;
     copied: string;
+  };
+  diagnostics: {
+    title: string;
+    subtitle: string;
+    run: string;
+    running: string;
+    rerun: string;
+    neverRun: string;
+    checkedAt: string;
+    connected: string;
+    notConnected: string;
+    directExit: string;
+    tunnelExit: string;
+    noTunnelExit: string;
+    sameExitWarning: string;
+    differentExitOk: string;
+    unknown: string;
+    nodesTitle: string;
+    noNodes: string;
+    runningBadge: string;
+    notRunning: string;
+    socksPort: string;
+    exitIp: string;
+    country: string;
+    latency: string;
+    udp: string;
+    udpPass: string;
+    udpFail: string;
+    udpUnknown: string;
+    dnsTitle: string;
+    dnsMode: string;
+    dnsRemote: string;
+    dnsDirect: string;
+    dnsPath: string;
+    remoteAnswers: string;
+    directAnswers: string;
+    noAnswers: string;
+    dnsOk: string;
+    dnsFail: string;
+    leakSuspected: string;
+    leakOk: string;
+    leakCaveat: string;
+    notesTitle: string;
+    exportBundle: string;
+    copyBundle: string;
+    copied: string;
+    exported: string;
+    bundleFailed: string;
+    runFailed: string;
   };
   settings: {
     title: string;
@@ -210,6 +264,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       profiles: 'Profiles',
       routes: 'Split Routes',
       logs: 'Logs & Traffic',
+      diagnostics: 'Diagnostics',
       settings: 'Settings',
       help: 'Help',
     },
@@ -217,6 +272,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     disconnect: 'Disconnect',
     connecting: 'Connecting...',
     connectFailed: 'Connection failed',
+    reconnecting: 'Reconnecting...',
+    reconnectAttempt: 'Attempt {attempt}',
+    killSwitchActive: 'Kill switch active — routed traffic is blocked',
     connected: 'Connected',
     disconnected: 'Disconnected',
     protected: 'Tunnel Active',
@@ -345,8 +403,59 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copyAll: 'Copy all logs',
       sanitizeNotice: 'Auto-sanitization strips UUIDs, passwords, and tokens when copying.',
       perAppTraffic: 'Per-App Traffic Counters',
+      sessionTraffic: 'Session Traffic (this connection)',
+      sessionTrafficHint: 'Bytes counted for the current session only; resets on reconnect.',
       emptyLogs: 'Log buffer is empty.',
       copied: 'Copied',
+    },
+    diagnostics: {
+      title: 'Diagnostics',
+      subtitle: 'Real exit IPs, per-node latency and UDP, and a DNS leak check — measured live, not guessed.',
+      run: 'Run diagnostics',
+      running: 'Running checks...',
+      rerun: 'Run again',
+      neverRun: 'No diagnostics run yet. Connect first for tunnel results, then run the checks.',
+      checkedAt: 'Checked at',
+      connected: 'Connected',
+      notConnected: 'Not connected',
+      directExit: 'Direct exit (no tunnel)',
+      tunnelExit: 'Tunnel exit',
+      noTunnelExit: 'No tunnel exit measured — connect and run again.',
+      sameExitWarning: 'Tunnel exit matches your direct exit. Traffic may be bypassing the tunnel, or this node exits through your own network.',
+      differentExitOk: 'Tunnel exit differs from your direct exit, as expected.',
+      unknown: 'Unknown',
+      nodesTitle: 'Nodes',
+      noNodes: 'No nodes to check.',
+      runningBadge: 'Running',
+      notRunning: 'Not running',
+      socksPort: 'SOCKS5 port',
+      exitIp: 'Exit IP',
+      country: 'Country',
+      latency: 'Latency',
+      udp: 'UDP',
+      udpPass: 'UDP OK',
+      udpFail: 'UDP failed',
+      udpUnknown: 'UDP not tested',
+      dnsTitle: 'DNS',
+      dnsMode: 'Mode',
+      dnsRemote: 'Remote resolver',
+      dnsDirect: 'Direct resolver',
+      dnsPath: 'Resolution path',
+      remoteAnswers: 'Remote answers',
+      directAnswers: 'Direct answers',
+      noAnswers: 'No answers',
+      dnsOk: 'OK',
+      dnsFail: 'Failed',
+      leakSuspected: 'Possible DNS leak suspected',
+      leakOk: 'No DNS leak suspected',
+      leakCaveat: 'This is a heuristic based on resolver answers, not proof: CDN/anycast replies can differ legitimately, and a clean result here does not guarantee no leak in every app.',
+      notesTitle: 'Notes',
+      exportBundle: 'Export bundle',
+      copyBundle: 'Copy bundle',
+      copied: 'Copied',
+      exported: 'Bundle exported',
+      bundleFailed: 'Diagnostics bundle failed',
+      runFailed: 'Diagnostics failed',
     },
     settings: {
       title: 'Settings',
@@ -428,6 +537,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       profiles: 'پروفایل‌ها',
       routes: 'مسیرهای اسپلیت',
       logs: 'لاگ و ترافیک',
+      diagnostics: 'عیب‌یابی',
       settings: 'تنظیمات',
       help: 'راهنما',
     },
@@ -435,6 +545,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     disconnect: 'قطع اتصال',
     connecting: 'در حال اتصال...',
     connectFailed: 'اتصال ناموفق بود',
+    reconnecting: 'در حال اتصال مجدد...',
+    reconnectAttempt: 'تلاش {attempt}',
+    killSwitchActive: 'کیل سوئیچ فعال است — ترافیک برنامه‌های منتخب مسدود شده',
     connected: 'متصل',
     disconnected: 'قطع',
     protected: 'تونل فعال است',
@@ -563,8 +676,59 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copyAll: 'کپی همه لاگ‌ها',
       sanitizeNotice: 'هنگام کپی، UUID و رمزها به صورت خودکار سانسور می‌شوند.',
       perAppTraffic: 'مصرف ترافیک به تفکیک برنامه',
+      sessionTraffic: 'ترافیک این نشست (اتصال فعلی)',
+      sessionTrafficHint: 'فقط بایت‌های نشست فعلی شمرده می‌شود و با اتصال مجدد صفر می‌شود.',
       emptyLogs: 'لیست لاگ‌ها خالی است.',
       copied: 'کپی شد',
+    },
+    diagnostics: {
+      title: 'عیب‌یابی',
+      subtitle: 'آی‌پی خروجی واقعی، تأخیر و UDP هر کانفیگ و بررسی نشت DNS — اندازه‌گیری زنده، نه حدس.',
+      run: 'اجرای عیب‌یابی',
+      running: 'در حال بررسی...',
+      rerun: 'اجرای دوباره',
+      neverRun: 'هنوز عیب‌یابی اجرا نشده است. برای نتیجه تونل اول متصل شوید، بعد بررسی را اجرا کنید.',
+      checkedAt: 'زمان بررسی',
+      connected: 'متصل',
+      notConnected: 'متصل نیستید',
+      directExit: 'خروجی مستقیم (بدون تونل)',
+      tunnelExit: 'خروجی تونل',
+      noTunnelExit: 'خروجی تونلی اندازه‌گیری نشد — متصل شوید و دوباره اجرا کنید.',
+      sameExitWarning: 'خروجی تونل با خروجی مستقیم شما یکی است. ممکن است ترافیک از تونل رد نشود، یا این کانفیگ از شبکه خودتان خارج شود.',
+      differentExitOk: 'خروجی تونل با خروجی مستقیم فرق دارد؛ همان‌طور که انتظار می‌رود.',
+      unknown: 'نامشخص',
+      nodesTitle: 'کانفیگ‌ها',
+      noNodes: 'کانفیگی برای بررسی نیست.',
+      runningBadge: 'در حال اجرا',
+      notRunning: 'اجرا نشده',
+      socksPort: 'پورت SOCKS5',
+      exitIp: 'آی‌پی خروجی',
+      country: 'کشور',
+      latency: 'تأخیر',
+      udp: 'UDP',
+      udpPass: 'UDP سالم',
+      udpFail: 'UDP ناموفق',
+      udpUnknown: 'UDP تست نشده',
+      dnsTitle: 'DNS',
+      dnsMode: 'حالت',
+      dnsRemote: 'DNS ریموت',
+      dnsDirect: 'DNS مستقیم',
+      dnsPath: 'مسیر حل نام',
+      remoteAnswers: 'پاسخ‌های ریموت',
+      directAnswers: 'پاسخ‌های مستقیم',
+      noAnswers: 'پاسخی نیست',
+      dnsOk: 'سالم',
+      dnsFail: 'ناموفق',
+      leakSuspected: 'احتمال نشت DNS وجود دارد',
+      leakOk: 'نشتی در DNS دیده نشد',
+      leakCaveat: 'این نتیجه بر اساس پاسخ‌های DNS یک حدس آگاهانه است، نه اثبات قطعی: پاسخ‌های CDN/anycast می‌توانند به‌درستی متفاوت باشند و نتیجه تمیز اینجا تضمین نمی‌کند که هیچ برنامه‌ای نشت ندارد.',
+      notesTitle: 'یادداشت‌ها',
+      exportBundle: 'خروجی بسته عیب‌یابی',
+      copyBundle: 'کپی بسته عیب‌یابی',
+      copied: 'کپی شد',
+      exported: 'بسته عیب‌یابی ذخیره شد',
+      bundleFailed: 'تهیه بسته عیب‌یابی ناموفق بود',
+      runFailed: 'عیب‌یابی ناموفق بود',
     },
     settings: {
       title: 'تنظیمات',
@@ -646,6 +810,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       profiles: 'Профили',
       routes: 'Маршруты',
       logs: 'Логи и трафик',
+      diagnostics: 'Diagnostics',
       settings: 'Настройки',
       help: 'Справка',
     },
@@ -653,6 +818,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     disconnect: 'Отключить',
     connecting: 'Подключение...',
     connectFailed: 'Не удалось подключиться',
+    reconnecting: 'Reconnecting...',
+    reconnectAttempt: 'Attempt {attempt}',
+    killSwitchActive: 'Kill switch active — routed traffic is blocked',
     connected: 'Подключено',
     disconnected: 'Отключено',
     protected: 'Туннель активен',
@@ -781,8 +949,59 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copyAll: 'Копировать все',
       sanitizeNotice: 'UUID, пароли и ключи автоматически скрываются при копировании.',
       perAppTraffic: 'Трафик по приложениям',
+      sessionTraffic: 'Session Traffic (this connection)',
+      sessionTrafficHint: 'Bytes counted for the current session only; resets on reconnect.',
       emptyLogs: 'Журнал пуст.',
       copied: 'Скопировано',
+    },
+    diagnostics: {
+      title: 'Diagnostics',
+      subtitle: 'Real exit IPs, per-node latency and UDP, and a DNS leak check — measured live, not guessed.',
+      run: 'Run diagnostics',
+      running: 'Running checks...',
+      rerun: 'Run again',
+      neverRun: 'No diagnostics run yet. Connect first for tunnel results, then run the checks.',
+      checkedAt: 'Checked at',
+      connected: 'Connected',
+      notConnected: 'Not connected',
+      directExit: 'Direct exit (no tunnel)',
+      tunnelExit: 'Tunnel exit',
+      noTunnelExit: 'No tunnel exit measured — connect and run again.',
+      sameExitWarning: 'Tunnel exit matches your direct exit. Traffic may be bypassing the tunnel, or this node exits through your own network.',
+      differentExitOk: 'Tunnel exit differs from your direct exit, as expected.',
+      unknown: 'Unknown',
+      nodesTitle: 'Nodes',
+      noNodes: 'No nodes to check.',
+      runningBadge: 'Running',
+      notRunning: 'Not running',
+      socksPort: 'SOCKS5 port',
+      exitIp: 'Exit IP',
+      country: 'Country',
+      latency: 'Latency',
+      udp: 'UDP',
+      udpPass: 'UDP OK',
+      udpFail: 'UDP failed',
+      udpUnknown: 'UDP not tested',
+      dnsTitle: 'DNS',
+      dnsMode: 'Mode',
+      dnsRemote: 'Remote resolver',
+      dnsDirect: 'Direct resolver',
+      dnsPath: 'Resolution path',
+      remoteAnswers: 'Remote answers',
+      directAnswers: 'Direct answers',
+      noAnswers: 'No answers',
+      dnsOk: 'OK',
+      dnsFail: 'Failed',
+      leakSuspected: 'Possible DNS leak suspected',
+      leakOk: 'No DNS leak suspected',
+      leakCaveat: 'This is a heuristic based on resolver answers, not proof: CDN/anycast replies can differ legitimately, and a clean result here does not guarantee no leak in every app.',
+      notesTitle: 'Notes',
+      exportBundle: 'Export bundle',
+      copyBundle: 'Copy bundle',
+      copied: 'Copied',
+      exported: 'Bundle exported',
+      bundleFailed: 'Diagnostics bundle failed',
+      runFailed: 'Diagnostics failed',
     },
     settings: {
       title: 'Настройки',
@@ -864,6 +1083,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       profiles: '节点配置',
       routes: '分流规则',
       logs: '日志与流量',
+      diagnostics: 'Diagnostics',
       settings: '设置',
       help: '帮助',
     },
@@ -871,6 +1091,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     disconnect: '断开',
     connecting: '连接中...',
     connectFailed: '连接失败',
+    reconnecting: 'Reconnecting...',
+    reconnectAttempt: 'Attempt {attempt}',
+    killSwitchActive: 'Kill switch active — routed traffic is blocked',
     connected: '已连接',
     disconnected: '未连接',
     protected: '隧道已激活',
@@ -999,8 +1222,59 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       copyAll: '复制全部日志',
       sanitizeNotice: '复制时自动隐藏 UUID、密码和密钥。',
       perAppTraffic: '按应用统计流量',
+      sessionTraffic: 'Session Traffic (this connection)',
+      sessionTrafficHint: 'Bytes counted for the current session only; resets on reconnect.',
       emptyLogs: '日志为空。',
       copied: '已复制',
+    },
+    diagnostics: {
+      title: 'Diagnostics',
+      subtitle: 'Real exit IPs, per-node latency and UDP, and a DNS leak check — measured live, not guessed.',
+      run: 'Run diagnostics',
+      running: 'Running checks...',
+      rerun: 'Run again',
+      neverRun: 'No diagnostics run yet. Connect first for tunnel results, then run the checks.',
+      checkedAt: 'Checked at',
+      connected: 'Connected',
+      notConnected: 'Not connected',
+      directExit: 'Direct exit (no tunnel)',
+      tunnelExit: 'Tunnel exit',
+      noTunnelExit: 'No tunnel exit measured — connect and run again.',
+      sameExitWarning: 'Tunnel exit matches your direct exit. Traffic may be bypassing the tunnel, or this node exits through your own network.',
+      differentExitOk: 'Tunnel exit differs from your direct exit, as expected.',
+      unknown: 'Unknown',
+      nodesTitle: 'Nodes',
+      noNodes: 'No nodes to check.',
+      runningBadge: 'Running',
+      notRunning: 'Not running',
+      socksPort: 'SOCKS5 port',
+      exitIp: 'Exit IP',
+      country: 'Country',
+      latency: 'Latency',
+      udp: 'UDP',
+      udpPass: 'UDP OK',
+      udpFail: 'UDP failed',
+      udpUnknown: 'UDP not tested',
+      dnsTitle: 'DNS',
+      dnsMode: 'Mode',
+      dnsRemote: 'Remote resolver',
+      dnsDirect: 'Direct resolver',
+      dnsPath: 'Resolution path',
+      remoteAnswers: 'Remote answers',
+      directAnswers: 'Direct answers',
+      noAnswers: 'No answers',
+      dnsOk: 'OK',
+      dnsFail: 'Failed',
+      leakSuspected: 'Possible DNS leak suspected',
+      leakOk: 'No DNS leak suspected',
+      leakCaveat: 'This is a heuristic based on resolver answers, not proof: CDN/anycast replies can differ legitimately, and a clean result here does not guarantee no leak in every app.',
+      notesTitle: 'Notes',
+      exportBundle: 'Export bundle',
+      copyBundle: 'Copy bundle',
+      copied: 'Copied',
+      exported: 'Bundle exported',
+      bundleFailed: 'Diagnostics bundle failed',
+      runFailed: 'Diagnostics failed',
     },
     settings: {
       title: '设置',

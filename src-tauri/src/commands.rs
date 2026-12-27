@@ -10,6 +10,161 @@ use anyhow::Result;
 use serde::Serialize;
 use tauri::{Manager, State};
 
+/// Firewall kill switch. Declared here (not lib.rs) as a path module so
+/// the file can live beside the other backend modules.
+#[path = "firewall.rs"]
+mod firewall;
+
+// ---------------------------------------------------------------------------
+// Auto-reconnect policy (pure, unit-tested below)
+// ---------------------------------------------------------------------------
+
+/// Max auto-reconnect attempts after a verified connection drops.
+const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+/// Periodic end-to-end probe cadence while Connected. A network change
+/// (Wi-Fi switch, cable pull, gateway change) surfaces as probe
+/// failures, so no separate interface/gateway watcher is needed: two
+/// consecutive failures declare the drop.
+const RECONNECT_PROBE_INTERVAL_SECS: u64 = 15;
+const RECONNECT_PROBE_FAILURES: u32 = 2;
+
+/// Delay before reconnect attempt `attempt` (1-based): 2/5/10/20/30s,
+/// capped at 30s for any higher attempt.
+fn reconnect_backoff_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 2,
+        2 => 5,
+        3 => 10,
+        4 => 20,
+        _ => 30,
+    }
+}
+
+/// Whether a dropped session may auto-reconnect: only when the setting
+/// is on, the user did not disconnect, no newer user intent superseded
+/// this session, and the session had actually reached Connected (an
+/// initial gate failure never reconnect-loops).
+fn should_auto_reconnect(
+    auto_reconnect: bool,
+    user_disconnected: bool,
+    generation_matches: bool,
+    was_connected: bool,
+) -> bool {
+    auto_reconnect && !user_disconnected && generation_matches && was_connected
+}
+
+/// Who initiated a connect, which decides kill-switch handling on
+/// failure: a manual/settings connect that fails removes the rules
+/// (nothing is connected, nothing may stay blocked), while an
+/// auto-reconnect attempt keeps them blocking between attempts (that
+/// is the whole point of the kill switch) and only the final failure
+/// or a user disconnect removes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectKind {
+    Manual,
+    AutoReconnect { attempt: u32, reason: String },
+}
+
+impl ConnectKind {
+    fn is_auto(&self) -> bool {
+        matches!(self, ConnectKind::AutoReconnect { .. })
+    }
+    /// (status, attempt, reason) for status payloads during connect:
+    /// an auto-reconnect attempt reports Reconnecting from the start,
+    /// not a plain Connecting that hides the retry.
+    fn status_fields(&self) -> (ConnStatus, Option<u32>, Option<String>) {
+        match self {
+            ConnectKind::Manual => (ConnStatus::Connecting, None, None),
+            ConnectKind::AutoReconnect { attempt, reason } => (
+                ConnStatus::Reconnecting,
+                Some(*attempt),
+                Some(reason.clone()),
+            ),
+        }
+    }
+}
+
+/// Remove armed kill-switch rules (scanning netsh for leftovers only
+/// when state says rules should exist, so a plain disconnect with no
+/// kill switch never pays for a full rule scan).
+async fn remove_kill_switch(state: &State<'_, AppState>) {
+    let scan = state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst);
+    firewall::remove(&state.data_dir, scan).await;
+    state
+        .kill_switch_active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Remove kill-switch rules unless this is an auto-reconnect attempt
+/// that will retry with them still blocking.
+async fn maybe_remove_kill_switch(state: &State<'_, AppState>, kind: &ConnectKind) {
+    if kind.is_auto() {
+        // Rules stay blocking for the next attempt; keep the Error
+        // payload honest about that instead of the default false.
+        let armed = state
+            .kill_switch_active
+            .load(std::sync::atomic::Ordering::SeqCst);
+        state.status.write().await.kill_switch_active = armed;
+        return;
+    }
+    remove_kill_switch(state).await;
+}
+
+/// Honest per-app traffic limitation for modes that cannot attribute
+/// bytes per service. WinDivert measures it; Wintun would need
+/// sing-box's clash API (not configured in the generated config, and
+/// enabling a secretless localhost control API just for counters is
+/// not acceptable), SystemProxy sees only the mixed proxy.
+fn app_traffic_note(settings: &ProxySettings) -> Option<String> {
+    match settings.tun_mode {
+        TunMode::Windivert if cfg!(windows) => None,
+        TunMode::Windivert => Some(
+            "per-app traffic is measured by the WinDivert engine, which is Windows-only".into(),
+        ),
+        TunMode::Wintun => Some(
+            "per-app traffic is not measured in Wintun mode (sing-box clash API is not configured)"
+                .into(),
+        ),
+        TunMode::SystemProxy => {
+            Some("per-app traffic is not measured in System Proxy mode".into())
+        }
+    }
+}
+
+/// Aggregate engine per-process counters into per-service session
+/// traffic using the same exe->service attribution as the flush task.
+#[cfg(windows)]
+fn aggregate_app_traffic(
+    stats: &WdStats,
+    rules: &crate::windivert::capture::RuleSet,
+) -> Vec<AppTraffic> {
+    let mut by_service: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
+    for pt in &stats.per_process {
+        if let Some(sid) = rules.exes.get(&pt.exe).and_then(|r| r.service.as_ref()) {
+            let e = by_service.entry(sid.clone()).or_default();
+            e.0 += pt.bytes_up;
+            e.1 += pt.bytes_down;
+        }
+    }
+    let mut out: Vec<AppTraffic> = by_service
+        .into_iter()
+        .map(|(service_id, (bytes_up, bytes_down))| AppTraffic {
+            service_id,
+            bytes_up,
+            bytes_down,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (b.bytes_up + b.bytes_down)
+            .cmp(&(a.bytes_up + a.bytes_down))
+            .then_with(|| a.service_id.cmp(&b.service_id))
+    });
+    out
+}
+
 /// PIDs of ALL running core child processes (main sing-box + every
 /// external Xray/Aether node). Kept in a global so the elevation takeover
 /// watcher (a plain thread without tauri state access) can kill them all
@@ -412,7 +567,7 @@ async fn conn_snapshot(state: &State<'_, AppState>) -> ConnSnapshot {
     let was_active = tunnel_active.is_some()
         || matches!(
             status.status,
-            ConnStatus::Connecting | ConnStatus::Connected
+            ConnStatus::Connecting | ConnStatus::Connected | ConnStatus::Reconnecting
         );
     let active_id = tunnel_active.unwrap_or_else(|| store.active_node_id.clone());
     ConnSnapshot {
@@ -479,6 +634,9 @@ async fn maybe_reconnect(
     }
     if nodes_empty || active_id.is_empty() {
         let msg = format!("disconnected: {reason} left no node to connect to");
+        // Nothing to reconnect to: latch the disconnect intent so a
+        // stale auto-reconnect loop cannot resurrect this session.
+        state.note_user_disconnect();
         let _ = disconnect_inner(state).await;
         *state.status.write().await = ConnStatusPayload {
             status: ConnStatus::Error,
@@ -493,7 +651,9 @@ async fn maybe_reconnect(
         "tunnel",
         format!("{reason} while connected — reconnecting so the change applies"),
     );
-    match connect_inner(app, state, Some(active_id)).await {
+    // User-initiated reconnect: supersedes any auto-reconnect loop.
+    state.note_user_connect();
+    match connect_inner(app, state, Some(active_id), ConnectKind::Manual).await {
         Ok(_) => Ok(true),
         Err(e) => Err(format!("reconnect after {reason} failed: {e}")),
     }
@@ -548,8 +708,73 @@ pub async fn get_state(state: State<'_, AppState>) -> Result<FullState, String> 
 
 #[tauri::command]
 pub async fn get_status(state: State<'_, AppState>) -> Result<ConnStatusPayload, String> {
+    // Crash recovery, once the UI first polls after a restart: leftover
+    // kill-switch rules from a dead session are removed. Guarded so a
+    // live session's armed rules are never touched (armed in state, or
+    // any non-terminal status, means a session owns them).
+    let (status_kind, ks_armed) = {
+        let st = state.status.read().await;
+        (
+            st.status,
+            state
+                .kill_switch_active
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    };
+    if !ks_armed && matches!(status_kind, ConnStatus::Idle | ConnStatus::Error) {
+        // Once per process only: if removal keeps failing (no admin),
+        // retrying on every status poll would spam netsh. Connect and
+        // disconnect retry cleanup on their own paths.
+        static LEFTOVER_SCANNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LEFTOVER_SCANNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            firewall::cleanup_leftover(&state.data_dir).await;
+        }
+    }
+    refresh_app_traffic(&state).await;
     Ok(state.status.read().await.clone())
 }
+
+/// Refresh `status.app_traffic` from the WinDivert engine counters
+/// (session totals; the engine restarts each connect, so they reset).
+/// No-op in other modes/platforms, where the note field explains why.
+#[cfg(windows)]
+async fn refresh_app_traffic(state: &State<'_, AppState>) {
+    use crate::windivert::capture;
+    {
+        let st = state.status.read().await;
+        if !matches!(
+            st.status,
+            ConnStatus::Connecting | ConnStatus::Connected | ConnStatus::Reconnecting
+        ) {
+            return;
+        }
+    }
+    let stats = {
+        let guard = state.engine.lock().await;
+        match guard.as_ref() {
+            Some(session) => session.engine.stats(),
+            None => return,
+        }
+    };
+    let (node_socks, active_id) = state.running_node_socks().await;
+    let rules = {
+        let store = state.store.read().await;
+        let catalog = state.catalog.read().await;
+        capture::build_rule_set(&store, &catalog, &node_socks, &active_id)
+    };
+    let traffic = aggregate_app_traffic(&stats, &rules);
+    let mut st = state.status.write().await;
+    if matches!(
+        st.status,
+        ConnStatus::Connecting | ConnStatus::Connected | ConnStatus::Reconnecting
+    ) {
+        st.app_traffic = traffic;
+    }
+}
+
+#[cfg(not(windows))]
+async fn refresh_app_traffic(_state: &State<'_, AppState>) {}
 
 #[tauri::command]
 pub fn get_logs() -> Vec<LogEntry> {
@@ -692,6 +917,18 @@ async fn maybe_start_wd_engine(
                     rule.bytes_up = bu + up;
                     rule.bytes_down = bd + down;
                 }
+            }
+            // Session per-app traffic for the status payload (engine
+            // counters start at zero each connect, so this resets).
+            let traffic = aggregate_app_traffic(&stats, &rules);
+            drop(store);
+            drop(guard);
+            let mut st = state.status.write().await;
+            if matches!(
+                st.status,
+                ConnStatus::Connecting | ConnStatus::Connected | ConnStatus::Reconnecting
+            ) {
+                st.app_traffic = traffic;
             }
         }
     });
@@ -1442,7 +1679,10 @@ pub async fn connect(
     state: State<'_, AppState>,
     node_id: Option<String>,
 ) -> Result<ConnStatusPayload, String> {
-    connect_inner(&app, &state, node_id).await
+    // Manual connect (UI or tray): clear the disconnect latch and
+    // supersede any auto-reconnect loop still backing off.
+    state.note_user_connect();
+    connect_inner(&app, &state, node_id, ConnectKind::Manual).await
 }
 
 /// The one connect path — the command, tray, and every safe reconnect go
@@ -1452,7 +1692,11 @@ async fn connect_inner(
     app: &tauri::AppHandle,
     state: &State<'_, AppState>,
     node_id: Option<String>,
+    kind: ConnectKind,
 ) -> Result<ConnStatusPayload, String> {
+    // Generation this session belongs to; its gate watcher and any
+    // auto-reconnect it spawns abort when user intent moves past it.
+    let generation = state.generation();
     let mut tunnel = state.tunnel.lock().await;
 
     // Tear down any existing sessions first (main sing-box + external cores).
@@ -1461,6 +1705,19 @@ async fn connect_inner(
     }
     stop_wd_engine(state).await;
     *state.upstream.write().await = Upstream::Direct;
+    // Kill-switch rules stay armed+blocking across a reconnect (manual
+    // or auto) so proxied apps cannot leak while cores restart; they
+    // are refreshed below once cores are up, disabled at gate pass,
+    // and removed on failure (manual) / final failure / disconnect.
+    // Rules left by a crashed previous run (not armed in this process)
+    // are cleaned up here instead.
+    if !state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+        && firewall::backup_path(&state.data_dir).exists()
+    {
+        firewall::cleanup_leftover(&state.data_dir).await;
+    }
     // A previous SystemProxy session's registry values are restored before
     // anything new is applied (reconnect may switch mode/port).
     if let Err(e) = restore_system_proxy(state).await {
@@ -1491,6 +1748,7 @@ async fn connect_inner(
                 error: Some("no node to connect".to_string()),
                 ..Default::default()
             };
+            maybe_remove_kill_switch(state, &kind).await;
             return Err("no node to connect".to_string());
         };
         store.active_node_id = node.id.clone();
@@ -1499,18 +1757,28 @@ async fn connect_inner(
         let snapshot = (node, store.settings.clone(), store.clone(), catalog.clone());
         drop(catalog);
         drop(store);
-        state.save_store().await.map_err(err)?;
+        if let Err(e) = state.save_store().await {
+            maybe_remove_kill_switch(state, &kind).await;
+            return Err(err(e));
+        }
         snapshot
     };
     let active_id = node.id.clone();
     let ports = store_snapshot.node_socks_ports.clone();
 
     {
+        let (status_kind, reconnect_attempt, reconnect_reason) = kind.status_fields();
         let mut payload = ConnStatusPayload {
-            status: ConnStatus::Connecting,
+            status: status_kind,
             node_id: Some(node.id.clone()),
             node_name: Some(node.name.clone()),
             core: Some(format!("{:?}", node.core)),
+            reconnect_attempt,
+            reconnect_reason,
+            kill_switch_active: state
+                .kill_switch_active
+                .load(std::sync::atomic::Ordering::SeqCst),
+            app_traffic_note: app_traffic_note(&settings),
             ..Default::default()
         };
         apply_dns_status(&mut payload, &settings);
@@ -1536,6 +1804,7 @@ async fn connect_inner(
             error: Some(e.clone()),
             ..Default::default()
         };
+        maybe_remove_kill_switch(state, &kind).await;
         return Err(e);
     }
     let started_at = crate::models::now_ms();
@@ -1723,6 +1992,7 @@ async fn connect_inner(
                         node_errors: failures.clone(),
                         ..Default::default()
                     };
+                    maybe_remove_kill_switch(state, &kind).await;
                     return Err(msg);
                 }
                 logs::record(
@@ -1752,6 +2022,7 @@ async fn connect_inner(
             node_errors: failures.clone(),
             ..Default::default()
         };
+        maybe_remove_kill_switch(state, &kind).await;
         return Err(msg);
     };
 
@@ -1788,6 +2059,7 @@ async fn connect_inner(
             "engine",
             format!("per-app engine failed: {msg}"),
         );
+        maybe_remove_kill_switch(state, &kind).await;
         return Err(msg);
     }
 
@@ -1815,8 +2087,68 @@ async fn connect_inner(
                 ..Default::default()
             };
             logs::record(LogLevel::Error, "tunnel", msg.clone());
+            maybe_remove_kill_switch(state, &kind).await;
             return Err(msg);
         }
+    }
+
+    // Kill switch: arm (blocking) now that cores are up, before the
+    // gate verifies the tunnel, so proxied apps cannot leak during
+    // Connecting; the gate watcher disables blocking on Connected and
+    // re-enables it on a drop. Failure to arm is logged and reported
+    // honestly via kill_switch_active=false, never fatal and never
+    // faked. Setting off: remove any rules a previous session armed.
+    if settings.kill_switch {
+        // Auto-reconnect attempts reuse the armed program set instead
+        // of rescanning installed apps on every retry.
+        let reused = if kind.is_auto()
+            && state
+                .kill_switch_active
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            firewall::armed_programs(&state.data_dir)
+        } else {
+            None
+        };
+        let programs = match reused {
+            Some(programs) => programs,
+            None => {
+                let store_for_paths = store_snapshot.clone();
+                let catalog_for_paths = catalog_snapshot.clone();
+                tokio::task::spawn_blocking(move || {
+                    firewall::collect_program_paths(&store_for_paths, &catalog_for_paths)
+                })
+                .await
+                .unwrap_or_default()
+            }
+        };
+        let outcome = firewall::apply(&state.data_dir, &programs).await;
+        state.kill_switch_active.store(
+            outcome.armed,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if !outcome.armed {
+            logs::record(
+                LogLevel::Warn,
+                "kill-switch",
+                format!(
+                    "kill switch requested but NOT armed{}",
+                    outcome
+                        .note
+                        .map(|n| format!(": {n}"))
+                        .unwrap_or_default()
+                ),
+            );
+        }
+    } else if state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+        || firewall::backup_path(&state.data_dir).exists()
+    {
+        firewall::remove(&state.data_dir, true).await;
+        state
+            .kill_switch_active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     *tunnel = Some(crate::state::TunnelState {
@@ -1837,8 +2169,11 @@ async fn connect_inner(
     // Drop stale/filtered cached answers so apps re-resolve through the
     // new DNS path (best-effort, logged).
     flush_dns_cache("connect").await;
+    let (status_kind, reconnect_attempt, reconnect_reason) = kind.status_fields();
     let mut status = ConnStatusPayload {
-        status: ConnStatus::Connecting,
+        status: status_kind,
+        reconnect_attempt,
+        reconnect_reason,
         node_id: Some(node.id.clone()),
         node_name: Some(node.name.clone()),
         core: Some(format!("{:?}", node.core)),
@@ -1851,6 +2186,10 @@ async fn connect_inner(
         node_socks: node_socks.clone(),
         latency_ms: None,
         node_errors: failures.clone(),
+        kill_switch_active: state
+            .kill_switch_active
+            .load(std::sync::atomic::Ordering::SeqCst),
+        app_traffic_note: app_traffic_note(&settings),
         ..Default::default()
     };
     apply_dns_status(&mut status, &settings);
@@ -1869,6 +2208,7 @@ async fn connect_inner(
     {
         let app2 = app.clone();
         let active_port_gate = active_port;
+        let active_id_gate = active_id.clone();
         tauri::async_runtime::spawn(async move {
             let state = app2.state::<AppState>();
             let timeout = std::time::Duration::from_secs(8);
@@ -1883,20 +2223,28 @@ async fn connect_inner(
                     prev = cp;
                 }
                 // User disconnected / reconnected meanwhile: abandon.
+                // Reconnecting is accepted: an auto-reconnect attempt
+                // relabels its own Connecting session.
                 {
                     let st = state.status.read().await;
                     if st.started_at_ms != Some(started_at)
-                        || !matches!(st.status, ConnStatus::Connecting)
+                        || !matches!(
+                            st.status,
+                            ConnStatus::Connecting | ConnStatus::Reconnecting
+                        )
                     {
                         return;
                     }
                 }
                 if core_died(&state).await {
                     let words = core_last_words(&state).await;
+                    // Initial gate failure (never Connected): no
+                    // auto-reconnect loop, kill switch removed.
                     gate_fail(
                         &state,
                         started_at,
                         format!("the core exited before the tunnel carried traffic{words}"),
+                        kind.clone(),
                     )
                     .await;
                     return;
@@ -1921,21 +2269,36 @@ async fn connect_inner(
                     format!(
                         "connection failed: the tunnel is not carrying traffic (no answer through the active config's SOCKS){words}"
                     ),
+                    kind.clone(),
                 )
                 .await;
                 return;
             };
+            // Tunnel verified: unblock proxied apps BEFORE flipping to
+            // Connected, so Connected means traffic can actually flow.
+            // Rules stay armed for the next drop.
+            if state
+                .kill_switch_active
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                firewall::set_blocking(&state.data_dir, false).await;
+            }
             // Flip to Connected only if this is still the same session.
             {
                 let mut st = state.status.write().await;
                 if st.started_at_ms != Some(started_at)
-                    || !matches!(st.status, ConnStatus::Connecting)
+                    || !matches!(
+                        st.status,
+                        ConnStatus::Connecting | ConnStatus::Reconnecting
+                    )
                 {
                     return;
                 }
                 st.status = ConnStatus::Connected;
                 st.latency_ms = Some(ms);
                 st.error = None;
+                st.reconnect_attempt = None;
+                st.reconnect_reason = None;
             }
             logs::record(
                 LogLevel::Info,
@@ -1962,12 +2325,18 @@ async fn connect_inner(
                     format!("UDP is NOT carrying through the active config ({e:#}) — TCP works, but games/voice on this config will not"),
                 ),
             }
-            // Core-death watcher for the life of this session: if a core
-            // the connection depends on dies later, flip to Error and tear
-            // down instead of leaving a fake Connected; dead non-active
-            // cores are pruned from the advertised SOCKS map.
+            // Session watcher for the life of this connection: core
+            // death (3s cadence) and a periodic end-to-end probe
+            // (every ~15s; two consecutive failures = drop, which is
+            // also how a network/gateway change surfaces). A drop of
+            // a verified session goes to handle_drop: auto-reconnect
+            // with backoff when enabled, else honest Error teardown.
+            // Dead non-active cores are pruned from the SOCKS map.
+            let mut probe_failures: u32 = 0;
+            let mut since_probe = std::time::Duration::ZERO;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                since_probe += std::time::Duration::from_secs(3);
                 {
                     let st = state.status.read().await;
                     if st.started_at_ms != Some(started_at)
@@ -1978,15 +2347,66 @@ async fn connect_inner(
                 }
                 if core_died(&state).await {
                     let words = core_last_words(&state).await;
-                    gate_fail(
+                    handle_drop(
+                        &app2,
                         &state,
                         started_at,
+                        generation,
+                        &active_id_gate,
                         format!("connection lost: the core exited{words}"),
                     )
                     .await;
                     return;
                 }
                 prune_dead_sessions(&state).await;
+                let health_enabled =
+                    state.store.read().await.settings.health_check_enabled;
+                if health_enabled
+                    && since_probe
+                        >= std::time::Duration::from_secs(RECONNECT_PROBE_INTERVAL_SECS)
+                {
+                    since_probe = std::time::Duration::ZERO;
+                    match crate::health::probe_via_socks(
+                        active_port_gate,
+                        std::time::Duration::from_secs(6),
+                    )
+                    .await
+                    {
+                        Ok(ms) => {
+                            probe_failures = 0;
+                            let mut st = state.status.write().await;
+                            if st.started_at_ms == Some(started_at)
+                                && matches!(st.status, ConnStatus::Connected)
+                            {
+                                st.latency_ms = Some(ms);
+                            }
+                        }
+                        Err(e) => {
+                            probe_failures += 1;
+                            logs::record(
+                                LogLevel::Warn,
+                                "health",
+                                format!(
+                                    "tunnel probe failed ({probe_failures}/{RECONNECT_PROBE_FAILURES}): {e:#}"
+                                ),
+                            );
+                            if probe_failures >= RECONNECT_PROBE_FAILURES {
+                                handle_drop(
+                                    &app2,
+                                    &state,
+                                    started_at,
+                                    generation,
+                                    &active_id_gate,
+                                    "connection lost: tunnel probe failed twice \
+                                     (network change or node unreachable)"
+                                        .to_string(),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
             }
         });
     }
@@ -2090,49 +2510,10 @@ async fn prune_dead_sessions(state: &State<'_, AppState>) {
     }
 }
 
-/// Flip a Connected session to Error and tear it down — but only while it is
-/// still the same session (the user may have disconnected or reconnected).
-async fn gate_fail(state: &State<'_, AppState>, started_at: i64, msg: String) {
-    {
-        let st = state.status.read().await;
-        if !matches!(st.status, ConnStatus::Connected | ConnStatus::Connecting)
-            || st.started_at_ms != Some(started_at)
-        {
-            return;
-        }
-    }
-    logs::record(LogLevel::Error, "tunnel", format!("connection gate: {msg}"));
-    let mut tunnel = state.tunnel.lock().await;
-    if let Some(old) = tunnel.take() {
-        stop_sessions(old.sessions).await;
-    }
-    drop(tunnel);
-    stop_wd_engine(state).await;
-    *state.upstream.write().await = Upstream::Direct;
-    if let Err(e) = restore_system_proxy(state).await {
-        logs::record(
-            LogLevel::Error,
-            "tunnel",
-            format!("could not restore system proxy: {e}"),
-        );
-    }
-    flush_dns_cache("connection failed").await;
-    let prev = state.status.read().await.clone();
-    *state.status.write().await = ConnStatusPayload {
-        status: ConnStatus::Error,
-        error: Some(msg),
-        node_errors: prev.node_errors,
-        dns_mode: prev.dns_mode,
-        dns_remote: prev.dns_remote,
-        dns_direct: prev.dns_direct,
-        dns_path: prev.dns_path,
-        ..Default::default()
-    };
-}
-
-/// Tear the tunnel down and restore the system proxy. Returns the
-/// restore error, if any (the tunnel is down either way).
-async fn disconnect_inner(state: &State<'_, AppState>) -> Option<String> {
+/// Tear down cores/engine/upstream/system-proxy without touching the
+/// status payload or kill-switch rules. Returns the system-proxy
+/// restore error, if any.
+async fn teardown_session(state: &State<'_, AppState>, dns_reason: &str) -> Option<String> {
     let mut tunnel = state.tunnel.lock().await;
     if let Some(old) = tunnel.take() {
         stop_sessions(old.sessions).await;
@@ -2148,13 +2529,324 @@ async fn disconnect_inner(state: &State<'_, AppState>) -> Option<String> {
             format!("could not restore system proxy: {e}"),
         );
     }
-    flush_dns_cache("disconnect").await;
+    flush_dns_cache(dns_reason).await;
+    restore_err
+}
+
+/// Flip a session to Error and tear it down — but only while it is
+/// still the same session (the user may have disconnected or
+/// reconnected). Manual sessions lose their kill-switch rules; an
+/// auto-reconnect attempt keeps them blocking for the next attempt
+/// (the reconnect loop removes them on final failure).
+async fn gate_fail(
+    state: &State<'_, AppState>,
+    started_at: i64,
+    msg: String,
+    kind: ConnectKind,
+) {
+    {
+        let st = state.status.read().await;
+        if !matches!(
+            st.status,
+            ConnStatus::Connected | ConnStatus::Connecting | ConnStatus::Reconnecting
+        ) || st.started_at_ms != Some(started_at)
+        {
+            return;
+        }
+    }
+    logs::record(LogLevel::Error, "tunnel", format!("connection gate: {msg}"));
+    if kind.is_auto()
+        && state
+            .kill_switch_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        firewall::set_blocking(&state.data_dir, true).await;
+    }
+    teardown_session(state, "connection failed").await;
+    if !kind.is_auto() {
+        remove_kill_switch(state).await;
+    }
+    let prev = state.status.read().await.clone();
+    *state.status.write().await = ConnStatusPayload {
+        status: ConnStatus::Error,
+        error: Some(msg),
+        node_id: prev.node_id,
+        node_name: prev.node_name,
+        node_errors: prev.node_errors,
+        dns_mode: prev.dns_mode,
+        dns_remote: prev.dns_remote,
+        dns_direct: prev.dns_direct,
+        dns_path: prev.dns_path,
+        reconnect_attempt: prev.reconnect_attempt,
+        reconnect_reason: prev.reconnect_reason,
+        kill_switch_active: state
+            .kill_switch_active
+            .load(std::sync::atomic::Ordering::SeqCst),
+        app_traffic: prev.app_traffic,
+        app_traffic_note: prev.app_traffic_note,
+        ..Default::default()
+    };
+}
+
+/// `connect_inner` as a boxed Send future (see call site in
+/// `handle_drop` for why the boxing is load-bearing).
+fn connect_inner_boxed<'a>(
+    app: &'a tauri::AppHandle,
+    state: &'a State<'_, AppState>,
+    node_id: Option<String>,
+    kind: ConnectKind,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ConnStatusPayload, String>> + Send + 'a>,
+> {
+    Box::pin(connect_inner(app, state, node_id, kind))
+}
+
+/// A verified-connected session dropped (core death or repeated probe
+/// failure). With auto-reconnect on and no newer user intent, retry
+/// the same node through the normal connect path (gate included) with
+/// 2/5/10/20/30s backoff, max 5 attempts; kill-switch rules block
+/// proxied apps for the whole outage. Otherwise honest Error teardown.
+/// Runs inline in the session watcher task; holds no locks across
+/// connect_inner (which takes the tunnel lock itself).
+async fn handle_drop(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    started_at: i64,
+    generation: u64,
+    node_id: &str,
+    reason: String,
+) {
+    let prev = state.status.read().await.clone();
+    if prev.started_at_ms != Some(started_at)
+        || !matches!(prev.status, ConnStatus::Connected)
+    {
+        return;
+    }
+    let auto_reconnect = state.store.read().await.settings.auto_reconnect;
+    if !should_auto_reconnect(
+        auto_reconnect,
+        state.user_disconnected(),
+        state.generation() == generation,
+        true, // caller only runs after Connected
+    ) {
+        gate_fail(state, started_at, reason, ConnectKind::Manual).await;
+        return;
+    }
+    logs::record(
+        LogLevel::Warn,
+        "tunnel",
+        format!("{reason} — auto-reconnecting to the same node"),
+    );
+    // Block proxied apps first, then tear the dead session down; the
+    // rules stay armed+blocking until a gate pass or final failure.
+    if state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        firewall::set_blocking(&state.data_dir, true).await;
+    }
+    teardown_session(state, "connection lost").await;
+
+    let aborted = |state: &State<'_, AppState>| {
+        state.user_disconnected() || state.generation() != generation
+    };
+    let mut last_reason = reason;
+    let mut attempts_done: u32 = 0;
+    for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
+        if aborted(state) {
+            logs::record(
+                LogLevel::Info,
+                "tunnel",
+                "auto-reconnect aborted by user action",
+            );
+            return;
+        }
+        if !state.store.read().await.settings.auto_reconnect {
+            last_reason = "auto-reconnect was turned off".to_string();
+            break;
+        }
+        if !state
+            .store
+            .read()
+            .await
+            .nodes
+            .iter()
+            .any(|n| n.id == node_id)
+        {
+            last_reason = "the node was deleted while reconnecting".to_string();
+            break;
+        }
+        attempts_done = attempt;
+        {
+            let mut st = state.status.write().await;
+            *st = ConnStatusPayload {
+                status: ConnStatus::Reconnecting,
+                node_id: prev.node_id.clone(),
+                node_name: prev.node_name.clone(),
+                core: prev.core.clone(),
+                started_at_ms: prev.started_at_ms,
+                dns_mode: prev.dns_mode.clone(),
+                dns_remote: prev.dns_remote.clone(),
+                dns_direct: prev.dns_direct.clone(),
+                dns_path: prev.dns_path.clone(),
+                reconnect_attempt: Some(attempt),
+                reconnect_reason: Some(last_reason.clone()),
+                kill_switch_active: state
+                    .kill_switch_active
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                app_traffic: prev.app_traffic.clone(),
+                app_traffic_note: prev.app_traffic_note.clone(),
+                ..Default::default()
+            };
+        }
+        // Backoff before the attempt, in slices so a user disconnect
+        // or manual connect aborts promptly instead of after 30s.
+        let backoff = std::time::Duration::from_secs(reconnect_backoff_secs(attempt));
+        logs::record(
+            LogLevel::Info,
+            "tunnel",
+            format!(
+                "auto-reconnect attempt {attempt}/{MAX_RECONNECT_ATTEMPTS} in {}s: {last_reason}",
+                backoff.as_secs()
+            ),
+        );
+        let mut waited = std::time::Duration::ZERO;
+        while waited < backoff {
+            if aborted(state) {
+                logs::record(
+                    LogLevel::Info,
+                    "tunnel",
+                    "auto-reconnect aborted by user action",
+                );
+                return;
+            }
+            let slice = std::time::Duration::from_millis(250).min(backoff - waited);
+            tokio::time::sleep(slice).await;
+            waited += slice;
+        }
+        if aborted(state) {
+            return;
+        }
+        // Boxed to break the async recursion cycle
+        // connect_inner -> gate watcher -> handle_drop -> connect_inner,
+        // which otherwise makes the watcher future non-Send and
+        // unspawnable.
+        match connect_inner_boxed(
+            app,
+            state,
+            Some(node_id.to_string()),
+            ConnectKind::AutoReconnect {
+                attempt,
+                reason: last_reason.clone(),
+            },
+        )
+        .await
+        {
+            Err(e) => {
+                last_reason = e;
+                logs::record(
+                    LogLevel::Warn,
+                    "tunnel",
+                    format!("auto-reconnect attempt {attempt} failed to start: {last_reason}"),
+                );
+                continue;
+            }
+            Ok(payload) => {
+                // Relabel the attempt's Connecting session so the UI
+                // shows Reconnecting (attempt N) through the gate.
+                {
+                    let mut st = state.status.write().await;
+                    if st.started_at_ms == payload.started_at_ms
+                        && matches!(st.status, ConnStatus::Connecting)
+                    {
+                        st.status = ConnStatus::Reconnecting;
+                        st.reconnect_attempt = Some(attempt);
+                        st.reconnect_reason = Some(last_reason.clone());
+                    }
+                }
+                // Wait for the gate verdict (checkpoints run to 90s).
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_secs(120);
+                loop {
+                    if aborted(state) {
+                        return;
+                    }
+                    let st = state.status.read().await.clone();
+                    match st.status {
+                        ConnStatus::Connected => {
+                            logs::record(
+                                LogLevel::Info,
+                                "tunnel",
+                                format!(
+                                    "auto-reconnect succeeded on attempt {attempt}"
+                                ),
+                            );
+                            return;
+                        }
+                        ConnStatus::Error => {
+                            last_reason = st
+                                .error
+                                .unwrap_or_else(|| "reconnect attempt failed".into());
+                            break;
+                        }
+                        ConnStatus::Idle => return, // user disconnect won
+                        _ => {}
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        last_reason =
+                            "reconnect attempt timed out waiting for the connection gate"
+                                .to_string();
+                        teardown_session(state, "connection failed").await;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                }
+            }
+        }
+    }
+    if aborted(state) {
+        return;
+    }
+    // Final failure: full teardown incl. kill-switch removal, then an
+    // honest Error carrying the attempt count and last reason.
+    let _ = disconnect_inner(state).await;
+    let msg = format!(
+        "auto-reconnect failed after {attempts_done} attempt(s): {last_reason}"
+    );
+    logs::record(LogLevel::Error, "tunnel", msg.clone());
+    *state.status.write().await = ConnStatusPayload {
+        status: ConnStatus::Error,
+        error: Some(msg),
+        node_id: prev.node_id,
+        node_name: prev.node_name,
+        dns_mode: prev.dns_mode,
+        dns_remote: prev.dns_remote,
+        dns_direct: prev.dns_direct,
+        dns_path: prev.dns_path,
+        reconnect_attempt: Some(attempts_done),
+        reconnect_reason: Some(last_reason),
+        kill_switch_active: false,
+        app_traffic: prev.app_traffic,
+        app_traffic_note: prev.app_traffic_note,
+        ..Default::default()
+    };
+}
+
+/// Tear the tunnel down, remove kill-switch rules and restore the
+/// system proxy. Returns the restore error, if any (the tunnel is
+/// down either way).
+async fn disconnect_inner(state: &State<'_, AppState>) -> Option<String> {
+    let restore_err = teardown_session(state, "disconnect").await;
+    remove_kill_switch(state).await;
     *state.status.write().await = ConnStatusPayload::default();
     restore_err
 }
 
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload, String> {
+    // Latch user intent FIRST so a backing-off auto-reconnect loop or
+    // session watcher aborts instead of resurrecting the connection.
+    state.note_user_disconnect();
     let restore_err = disconnect_inner(&state).await;
     logs::record(LogLevel::Info, "tunnel", "disconnected");
     match restore_err {
@@ -2162,6 +2854,47 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload,
             "disconnected, but restoring the Windows system proxy failed: {e}"
         )),
         None => Ok(ConnStatusPayload::default()),
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_schedule_caps_at_30() {
+        assert_eq!(reconnect_backoff_secs(1), 2);
+        assert_eq!(reconnect_backoff_secs(2), 5);
+        assert_eq!(reconnect_backoff_secs(3), 10);
+        assert_eq!(reconnect_backoff_secs(4), 20);
+        assert_eq!(reconnect_backoff_secs(5), 30);
+        assert_eq!(reconnect_backoff_secs(9), 30);
+    }
+
+    #[test]
+    fn auto_reconnect_decision() {
+        assert!(should_auto_reconnect(true, false, true, true));
+        // Setting off.
+        assert!(!should_auto_reconnect(false, false, true, true));
+        // User disconnected: never resurrect.
+        assert!(!should_auto_reconnect(true, true, true, true));
+        // Newer user intent superseded this session.
+        assert!(!should_auto_reconnect(true, false, false, true));
+        // Initial gate failure (never Connected): no reconnect loop.
+        assert!(!should_auto_reconnect(true, false, true, false));
+    }
+
+    #[test]
+    fn app_traffic_note_is_honest_per_mode() {
+        let mut settings = ProxySettings::default();
+        settings.tun_mode = TunMode::Wintun;
+        assert!(app_traffic_note(&settings)
+            .unwrap()
+            .contains("not measured in Wintun"));
+        settings.tun_mode = TunMode::SystemProxy;
+        assert!(app_traffic_note(&settings)
+            .unwrap()
+            .contains("not measured in System Proxy"));
     }
 }
 
@@ -2492,7 +3225,17 @@ pub async fn update_settings(
         || new.remote_dns != old.remote_dns
         || new.direct_dns != old.direct_dns
         || new.direct_dns_strategy != old.direct_dns_strategy;
-    let force = listener_changed || tunnel_changed || wintun_baked_changed || dns_changed;
+    // Kill switch rules are armed at connect time in every mode, so
+    // toggling it while connected reconnects to arm/remove them for
+    // real instead of only flipping the stored setting. (Auto-reconnect
+    // needs no reconnect: the session watcher reads it live, including
+    // mid-backoff.)
+    let kill_switch_changed = new.kill_switch != old.kill_switch;
+    let force = listener_changed
+        || tunnel_changed
+        || wintun_baked_changed
+        || dns_changed
+        || kill_switch_changed;
     if before.was_active {
         let _ = maybe_reconnect(&app, &state, &before, force, "settings change").await;
     } else {
@@ -2744,4 +3487,54 @@ pub async fn cache_icons(
         ),
     );
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics — per-node probes, DNS-path check, redacted support bundle
+// (implementation in crate::diagnostics; appended here so the command
+// surface stays in one file)
+// ---------------------------------------------------------------------------
+
+/// Run the full diagnostics report: every running node probed through its
+/// own SOCKS port (latency / UDP / exit IP+country), direct exit for
+/// comparison, and the remote-vs-direct DNS answer check.
+#[tauri::command]
+pub async fn run_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<crate::diagnostics::DiagnosticsReport, String> {
+    let status = state.status.read().await.clone();
+    // The remote-DNS check queries through the local mixed proxy, whose
+    // upstream is the active node. Make sure it is up with current
+    // settings when connected; disconnected it must NOT be started here,
+    // or the "remote" query would silently go direct.
+    if status.status == ConnStatus::Connected {
+        let _ = ensure_proxy(&state).await;
+    }
+    let store = state.store.read().await.clone();
+    Ok(crate::diagnostics::run(&store, &status).await)
+}
+
+/// The redacted support bundle as JSON text (for copy-to-clipboard).
+/// Node URIs/passwords/UUIDs/keys are omitted and logs are scrubbed;
+/// see `diagnostics::bundle_json`.
+#[tauri::command]
+pub async fn get_diagnostics_bundle(state: State<'_, AppState>) -> Result<String, String> {
+    let store = state.store.read().await.clone();
+    let status = state.status.read().await.clone();
+    Ok(crate::diagnostics::bundle_json(
+        &store,
+        &status,
+        &logs::snapshot(),
+    ))
+}
+
+/// Write the same redacted bundle to `path` (chosen via the save dialog).
+#[tauri::command]
+pub async fn export_diagnostics(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let bundle = get_diagnostics_bundle(state).await?;
+    std::fs::write(&path, bundle).map_err(err)?;
+    // No path in the log line: it can contain the user's name, and this
+    // log may itself end up in a shared bundle.
+    logs::record(LogLevel::Info, "diagnostics", "diagnostics bundle exported");
+    Ok(())
 }

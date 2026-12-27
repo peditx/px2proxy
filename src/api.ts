@@ -13,7 +13,7 @@ import type {
   SubscriptionSource,
 } from './types/proxy';
 
-export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
+export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
 export interface ConnStatusPayload {
   status: ConnStatus;
@@ -39,6 +39,57 @@ export interface ConnStatusPayload {
   dnsRemote?: string | null;
   dnsDirect?: string | null;
   dnsPath?: string | null;
+  /** Auto-reconnect progress while status is 'reconnecting'. */
+  reconnectAttempt?: number;
+  reconnectReason?: string | null;
+  /** True while the kill switch is actively dropping routed traffic. */
+  killSwitchActive?: boolean;
+  /** Per-app bytes for the current session only (absent on older payloads). */
+  appTraffic?: AppTrafficStat[];
+  /** Why session traffic is unavailable in this engine/mode, if so. */
+  appTrafficNote?: string | null;
+}
+
+export interface AppTrafficStat {
+  serviceId: string;
+  bytesUp: number;
+  bytesDown: number;
+}
+
+export interface DiagnosticsDns {
+  mode: string | null;
+  remote: string | null;
+  direct: string | null;
+  path: string | null;
+  remoteAnswers: string[];
+  directAnswers: string[];
+  remoteOk: boolean;
+  directOk: boolean;
+  leakSuspected: boolean;
+  detail: string | null;
+}
+
+export interface DiagnosticsNode {
+  nodeId: string;
+  name: string;
+  running: boolean;
+  socksPort: number | null;
+  exitIp: string | null;
+  country: string | null;
+  latencyMs: number | null;
+  udpOk: boolean | null;
+  udpMs: number | null;
+  error: string | null;
+}
+
+export interface DiagnosticsReport {
+  checkedAtMs: number;
+  connected: boolean;
+  directExitIp: string | null;
+  directCountry: string | null;
+  dns: DiagnosticsDns;
+  nodes: DiagnosticsNode[];
+  notes: string[];
 }
 
 export interface HealthSnapshot {
@@ -212,4 +263,8 @@ export const api = {
   isAdmin: () => invoke<boolean>('is_admin'),
   restartAsAdmin: () => invoke<void>('restart_as_admin'),
   checkUpdates: () => invoke<UpdateInfo>('check_updates'),
+
+  runDiagnostics: () => invoke<DiagnosticsReport>('run_diagnostics'),
+  exportDiagnostics: (path: string) => invoke<void>('export_diagnostics', { path }),
+  getDiagnosticsBundle: () => invoke<string>('get_diagnostics_bundle'),
 };

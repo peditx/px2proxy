@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod diagnostics;
 #[cfg(windows)]
 mod doh;
 mod engine;
@@ -128,6 +129,9 @@ pub fn run() {
             commands::is_admin,
             commands::restart_as_admin,
             commands::check_updates,
+            commands::run_diagnostics,
+            commands::export_diagnostics,
+            commands::get_diagnostics_bundle,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
