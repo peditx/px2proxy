@@ -51,6 +51,8 @@
         "installMode": "currentUser",
         "languages": ["English", "Farsi"],
         "displayLanguageSelector": true,
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "./windows/hooks.nsh"
       }
     }

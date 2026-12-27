@@ -1,8 +1,8 @@
 ; px2proxy NSIS installer hooks (Tauri `bundle.windows.nsis.installerHooks`).
 ;
-; Why this exists: upgrading while the old px2proxy is running — or even
+; Why this exists: upgrading while the old px2proxy is running - or even
 ; after it closed, while the WinDivert kernel driver service is still
-; loaded — locks windivert\WinDivert64.sys (and WinDivert.dll / wintun.dll /
+; loaded - locks windivert\WinDivert64.sys (and WinDivert.dll / wintun.dll /
 ; px2proxy.exe), and NSIS extraction dies with
 ;   "Error opening file for writing: ...\windivert\WinDivert64.sys"
 ; Abort/Retry/Ignore.
@@ -13,8 +13,8 @@
 ;   1. Ask the running px2proxy to close, then force-kill its tree.
 ;   2. Stop (and, when the stop worked, delete) the WinDivert driver
 ;      service so the .sys unloads. Works when the installer is elevated.
-;   3. Whatever is still locked gets renamed aside (*.px2old<N>) — Windows
-;      allows renaming a loaded driver/DLL/exe — so extraction always has a
+;   3. Whatever is still locked gets renamed aside (*.px2old<N>) - Windows
+;      allows renaming a loaded driver/DLL/exe - so extraction always has a
 ;      free target path. Leftovers are deleted, or scheduled for deletion
 ;      on reboot, in POSTINSTALL/POSTUNINSTALL.
 ; The next WinDivertOpen reinstalls the driver service from the fresh
