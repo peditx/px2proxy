@@ -20,7 +20,8 @@
 //! https://github.com/Del-Iternenko/pingless — `openlag-capture/src/capture.rs`.
 
 use crate::models::{
-    ProcessTraffic, RuleListType, RoutingAction, RoutingMode, RuleType, ServiceApp, Store, WdStats,
+    AppRoutingMode, ProcessTraffic, ProtocolRoute, RoutingAction, RoutingMode, RuleListType,
+    RuleType, ServiceApp, Store, WdStats,
 };
 use crate::windivert::packet::{
     attribute_l4, build_tcp_rst_v4, build_udp, is_local_scope, parse_tcp_v4, parse_udp,
@@ -35,8 +36,8 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -140,18 +141,29 @@ impl Default for Decision {
 pub struct ExeRule {
     pub tcp: Action,
     pub udp: Action,
+    /// PC-Shunt selective routing (only with action Proxy): per-flow
+    /// verdicts come from `crate::shunt` instead of tcp/udp above.
+    pub shunt: bool,
     pub service: Option<String>,
     pub node_id: Option<String>,
+    /// Assigned node's endpoint (shunt verdicts and diagnostics).
     pub socks: Option<SocketAddr>,
+    /// Endpoint for config-routed TCP (Custom may pick its own config).
+    pub socks_tcp: Option<SocketAddr>,
+    /// Endpoint for config-routed UDP (Custom may pick its own config).
+    pub socks_udp: Option<SocketAddr>,
 }
 
 impl ExeRule {
     /// Which rule wins when several services list the same exe.
     fn rank(&self) -> u8 {
-        match (self.tcp, self.udp) {
-            (Action::Block, _) => 3,
-            (Action::Proxy, _) => 2,
-            (_, Action::Proxy) => 1,
+        // A shared exe follows the strongest rule: block > full proxy >
+        // shunt (selective proxy) > udp-only proxy > direct.
+        match (self.tcp, self.udp, self.shunt) {
+            (Action::Block, _, _) => 4,
+            (Action::Proxy, _, false) => 3,
+            (Action::Proxy, _, true) => 2,
+            (_, Action::Proxy, _) => 1,
             _ => 0,
         }
     }
@@ -273,6 +285,16 @@ pub struct RuleSet {
     /// Lower-cased domains of selected proxy services. Source for DoH resolution
     /// and (for the DNS hijack) the set of names that must get a clean answer.
     pub domain_names: HashSet<String>,
+    /// Shunt domain list (crate::shunt) to resolve via DoH when any app is
+    /// in shunt mode; results land in `shunt_domain_ips`. Kept separate from
+    /// `domain_names`: shunt domains must only proxy for shunt apps, never
+    /// for every program that touches the same IP.
+    pub shunt_domain_names: HashSet<String>,
+    /// IPs the shunt domains resolved to. WinDivert sees packets, not
+    /// hostnames, so shunt TCP domain matching is best-effort via this
+    /// cache: CDN IPs shared with unlisted hosts can over-match, and a
+    /// listed host on an uncached IP under-matches (port rules still apply).
+    pub shunt_domain_ips: HashSet<IpAddr>,
     pub kill_switch: bool,
     /// SOCKS5 endpoint of the active node, if it is running. Custom
     /// process/CIDR rules, domain-IP rules and the Full-mode default carry no
@@ -288,6 +310,18 @@ impl RuleSet {
     /// node's endpoint; every other proxy verdict uses the active node's.
     /// A proxy verdict with no running endpoint becomes Block (no leaks).
     pub fn decide(&self, exe: Option<&str>, dst: IpAddr, udp: bool) -> Decision {
+        self.decide_port(exe, dst, 0, udp)
+    }
+
+    /// Like `decide`, with the destination port — shunt mode needs it
+    /// (game TCP ports, excluded UDP ranges).
+    pub fn decide_port(
+        &self,
+        exe: Option<&str>,
+        dst: IpAddr,
+        dst_port: u16,
+        udp: bool,
+    ) -> Decision {
         // 1. Custom process rules (ordered).
         if let Some(name) = exe {
             for (pat, lt) in &self.proc_rules {
@@ -305,7 +339,33 @@ impl RuleSet {
         // 3. Per-app rule (its own assigned node, udp_boost included).
         if let Some(name) = exe {
             if let Some(r) = self.exes.get(name) {
-                return Decision::new(if udp { r.udp } else { r.tcp }, r.socks);
+                if r.shunt {
+                    // Selective PC-Shunt verdict for this flow. Proxied
+                    // categories block when the assigned node is down
+                    // (Decision::new with no endpoint); direct categories
+                    // stay direct regardless.
+                    let domain_known = self.shunt_domain_ips.contains(&dst);
+                    let proxies = crate::shunt::shunt_proxies(
+                        udp,
+                        dst_port,
+                        // Domain knowledge is IP-cache based here: a hit
+                        // means "a listed domain", a miss means unknown.
+                        if domain_known {
+                            Some("discord.com")
+                        } else {
+                            None
+                        },
+                    );
+                    return if proxies {
+                        Decision::new(Action::Proxy, if udp { r.socks_udp } else { r.socks_tcp })
+                    } else {
+                        Decision::direct()
+                    };
+                }
+                return Decision::new(
+                    if udp { r.udp } else { r.tcp },
+                    if udp { r.socks_udp } else { r.socks_tcp },
+                );
             }
         }
         // 4. Domain-based services (no executable): match the destination IP.
@@ -344,9 +404,25 @@ impl RuleSet {
     /// if it has one. Process-tree inheritance uses this so a helper process
     /// follows its parent onto the parent's assigned node, not just its action.
     pub fn exe_decision(&self, name: &str, udp: bool) -> Option<Decision> {
-        self.exes
-            .get(name)
-            .map(|r| Decision::new(if udp { r.udp } else { r.tcp }, r.socks))
+        self.exe_decision_port(name, IpAddr::from(Ipv4Addr::UNSPECIFIED), 0, udp)
+    }
+
+    pub fn exe_decision_port(
+        &self,
+        name: &str,
+        dst: IpAddr,
+        dst_port: u16,
+        udp: bool,
+    ) -> Option<Decision> {
+        if self.exes.contains_key(name) {
+            Some(self.decide_port(Some(name), dst, dst_port, udp))
+        } else {
+            None
+        }
+    }
+
+    pub fn has_exe_rule(&self, name: &str) -> bool {
+        self.exes.contains_key(name)
     }
 
     /// Get the routing action for an exe, if it has a per-app rule.
@@ -384,21 +460,35 @@ pub fn build_rule_set(
     let active_socks = socks_of(active_node_id);
     let mut exes: HashMap<String, ExeRule> = HashMap::new();
     let mut domain_names: HashSet<String> = HashSet::new();
+    let mut shunt_domain_names: HashSet<String> = HashSet::new();
     for svc in catalog {
         let Some(rule) = store.app_rules.get(&svc.id) else {
             continue;
         };
-        let tcp = match rule.action {
-            RoutingAction::Proxy => Action::Proxy,
-            RoutingAction::Direct => Action::Direct,
-            RoutingAction::Block => Action::Block,
-        };
-        // udp_boost: the program's UDP goes through the tunnel even when its
-        // TCP stays direct (games); an explicit block still wins.
-        let udp = match rule.action {
-            RoutingAction::Block => Action::Block,
-            _ if rule.udp_boost => Action::Proxy,
-            _ => tcp,
+        // Per-protocol routes for proxied apps (presets + Custom). Most
+        // games are region-blocked both sides -> Full; only a few enter
+        // with direct UDP -> GameplayDirect; Custom picks each protocol.
+        let (tcp, udp) = match rule.action {
+            RoutingAction::Block => (Action::Block, Action::Block),
+            RoutingAction::Proxy => match rule.routing_mode {
+                AppRoutingMode::Full | AppRoutingMode::Shunt => (Action::Proxy, Action::Proxy),
+                AppRoutingMode::GameplayDirect => (Action::Proxy, Action::Direct),
+                AppRoutingMode::Custom => (
+                    if rule.tcp_route == ProtocolRoute::Config {
+                        Action::Proxy
+                    } else {
+                        Action::Direct
+                    },
+                    if rule.udp_route == ProtocolRoute::Config {
+                        Action::Proxy
+                    } else {
+                        Action::Direct
+                    },
+                ),
+            },
+            // udp_boost: UDP through the tunnel, TCP direct.
+            RoutingAction::Direct if rule.udp_boost => (Action::Direct, Action::Proxy),
+            RoutingAction::Direct => (Action::Direct, Action::Direct),
         };
         // Assigned node wins; unassigned follows the active node. An assigned
         // node that is not running resolves to None (-> Block, never a
@@ -407,23 +497,51 @@ pub fn build_rule_set(
             Some(node_id) => socks_of(node_id),
             None => active_socks,
         };
+        // Custom mode may route a protocol through a specific config;
+        // a down override resolves to None -> Block, never a reroute.
+        let custom =
+            rule.action == RoutingAction::Proxy && rule.routing_mode == AppRoutingMode::Custom;
+        let socks_tcp = if custom {
+            rule.tcp_node_id.as_deref().map(socks_of).unwrap_or(socks)
+        } else {
+            socks
+        };
+        let socks_udp = if custom {
+            rule.udp_node_id.as_deref().map(socks_of).unwrap_or(socks)
+        } else {
+            socks
+        };
+        let shunt = rule.action == RoutingAction::Proxy
+            && rule.routing_mode == AppRoutingMode::Shunt
+            && !svc.executables.is_empty();
+        if shunt {
+            shunt_domain_names.extend(crate::shunt::SHUNT_DOMAINS.iter().map(|d| d.to_string()));
+        }
         let exe_rule = ExeRule {
             tcp,
             udp,
+            shunt,
             service: Some(svc.id.clone()),
             node_id: rule.node_id.clone(),
             socks,
+            socks_tcp,
+            socks_udp,
         };
         for exe in &svc.executables {
             let exe = exe.to_lowercase();
-            if exes.get(&exe).is_none_or(|cur| exe_rule.rank() >= cur.rank()) {
+            if exes
+                .get(&exe)
+                .is_none_or(|cur| exe_rule.rank() >= cur.rank())
+            {
                 exes.insert(exe, exe_rule.clone());
             }
         }
         // Domain-based services are routed by destination IP, not exe. Collect the
         // domains of proxied services; the app resolves them to real IPs via DoH
         // (the system resolver is filtered) and fills `domain_ips`.
-        if tcp == Action::Proxy {
+        // Full-proxy services contribute domains for IP matching; shunt
+        // services must not (their domains are per-app selective only).
+        if tcp == Action::Proxy && !shunt {
             for d in &svc.domains {
                 let d = d.trim().to_ascii_lowercase();
                 if !d.is_empty() {
@@ -454,6 +572,8 @@ pub fn build_rule_set(
         cidrs,
         domain_ips: HashMap::new(),
         domain_names,
+        shunt_domain_names,
+        shunt_domain_ips: HashSet::new(),
         kill_switch: store.settings.kill_switch,
         active_socks,
         active_node_id: active_node_id.to_string(),
@@ -518,6 +638,7 @@ struct FlowState {
     pid: Option<u32>,
     /// First destination seen; rule updates re-evaluate against it.
     dst: IpAddr,
+    dst_port: u16,
     /// The node endpoint this flow's association is opened to. Rule updates
     /// drop the flow when the desired endpoint moves to another node.
     socks: SocketAddr,
@@ -565,8 +686,9 @@ pub struct WdEngine {
 /// Opens the WinDivert handles, binds the TCP redirect listener and starts the
 /// capture threads. Requires Administrator rights and the bundled driver files.
 pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
-    wd::init(&cfg.dll_dirs)
-        .context("WinDivert.dll could not be loaded (bundle it with the app or run as Administrator)")?;
+    wd::init(&cfg.dll_dirs).context(
+        "WinDivert.dll could not be loaded (bundle it with the app or run as Administrator)",
+    )?;
     let net = Handle::open(
         "outbound and !loopback and (udp or tcp)",
         wd::LAYER_NETWORK,
@@ -597,7 +719,13 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
         .unwrap_or_else(|| "px2proxy.exe".to_string());
     let mut exclude_names: HashSet<String> = HashSet::new();
     exclude_names.insert(own_name.clone());
-    for n in ["sing-box-extended.exe", "sing-box.exe", "xray.exe", "aether.exe", "xray-pattn.exe"] {
+    for n in [
+        "sing-box-extended.exe",
+        "sing-box.exe",
+        "xray.exe",
+        "aether.exe",
+        "xray-pattn.exe",
+    ] {
         exclude_names.insert(n.to_string());
     }
 
@@ -740,12 +868,11 @@ impl WdEngine {
         // TCP: cut connections whose owner no longer proxies through the
         // same endpoint the connection was opened with.
         let still = |port: u16| -> bool {
-            let dst = self
-                .shared
-                .table
-                .original(port)
+            let orig = self.shared.table.original(port);
+            let dst = orig
                 .map(|o| o.ip())
                 .unwrap_or(IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED));
+            let dst_port = orig.map(|o| o.port()).unwrap_or(0);
             let pid = self.shared.procs.pid_for_port(TCP, port);
             if let Some(pid) = pid {
                 if self.shared.is_excluded(pid) {
@@ -759,13 +886,18 @@ impl WdEngine {
                 }
             }
             let mut decision = match &name {
-                Some(name) => rules.decide(Some(name), dst, false),
+                Some(name) => rules.decide_port(Some(name), dst, dst_port, false),
                 // Unidentified owner: Full mode keeps it proxied via active.
                 None => rules.decide_unidentified(dst, false),
             };
-            if decision.action == Action::Direct {
+            if decision.action == Action::Direct
+                && !name.as_ref().is_some_and(|n| rules.has_exe_rule(n))
+            {
                 if let Some(pid) = pid {
-                    if let Some(inherited) = self.shared.inherited_decision(&rules, pid, false) {
+                    if let Some(inherited) = self
+                        .shared
+                        .inherited_decision(&rules, pid, dst, dst_port, false)
+                    {
                         decision = inherited;
                     }
                 }
@@ -781,11 +913,14 @@ impl WdEngine {
             let mut decision = if f.exe.is_empty() {
                 rules.decide_unidentified(f.dst, true)
             } else {
-                rules.decide(Some(&f.exe), f.dst, true)
+                rules.decide_port(Some(&f.exe), f.dst, f.dst_port, true)
             };
-            if decision.action == Action::Direct {
+            if decision.action == Action::Direct && !rules.has_exe_rule(&f.exe) {
                 if let Some(pid) = f.pid {
-                    if let Some(inherited) = self.shared.inherited_decision(&rules, pid, true) {
+                    if let Some(inherited) = self
+                        .shared
+                        .inherited_decision(&rules, pid, f.dst, f.dst_port, true)
+                    {
                         decision = inherited;
                     }
                 }
@@ -864,7 +999,14 @@ impl Shared {
     /// process (e.g. Discord's Update.exe) follows its parent onto the same
     /// node. Callers only consult this when the program's own verdict is
     /// Direct, matching the historical behaviour.
-    fn inherited_decision(&self, rules: &RuleSet, pid: u32, udp: bool) -> Option<Decision> {
+    fn inherited_decision(
+        &self,
+        rules: &RuleSet,
+        pid: u32,
+        dst: IpAddr,
+        dst_port: u16,
+        udp: bool,
+    ) -> Option<Decision> {
         let mut current_pid = pid;
         for _ in 0..5 {
             // Max 5 levels to avoid infinite loops
@@ -876,7 +1018,7 @@ impl Shared {
             if self.excluded_name(&parent_name) {
                 return None;
             }
-            if let Some(decision) = rules.exe_decision(&parent_name, udp) {
+            if let Some(decision) = rules.exe_decision_port(&parent_name, dst, dst_port, udp) {
                 return Some(decision);
             }
             current_pid = parent_pid;
@@ -912,6 +1054,7 @@ impl Shared {
         &self,
         port: u16,
         dst_ip: IpAddr,
+        dst_port: u16,
         is_syn: bool,
     ) -> (Decision, Option<String>) {
         let mut pid = self.procs.pid_for_port(TCP, port);
@@ -937,9 +1080,9 @@ impl Shared {
             return (Decision::direct(), None);
         }
         let rules = self.rules.read();
-        let mut decision = rules.decide(Some(&name), dst_ip, false);
-        if decision.action == Action::Direct {
-            if let Some(inherited) = self.inherited_decision(&rules, pid, false) {
+        let mut decision = rules.decide_port(Some(&name), dst_ip, dst_port, false);
+        if decision.action == Action::Direct && !rules.has_exe_rule(&name) {
+            if let Some(inherited) = self.inherited_decision(&rules, pid, dst_ip, dst_port, false) {
                 decision = inherited;
             }
         }
@@ -1040,8 +1183,7 @@ impl Shared {
         // Local-scope destinations stay direct — except DNS, mirroring the
         // hijack: a proxied/blocked program's fragmented query to the local
         // resolver must not leak either.
-        if is_local_scope(attr.dst)
-            && !(attr.proto == PROTO_UDP && attr.dst_port == Some(DNS_PORT))
+        if is_local_scope(attr.dst) && !(attr.proto == PROTO_UDP && attr.dst_port == Some(DNS_PORT))
         {
             return false;
         }
@@ -1056,9 +1198,16 @@ impl Shared {
                 Owner::Excluded => return false,
                 Owner::Known(pid, name) => {
                     let rules = self.rules.read();
-                    let mut decision = rules.decide(Some(&name), attr.dst, udp);
-                    if decision.action == Action::Direct {
-                        if let Some(inherited) = self.inherited_decision(&rules, pid, udp) {
+                    let mut decision =
+                        rules.decide_port(Some(&name), attr.dst, attr.dst_port.unwrap_or(0), udp);
+                    if decision.action == Action::Direct && !rules.has_exe_rule(&name) {
+                        if let Some(inherited) = self.inherited_decision(
+                            &rules,
+                            pid,
+                            attr.dst,
+                            attr.dst_port.unwrap_or(0),
+                            udp,
+                        ) {
                             decision = inherited;
                         }
                     }
@@ -1107,11 +1256,16 @@ impl Shared {
             Owner::Excluded => return false,
             Owner::Known(pid, name) => {
                 let rules = self.rules.read();
-                let mut decision = rules.decide(Some(&name), udp.dst.ip(), true);
+                let mut decision =
+                    rules.decide_port(Some(&name), udp.dst.ip(), udp.dst.port(), true);
                 // Process-tree inheritance (action + node): Update.exe
-                // follows Discord onto Discord's assigned node.
-                if decision.action == Action::Direct {
-                    if let Some(inherited) = self.inherited_decision(&rules, pid, true) {
+                // follows Discord onto Discord's assigned node. Never when
+                // the program has its own rule — a shunt app's direct
+                // verdict (gameplay UDP) is final.
+                if decision.action == Action::Direct && !rules.has_exe_rule(&name) {
+                    if let Some(inherited) =
+                        self.inherited_decision(&rules, pid, udp.dst.ip(), udp.dst.port(), true)
+                    {
                         decision = inherited;
                     }
                 }
@@ -1139,7 +1293,7 @@ impl Shared {
                 // Decision guarantees an endpoint for Proxy.
                 let socks = decision.socks.expect("proxy decision carries socks");
                 let key = flow_key(udp.src, udp.dst);
-                let tx = self.flow_tx(key, socks, &name, pid, udp.dst.ip(), addr);
+                let tx = self.flow_tx(key, socks, &name, pid, udp.dst, addr);
                 self.queue_flow_packet(&key, &tx, udp.dst, udp.payload, &name)
             }
         }
@@ -1155,7 +1309,7 @@ impl Shared {
         socks: SocketAddr,
         exe: &str,
         pid: Option<u32>,
-        dst: IpAddr,
+        dst: SocketAddr,
         addr: &Address,
     ) -> mpsc::Sender<(SocketAddr, Vec<u8>)> {
         let now = Instant::now();
@@ -1183,7 +1337,8 @@ impl Shared {
                 last_active: now,
                 exe: exe.to_string(),
                 pid,
-                dst,
+                dst: dst.ip(),
+                dst_port: dst.port(),
                 socks,
             },
         );
@@ -1228,13 +1383,7 @@ impl Shared {
     ///
     /// Returns false when the packet must keep its normal path (not a proxied
     /// program, IPv6, or the program is excluded/blocked).
-    fn hijack_dns(
-        &self,
-        src: SocketAddr,
-        dst: SocketAddr,
-        payload: &[u8],
-        addr: &Address,
-    ) -> bool {
+    fn hijack_dns(&self, src: SocketAddr, dst: SocketAddr, payload: &[u8], addr: &Address) -> bool {
         // The clean resolver is IPv4; IPv6 DNS keeps the normal path (the
         // leak guard / try_udp still apply their verdict to it).
         if !dst.ip().is_ipv4() {
@@ -1244,9 +1393,11 @@ impl Shared {
             Owner::Excluded => return false,
             Owner::Known(pid, name) => {
                 let rules = self.rules.read();
-                let mut decision = rules.decide(Some(&name), dst.ip(), true);
-                if decision.action == Action::Direct {
-                    if let Some(inherited) = self.inherited_decision(&rules, pid, true) {
+                let mut decision = rules.decide_port(Some(&name), dst.ip(), dst.port(), true);
+                if decision.action == Action::Direct && !rules.has_exe_rule(&name) {
+                    if let Some(inherited) =
+                        self.inherited_decision(&rules, pid, dst.ip(), dst.port(), true)
+                    {
                         decision = inherited;
                     }
                 }
@@ -1256,7 +1407,11 @@ impl Shared {
             // resolver direct; it rides the active node like everything else.
             Owner::Unknown => {
                 let rules = self.rules.read();
-                (rules.decide_unidentified(dst.ip(), true), String::new(), None)
+                (
+                    rules.decide_unidentified(dst.ip(), true),
+                    String::new(),
+                    None,
+                )
             }
         };
         match decision.action {
@@ -1275,8 +1430,11 @@ impl Shared {
         // queue drops the query (queue_flow_packet) instead of leaking it.
         let socks = decision.socks.expect("proxy decision carries socks");
         let clean = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), DNS_PORT);
-        let key = FlowKey { local: src, remote: dst };
-        let tx = self.flow_tx(key, socks, &name, pid, dst.ip(), addr);
+        let key = FlowKey {
+            local: src,
+            remote: dst,
+        };
+        let tx = self.flow_tx(key, socks, &name, pid, dst, addr);
         self.queue_flow_packet(&key, &tx, clean, payload, &name)
     }
 
@@ -1315,8 +1473,12 @@ impl Shared {
         let mut redirect = known;
         let mut exe_name: Option<String> = None;
         if !known && t.syn && !t.ack && !is_local_scope(SocketAddr::V4(t.dst).ip()) {
-            let (decision, name) =
-                self.tcp_owner_decision(t.src.port(), SocketAddr::V4(t.dst).ip(), true);
+            let (decision, name) = self.tcp_owner_decision(
+                t.src.port(),
+                SocketAddr::V4(t.dst).ip(),
+                t.dst.port(),
+                true,
+            );
             match decision.action {
                 Action::Proxy => {
                     // The entry stores this program's node endpoint; the
@@ -1584,6 +1746,8 @@ mod tests {
             icon_url: None,
             icon_slug: None,
             udp_recommended: None,
+            default_routing_mode: None,
+            region_blocked: None,
             is_custom: None,
         }
     }
@@ -1595,6 +1759,8 @@ mod tests {
             bytes_down: 0,
             bytes_up: 0,
             node_id: node_id.map(str::to_string),
+            routing_mode: AppRoutingMode::Full,
+            ..Default::default()
         }
     }
 
@@ -1615,7 +1781,10 @@ mod tests {
         let decision = rules.decide(Some("discord.exe"), dst, true);
         assert_eq!(decision.action, Action::Proxy);
         assert_eq!(decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
-        assert_eq!(rules.exes["discord.exe"].service.as_deref(), Some("discord"));
+        assert_eq!(
+            rules.exes["discord.exe"].service.as_deref(),
+            Some("discord")
+        );
     }
 
     #[test]
@@ -1668,10 +1837,7 @@ mod tests {
         let stale = rules.decide(Some("stale.exe"), dst, true);
         assert_eq!(stale.action, Action::Block);
         assert_eq!(stale.socks, None);
-        assert_eq!(
-            rules.exes["stale.exe"].node_id.as_deref(),
-            Some("node-c")
-        );
+        assert_eq!(rules.exes["stale.exe"].node_id.as_deref(), Some("node-c"));
         assert_eq!(rules.exes["stale.exe"].socks, None);
     }
 
@@ -1702,6 +1868,123 @@ mod tests {
         rules.active_socks = None;
         rules.mode = Mode::Full;
         assert_eq!(rules.decide_unidentified(dst, false), Decision::block());
-        assert_eq!(rules.decide(Some("game.exe"), dst, false), Decision::block());
+        assert_eq!(
+            rules.decide(Some("game.exe"), dst, false),
+            Decision::block()
+        );
+    }
+    #[test]
+    fn shunt_app_selective_verdicts() {
+        let mut store = Store::default();
+        let mut r = rule(RoutingAction::Proxy, Some("node-b"));
+        r.routing_mode = AppRoutingMode::Shunt;
+        store.app_rules.insert("steam".into(), r);
+        // Assigned node down variant, same shunt rule.
+        let mut r2 = rule(RoutingAction::Proxy, Some("node-down"));
+        r2.routing_mode = AppRoutingMode::Shunt;
+        store.app_rules.insert("steam2".into(), r2);
+        let catalog = vec![app("steam", "steam.exe"), app("steam2", "steam2.exe")];
+        let node_socks = HashMap::from([
+            ("node-a".to_string(), 1081u16),
+            ("node-b".to_string(), 1082u16),
+        ]);
+        let mut rules = build_rule_set(&store, &catalog, &node_socks, "node-a");
+        assert!(!rules.shunt_domain_names.is_empty());
+        let dst: IpAddr = "8.8.8.8".parse().unwrap();
+        // Gameplay UDP direct, other UDP via assigned node-b.
+        assert_eq!(
+            rules.decide_port(Some("steam.exe"), dst, 27015, true),
+            Decision::direct()
+        );
+        let d = rules.decide_port(Some("steam.exe"), dst, 3478, true);
+        assert_eq!(d.socks, Some("127.0.0.1:1082".parse().unwrap()));
+        // Game TCP port via node; plain TCP unknown domain direct.
+        assert_eq!(
+            rules
+                .decide_port(Some("steam.exe"), dst, 6112, false)
+                .action,
+            Action::Proxy
+        );
+        assert_eq!(
+            rules.decide_port(Some("steam.exe"), dst, 443, false),
+            Decision::direct()
+        );
+        // Known shunt-domain IP: TCP proxies.
+        rules.shunt_domain_ips.insert(dst);
+        assert_eq!(
+            rules.decide_port(Some("steam.exe"), dst, 443, false).action,
+            Action::Proxy
+        );
+        // Down assigned node: proxied categories block, direct stays direct.
+        assert_eq!(
+            rules.decide_port(Some("steam2.exe"), dst, 3478, true),
+            Decision::block()
+        );
+        assert_eq!(
+            rules.decide_port(Some("steam2.exe"), dst, 27015, true),
+            Decision::direct()
+        );
+        assert_eq!(
+            rules.decide_port(Some("steam2.exe"), dst, 443, false),
+            Decision::block()
+        );
+    }
+    #[test]
+    fn per_protocol_routes_gameplay_and_custom() {
+        let mut store = Store::default();
+        let mut fn_rule = rule(RoutingAction::Proxy, Some("node-b"));
+        fn_rule.routing_mode = AppRoutingMode::GameplayDirect;
+        store.app_rules.insert("fortnite".into(), fn_rule);
+        let mut cu = rule(RoutingAction::Proxy, Some("node-a"));
+        cu.routing_mode = AppRoutingMode::Custom;
+        cu.tcp_route = ProtocolRoute::Direct;
+        cu.udp_route = ProtocolRoute::Config;
+        cu.udp_node_id = Some("node-b".into());
+        store.app_rules.insert("custom".into(), cu);
+        // Custom with down UDP config: UDP blocks, TCP direct stays direct.
+        let mut down = rule(RoutingAction::Proxy, Some("node-a"));
+        down.routing_mode = AppRoutingMode::Custom;
+        down.tcp_route = ProtocolRoute::Direct;
+        down.udp_node_id = Some("node-down".into());
+        store.app_rules.insert("down".into(), down);
+        let catalog = vec![
+            app("fortnite", "Fortnite.exe"),
+            app("custom", "Custom.exe"),
+            app("down", "Down.exe"),
+        ];
+        let node_socks = HashMap::from([
+            ("node-a".to_string(), 1081u16),
+            ("node-b".to_string(), 1082u16),
+        ]);
+        let rules = build_rule_set(&store, &catalog, &node_socks, "node-a");
+        let dst: IpAddr = "8.8.8.8".parse().unwrap();
+        // Gameplay-direct: TCP via node-b, UDP direct.
+        assert_eq!(
+            rules
+                .decide_port(Some("fortnite.exe"), dst, 443, false)
+                .socks,
+            Some("127.0.0.1:1082".parse().unwrap())
+        );
+        assert_eq!(
+            rules.decide_port(Some("fortnite.exe"), dst, 27015, true),
+            Decision::direct()
+        );
+        // Custom: TCP direct, UDP via its own config node-b.
+        assert_eq!(
+            rules.decide_port(Some("custom.exe"), dst, 443, false),
+            Decision::direct()
+        );
+        assert_eq!(
+            rules.decide_port(Some("custom.exe"), dst, 3478, true).socks,
+            Some("127.0.0.1:1082".parse().unwrap())
+        );
+        assert_eq!(
+            rules.decide_port(Some("down.exe"), dst, 3478, true),
+            Decision::block()
+        );
+        assert_eq!(
+            rules.decide_port(Some("down.exe"), dst, 443, false),
+            Decision::direct()
+        );
     }
 }

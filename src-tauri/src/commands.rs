@@ -23,7 +23,10 @@ fn set_core_pids(pids: Vec<u32>) {
 }
 
 pub fn core_child_pids() -> Vec<u32> {
-    CORE_CHILD_PIDS.lock().map(|g| g.clone()).unwrap_or_default()
+    CORE_CHILD_PIDS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 /// Stop every core process in a tunnel state.
@@ -56,7 +59,12 @@ async fn full_state(state: &State<'_, AppState>) -> Result<FullState, String> {
         store: state.store.read().await.clone(),
         status: state.status.read().await.clone(),
         health: state.health.read().await.clone(),
-        proxy_addr: state.proxy.lock().await.as_ref().map(|p| p.addr().to_string()),
+        proxy_addr: state
+            .proxy
+            .lock()
+            .await
+            .as_ref()
+            .map(|p| p.addr().to_string()),
         logs: logs::snapshot(),
         data_dir: state.data_dir.to_string_lossy().to_string(),
     })
@@ -86,7 +94,11 @@ async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
     };
     match proxy::start(cfg, state.upstream.clone()).await {
         Ok(p) => {
-            logs::record(LogLevel::Info, "proxy", format!("mixed proxy listening on {}", p.addr()));
+            logs::record(
+                LogLevel::Info,
+                "proxy",
+                format!("mixed proxy listening on {}", p.addr()),
+            );
             *guard = Some(p);
             Ok(())
         }
@@ -175,7 +187,11 @@ async fn maybe_start_wd_engine(
 
     // The cores are already up here, so resolve the domain-based services
     // to real IPs through the tunnel before the engine starts.
-    inject_domain_ips(&mut rules, &format!("http://127.0.0.1:{}", settings.local_port)).await;
+    inject_domain_ips(
+        &mut rules,
+        &format!("http://127.0.0.1:{}", settings.local_port),
+    )
+    .await;
 
     // Fallback SOCKS for unassigned/full-mode traffic: the active node's
     // own port. Per-app rules carry their assigned node's address.
@@ -261,7 +277,14 @@ async fn maybe_start_wd_engine(
     logs::record(
         LogLevel::Info,
         "engine",
-        format!("per-app engine active (mode: {})", if settings.routing_mode == RoutingMode::Full { "full" } else { "split" }),
+        format!(
+            "per-app engine active (mode: {})",
+            if settings.routing_mode == RoutingMode::Full {
+                "full"
+            } else {
+                "split"
+            }
+        ),
     );
     Ok(())
 }
@@ -286,16 +309,26 @@ async fn maybe_start_wd_engine(
 /// resolution fails; the engine then simply falls back to exe/CIDR rules.
 #[cfg(windows)]
 async fn inject_domain_ips(rules: &mut crate::windivert::capture::RuleSet, proxy: &str) {
-    if rules.domain_names.is_empty() {
+    // Domain-service IPs proxy for everyone; shunt-domain IPs only feed
+    // shunt apps' selective verdicts — keep the two sets apart.
+    let mut domains: Vec<String> = rules.domain_names.iter().cloned().collect();
+    domains.extend(rules.shunt_domain_names.iter().cloned());
+    if domains.is_empty() {
         return;
     }
-    let domains: Vec<String> = rules.domain_names.iter().cloned().collect();
+    domains.sort();
+    domains.dedup();
     let resolved = crate::doh::resolve_all(proxy, &domains).await;
-    for ips in resolved.values() {
+    for (domain, ips) in &resolved {
         for ip in ips {
-            rules
-                .domain_ips
-                .insert(*ip, crate::windivert::capture::Action::Proxy);
+            if rules.domain_names.contains(domain) {
+                rules
+                    .domain_ips
+                    .insert(*ip, crate::windivert::capture::Action::Proxy);
+            }
+            if rules.shunt_domain_names.contains(domain) {
+                rules.shunt_domain_ips.insert(*ip);
+            }
         }
     }
 }
@@ -375,7 +408,11 @@ pub async fn ping_reference(state: State<'_, AppState>) -> Result<Option<f64>, S
     let (up, host, local_port) = {
         let up = state.upstream.read().await.clone();
         let s = state.store.read().await;
-        (up, s.settings.health_check_host.clone(), s.settings.local_port)
+        (
+            up,
+            s.settings.health_check_host.clone(),
+            s.settings.local_port,
+        )
     };
     let host = host
         .split(',')
@@ -582,7 +619,11 @@ pub async fn delete_node(state: State<'_, AppState>, id: String) -> Result<FullS
         let mut store = state.store.write().await;
         store.nodes.retain(|n| n.id != id);
         if store.active_node_id == id {
-            store.active_node_id = store.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
+            store.active_node_id = store
+                .nodes
+                .first()
+                .map(|n| n.id.clone())
+                .unwrap_or_default();
         }
         store.prune_node_refs();
         store.ensure_node_socks_ports();
@@ -619,7 +660,11 @@ pub async fn import_text(state: State<'_, AppState>, text: String) -> Result<Imp
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
-    logs::record(LogLevel::Info, "import", format!("imported {count} config(s)"));
+    logs::record(
+        LogLevel::Info,
+        "import",
+        format!("imported {count} config(s)"),
+    );
     Ok(ImportResult {
         nodes,
         subscription: None,
@@ -629,10 +674,7 @@ pub async fn import_text(state: State<'_, AppState>, text: String) -> Result<Imp
 }
 
 #[tauri::command]
-pub async fn import_file(
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<ImportResult, String> {
+pub async fn import_file(state: State<'_, AppState>, path: String) -> Result<ImportResult, String> {
     let text = std::fs::read_to_string(&path).map_err(err)?;
     let lower = path.to_lowercase();
     // WireGuard .conf is a whole-file config.
@@ -672,7 +714,11 @@ pub async fn import_file(
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
-    logs::record(LogLevel::Info, "import", format!("imported {count} config(s) from file"));
+    logs::record(
+        LogLevel::Info,
+        "import",
+        format!("imported {count} config(s) from file"),
+    );
     Ok(ImportResult {
         nodes,
         subscription: None,
@@ -704,7 +750,11 @@ pub async fn add_subscription(
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
-    logs::record(LogLevel::Info, "sub", format!("added subscription \"{}\" ({count} nodes)", source.name));
+    logs::record(
+        LogLevel::Info,
+        "sub",
+        format!("added subscription \"{}\" ({count} nodes)", source.name),
+    );
     Ok(ImportResult {
         nodes,
         subscription: Some(source),
@@ -714,7 +764,10 @@ pub async fn add_subscription(
 }
 
 #[tauri::command]
-pub async fn sync_subscription(state: State<'_, AppState>, sub_id: String) -> Result<ImportResult, String> {
+pub async fn sync_subscription(
+    state: State<'_, AppState>,
+    sub_id: String,
+) -> Result<ImportResult, String> {
     let (url, ua, existing) = {
         let store = state.store.read().await;
         let sub = store
@@ -731,14 +784,18 @@ pub async fn sync_subscription(state: State<'_, AppState>, sub_id: String) -> Re
         (sub.url.clone(), sub.user_agent, existing)
     };
 
-    let outcome = import::sync_subscription(&url, ua, &existing).await.map_err(err)?;
+    let outcome = import::sync_subscription(&url, ua, &existing)
+        .await
+        .map_err(err)?;
     let removed = outcome.removed_ids.len();
     let new_count = outcome.nodes.len();
 
     // Apply the reconciliation to the store.
     {
         let mut store = state.store.write().await;
-        store.nodes.retain(|n| n.subscription_id.as_deref() != Some(sub_id.as_str()));
+        store
+            .nodes
+            .retain(|n| n.subscription_id.as_deref() != Some(sub_id.as_str()));
         let mut merged = outcome.nodes;
         for n in &mut merged {
             n.subscription_id = Some(sub_id.clone());
@@ -756,7 +813,11 @@ pub async fn sync_subscription(state: State<'_, AppState>, sub_id: String) -> Re
             sub.total_gb = outcome.total_gb;
         }
         if store.nodes.iter().all(|n| n.id != store.active_node_id) {
-            store.active_node_id = store.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
+            store.active_node_id = store
+                .nodes
+                .first()
+                .map(|n| n.id.clone())
+                .unwrap_or_default();
         }
         // Surviving ids keep their SOCKS port; removed ids lose theirs and
         // any app assignment pointing at them falls back to the active node.
@@ -764,7 +825,11 @@ pub async fn sync_subscription(state: State<'_, AppState>, sub_id: String) -> Re
         store.ensure_node_socks_ports();
     }
     state.save_store().await.map_err(err)?;
-    logs::record(LogLevel::Info, "sub", format!("synced {sub_id}: +{new_count} nodes, -{removed} removed"));
+    logs::record(
+        LogLevel::Info,
+        "sub",
+        format!("synced {sub_id}: +{new_count} nodes, -{removed} removed"),
+    );
     let nodes = {
         let store = state.store.read().await;
         store
@@ -783,13 +848,22 @@ pub async fn sync_subscription(state: State<'_, AppState>, sub_id: String) -> Re
 }
 
 #[tauri::command]
-pub async fn delete_subscription(state: State<'_, AppState>, sub_id: String) -> Result<FullState, String> {
+pub async fn delete_subscription(
+    state: State<'_, AppState>,
+    sub_id: String,
+) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
         store.subscriptions.retain(|s| s.id != sub_id);
-        store.nodes.retain(|n| n.subscription_id.as_deref() != Some(sub_id.as_str()));
+        store
+            .nodes
+            .retain(|n| n.subscription_id.as_deref() != Some(sub_id.as_str()));
         if store.nodes.iter().all(|n| n.id != store.active_node_id) {
-            store.active_node_id = store.nodes.first().map(|n| n.id.clone()).unwrap_or_default();
+            store.active_node_id = store
+                .nodes
+                .first()
+                .map(|n| n.id.clone())
+                .unwrap_or_default();
         }
         store.prune_node_refs();
         store.ensure_node_socks_ports();
@@ -878,7 +952,9 @@ pub async fn connect(
     let mut singbox_nodes: Vec<(ProxyNode, u16)> = Vec::new();
     let mut external_nodes: Vec<(ProxyNode, u16)> = Vec::new();
     for n in &store_snapshot.nodes {
-        let Some(&port) = ports.get(&n.id) else { continue };
+        let Some(&port) = ports.get(&n.id) else {
+            continue;
+        };
         if crate::config::is_singbox_family(n) {
             singbox_nodes.push((n.clone(), port));
         } else {
@@ -902,7 +978,9 @@ pub async fn connect(
             let data_dir = state.data_dir.clone();
             let rdir = rdir.clone();
             handles.push(tokio::spawn(async move {
-                let r = engine::start_external_node(&n, &settings, &data_dir, rdir.as_deref(), port).await;
+                let r =
+                    engine::start_external_node(&n, &settings, &data_dir, rdir.as_deref(), port)
+                        .await;
                 (n, port, r)
             }));
         }
@@ -912,7 +990,10 @@ pub async fn connect(
                     logs::record(
                         LogLevel::Info,
                         "tunnel",
-                        format!("{} ({:?}) SOCKS5 on 127.0.0.1:{port}", n.name, started.engine),
+                        format!(
+                            "{} ({:?}) SOCKS5 on 127.0.0.1:{port}",
+                            n.name, started.engine
+                        ),
                     );
                     node_socks.insert(n.id.clone(), port);
                     sessions.push(crate::state::CoreSession {
@@ -926,11 +1007,19 @@ pub async fn connect(
                 }
                 Ok((n, _, Err(e))) => {
                     let msg = err(e);
-                    logs::record(LogLevel::Warn, "tunnel", format!("node {} failed to start: {msg}", n.name));
+                    logs::record(
+                        LogLevel::Warn,
+                        "tunnel",
+                        format!("node {} failed to start: {msg}", n.name),
+                    );
                     failures.insert(n.id.clone(), msg);
                 }
                 Err(e) => {
-                    logs::record(LogLevel::Warn, "tunnel", format!("external core task failed: {e}"));
+                    logs::record(
+                        LogLevel::Warn,
+                        "tunnel",
+                        format!("external core task failed: {e}"),
+                    );
                 }
             }
         }
@@ -967,7 +1056,11 @@ pub async fn connect(
                         .find(|n| n.id == id)
                         .map(|n| n.name.clone())
                         .unwrap_or_else(|| id.clone());
-                    logs::record(LogLevel::Warn, "tunnel", format!("node {name} skipped: {why}"));
+                    logs::record(
+                        LogLevel::Warn,
+                        "tunnel",
+                        format!("node {name} skipped: {why}"),
+                    );
                     failures.insert(id, why);
                 }
                 for id in &included {
@@ -982,7 +1075,11 @@ pub async fn connect(
                     format!(
                         "sing-box up — {} config(s) with their own SOCKS port{}",
                         included.len(),
-                        if tun_mode == TunMode::Wintun { ", TUN active" } else { "" }
+                        if tun_mode == TunMode::Wintun {
+                            ", TUN active"
+                        } else {
+                            ""
+                        }
                     ),
                 );
                 if included.is_empty() && tun_mode != TunMode::Wintun {
@@ -1015,7 +1112,11 @@ pub async fn connect(
                     };
                     return Err(msg);
                 }
-                logs::record(LogLevel::Warn, "tunnel", format!("sing-box failed to start: {msg}"));
+                logs::record(
+                    LogLevel::Warn,
+                    "tunnel",
+                    format!("sing-box failed to start: {msg}"),
+                );
                 for (n, _) in &singbox_nodes {
                     failures.insert(n.id.clone(), msg.clone());
                 }
@@ -1054,7 +1155,16 @@ pub async fn connect(
     // fatal: the app's promise is enforcement, so a tunnel without it is an
     // error, not a silent downgrade.
     let exclude_pids: Vec<u32> = sessions.iter().filter_map(|s| s.pid()).collect();
-    if let Err(e) = maybe_start_wd_engine(&app, &state, &settings, &node_socks, &active_id, exclude_pids).await {
+    if let Err(e) = maybe_start_wd_engine(
+        &app,
+        &state,
+        &settings,
+        &node_socks,
+        &active_id,
+        exclude_pids,
+    )
+    .await
+    {
         stop_sessions(sessions).await;
         *state.upstream.write().await = Upstream::Direct;
         let msg = err(e);
@@ -1065,7 +1175,11 @@ pub async fn connect(
             error: Some(msg.clone()),
             ..Default::default()
         };
-        logs::record(LogLevel::Error, "engine", format!("per-app engine failed: {msg}"));
+        logs::record(
+            LogLevel::Error,
+            "engine",
+            format!("per-app engine failed: {msg}"),
+        );
         return Err(msg);
     }
 
@@ -1134,12 +1248,21 @@ pub async fn connect(
                 prev = cp;
                 if core_died(&state).await {
                     let words = core_last_words(&state).await;
-                    gate_fail(&state, started_at, format!("the core exited before the tunnel carried traffic{words}")).await;
+                    gate_fail(
+                        &state,
+                        started_at,
+                        format!("the core exited before the tunnel carried traffic{words}"),
+                    )
+                    .await;
                     return;
                 }
                 match crate::health::probe_real(&proxy, probe_url, timeout).await {
                     Ok(ms) => {
-                        logs::record(LogLevel::Info, "health", format!("post-connect check ok — {ms:.0} ms through the tunnel"));
+                        logs::record(
+                            LogLevel::Info,
+                            "health",
+                            format!("post-connect check ok — {ms:.0} ms through the tunnel"),
+                        );
                         match crate::proxy::socks5::udp_probe(active_port_gate, std::time::Duration::from_secs(5)).await {
                             Ok(d) => logs::record(
                                 LogLevel::Info,
@@ -1154,11 +1277,20 @@ pub async fn connect(
                         }
                         return;
                     }
-                    Err(e) => logs::record(LogLevel::Warn, "health", format!("post-connect check at {cp:.0}s — not through yet: {e:#}")),
+                    Err(e) => logs::record(
+                        LogLevel::Warn,
+                        "health",
+                        format!("post-connect check at {cp:.0}s — not through yet: {e:#}"),
+                    ),
                 }
             }
             let words = core_last_words(&state).await;
-            gate_fail(&state, started_at, format!("connected, but the tunnel is not carrying traffic{words}")).await;
+            gate_fail(
+                &state,
+                started_at,
+                format!("connected, but the tunnel is not carrying traffic{words}"),
+            )
+            .await;
         });
     }
 
@@ -1170,7 +1302,9 @@ pub async fn connect(
 /// or it owns the TUN. A non-active node's core dying is not fatal here.
 async fn core_died(state: &State<'_, AppState>) -> bool {
     let mut tunnel = state.tunnel.lock().await;
-    let Some(t) = tunnel.as_mut() else { return false };
+    let Some(t) = tunnel.as_mut() else {
+        return false;
+    };
     let tun = state.store.read().await.settings.tun_mode == TunMode::Wintun;
     for s in &mut t.sessions {
         let relevant = s.node_id.as_deref() == Some(t.active_node_id.as_str())
@@ -1189,7 +1323,9 @@ async fn core_died(state: &State<'_, AppState>) -> bool {
 /// The relevant cores' last stderr/stdout lines, for honest failure messages.
 async fn core_last_words(state: &State<'_, AppState>) -> String {
     let tunnel = state.tunnel.lock().await;
-    let Some(t) = tunnel.as_ref() else { return String::new() };
+    let Some(t) = tunnel.as_ref() else {
+        return String::new();
+    };
     let mut parts: Vec<String> = Vec::new();
     for s in &t.sessions {
         let relevant = s.node_id.as_deref() == Some(t.active_node_id.as_str())
@@ -1268,10 +1404,18 @@ pub async fn health_check(state: State<'_, AppState>) -> Result<HealthSnapshot, 
 }
 
 #[tauri::command]
-pub async fn probe_node_cmd(state: State<'_, AppState>, node_id: String) -> Result<ProbeResult, String> {
+pub async fn probe_node_cmd(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<ProbeResult, String> {
     let node = {
         let store = state.store.read().await;
-        store.nodes.iter().find(|n| n.id == node_id).cloned().ok_or("node not found")?
+        store
+            .nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .cloned()
+            .ok_or("node not found")?
     };
     let (node_socks, _) = state.running_node_socks().await;
     let port = node_socks.get(&node_id).copied();
@@ -1285,7 +1429,8 @@ pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, S
         store.nodes.clone()
     };
     let (node_socks, _) = state.running_node_socks().await;
-    let results = scanner::probe_all(&nodes, &node_socks, std::time::Duration::from_secs(4), 16).await;
+    let results =
+        scanner::probe_all(&nodes, &node_socks, std::time::Duration::from_secs(4), 16).await;
     // Persist the measured latency/loss so the node list (and any reload) shows
     // real numbers instead of stale ones. gaming_ready means UDP really
     // round-tripped through the node's own SOCKS port — not mere TCP reach.
@@ -1307,34 +1452,50 @@ pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, S
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_app_rule(
     state: State<'_, AppState>,
     id: String,
     action: RoutingAction,
     udp_boost: Option<bool>,
     node_id: Option<String>,
+    routing_mode: Option<AppRoutingMode>,
+    tcp_route: Option<ProtocolRoute>,
+    udp_route: Option<ProtocolRoute>,
+    tcp_node_id: Option<String>,
+    udp_node_id: Option<String>,
 ) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
-        let (udp_boost, bytes_down, bytes_up) = match store.app_rules.get(&id) {
-            Some(e) => (udp_boost.unwrap_or(e.udp_boost), e.bytes_down, e.bytes_up),
-            None => (udp_boost.unwrap_or(false), 0, 0),
+        // Start from the existing rule so byte counters and any field the
+        // caller did not mention survive. Node ids: Some(id) assigns that
+        // config, None = assigned/active default; callers pass the current
+        // value through when they only change something else.
+        let valid = |v: Option<String>, store: &Store| {
+            v.map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && store.nodes.iter().any(|n| &n.id == v))
         };
-        // node_id: Some(id) assigns that config, None = active/default.
-        // Callers that only change action/udp pass the current value through.
-        let node_id = node_id
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty() && store.nodes.iter().any(|n| &n.id == v));
-        store.app_rules.insert(
-            id,
-            AppRuleState {
-                action,
-                udp_boost,
-                bytes_down,
-                bytes_up,
-                node_id,
-            },
-        );
+        let node_id = valid(node_id, &store);
+        let tcp_node_id = valid(tcp_node_id, &store);
+        let udp_node_id = valid(udp_node_id, &store);
+        let mut rule = store.app_rules.get(&id).cloned().unwrap_or_default();
+        rule.action = action;
+        if let Some(v) = udp_boost {
+            rule.udp_boost = v;
+        }
+        rule.node_id = node_id;
+        if let Some(v) = routing_mode {
+            rule.routing_mode = v;
+        }
+        if let Some(v) = tcp_route {
+            rule.tcp_route = v;
+        }
+        if let Some(v) = udp_route {
+            rule.udp_route = v;
+        }
+        rule.tcp_node_id = tcp_node_id;
+        rule.udp_node_id = udp_node_id;
+        store.app_rules.insert(id, rule);
     }
     state.save_store().await.map_err(err)?;
     refresh_engine_rules(&state).await;
@@ -1342,25 +1503,32 @@ pub async fn set_app_rule(
 }
 
 #[tauri::command]
-pub async fn bulk_app_rule(state: State<'_, AppState>, ids: Vec<String>, action: RoutingAction) -> Result<FullState, String> {
+pub async fn bulk_app_rule(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    action: RoutingAction,
+) -> Result<FullState, String> {
     {
+        let catalog = state.catalog.read().await;
         let mut store = state.store.write().await;
         for id in ids {
-            // Bulk action changes preserve each app's assigned config.
-            let (udp_boost, bytes_down, bytes_up, node_id) = match store.app_rules.get(&id) {
-                Some(e) => (e.udp_boost, e.bytes_down, e.bytes_up, e.node_id.clone()),
-                None => (false, 0, 0, None),
-            };
-            store.app_rules.insert(
-                id,
-                AppRuleState {
-                    action,
-                    udp_boost,
-                    bytes_down,
-                    bytes_up,
-                    node_id,
-                },
-            );
+            // Bulk action changes preserve assignment and routing mode; a
+            // brand-new rule takes the service preset (Overwatch full,
+            // Fortnite/CS2/Dota 2/GTA V gameplay-direct).
+            let mut rule = store
+                .app_rules
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| AppRuleState {
+                    routing_mode: catalog
+                        .iter()
+                        .find(|svc| svc.id == id)
+                        .and_then(|svc| svc.default_routing_mode)
+                        .unwrap_or_default(),
+                    ..Default::default()
+                });
+            rule.action = action;
+            store.app_rules.insert(id, rule);
         }
     }
     state.save_store().await.map_err(err)?;
@@ -1369,7 +1537,10 @@ pub async fn bulk_app_rule(state: State<'_, AppState>, ids: Vec<String>, action:
 }
 
 #[tauri::command]
-pub async fn add_custom_app(state: State<'_, AppState>, app: ServiceApp) -> Result<FullState, String> {
+pub async fn add_custom_app(
+    state: State<'_, AppState>,
+    app: ServiceApp,
+) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
         store.custom_services.retain(|a| a.id != app.id);
@@ -1381,7 +1552,10 @@ pub async fn add_custom_app(state: State<'_, AppState>, app: ServiceApp) -> Resu
 }
 
 #[tauri::command]
-pub async fn delete_custom_app(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
+pub async fn delete_custom_app(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
         store.custom_services.retain(|a| a.id != id);
@@ -1402,7 +1576,10 @@ pub async fn detect_apps(catalog: Vec<ServiceApp>) -> Result<Vec<DetectedApp>, S
 
 /// Scan a user-chosen folder (Steam libs, game dirs) for routable apps.
 #[tauri::command]
-pub async fn scan_folder(path: String, catalog: Vec<ServiceApp>) -> Result<Vec<DetectedApp>, String> {
+pub async fn scan_folder(
+    path: String,
+    catalog: Vec<ServiceApp>,
+) -> Result<Vec<DetectedApp>, String> {
     tokio::task::spawn_blocking(move || scanner::scan_folder(&path, &catalog))
         .await
         .map_err(err)
@@ -1456,7 +1633,10 @@ pub async fn delete_rule(state: State<'_, AppState>, id: String) -> Result<FullS
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn update_settings(state: State<'_, AppState>, patch: serde_json::Value) -> Result<FullState, String> {
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    patch: serde_json::Value,
+) -> Result<FullState, String> {
     let (old_port, old_tun) = {
         let s = state.store.read().await;
         (s.settings.local_port, s.settings.tun_mode)
@@ -1563,10 +1743,19 @@ pub async fn reset_defaults(state: State<'_, AppState>) -> Result<FullState, Str
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn install_core_cmd(state: State<'_, AppState>, engine: CoreEngine) -> Result<String, String> {
+pub async fn install_core_cmd(
+    state: State<'_, AppState>,
+    engine: CoreEngine,
+) -> Result<String, String> {
     let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
-    let path = engine::install_core(&spec, &state.data_dir).await.map_err(err)?;
-    logs::record(LogLevel::Info, "core", format!("installed {} at {}", spec.bin_name, path.display()));
+    let path = engine::install_core(&spec, &state.data_dir)
+        .await
+        .map_err(err)?;
+    logs::record(
+        LogLevel::Info,
+        "core",
+        format!("installed {} at {}", spec.bin_name, path.display()),
+    );
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -1603,7 +1792,13 @@ fn icons_dir(state: &State<'_, AppState>) -> std::path::PathBuf {
 
 fn safe_icon_key(id: &str) -> String {
     id.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -1634,7 +1829,9 @@ fn image_data_url(bytes: &[u8]) -> Option<String> {
 
 /// Read every previously-cached icon from disk as data URLs (fast, offline).
 #[tauri::command]
-pub async fn load_icon_cache(state: State<'_, AppState>) -> Result<std::collections::HashMap<String, String>, String> {
+pub async fn load_icon_cache(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, String>, String> {
     let dir = icons_dir(&state);
     let mut out = std::collections::HashMap::new();
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1646,8 +1843,12 @@ pub async fn load_icon_cache(state: State<'_, AppState>) -> Result<std::collecti
         if path.extension().and_then(|e| e.to_str()) != Some("img") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        let Some(url) = image_data_url(&bytes) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(url) = image_data_url(&bytes) else {
+            continue;
+        };
         if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
             out.insert(stem, url);
         }
@@ -1716,7 +1917,12 @@ pub async fn cache_icons(
     logs::record(
         LogLevel::Info,
         "icons",
-        format!("cached {}/{} icon(s){}", out.len(), entries.len(), if force { " (refresh)" } else { "" }),
+        format!(
+            "cached {}/{} icon(s){}",
+            out.len(),
+            entries.len(),
+            if force { " (refresh)" } else { "" }
+        ),
     );
     Ok(out)
 }

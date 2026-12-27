@@ -48,8 +48,17 @@ export interface ServiceApp {
   iconUrl?: string;
   iconSlug?: string;
   udpRecommended?: boolean;
+  defaultRoutingMode?: AppRoutingMode;
+  regionBlocked?: boolean;
   isCustom?: boolean;
 }
+
+/** Per-app routing preset. full = TCP+UDP via config (region-blocked
+ *  games like Overwatch); gameplay-direct = TCP via config, UDP direct
+ *  (Fortnite/CS2/Dota 2/GTA V); shunt = selective PC-Shunt rules;
+ *  custom = TCP/UDP routes picked separately. */
+export type AppRoutingMode = 'full' | 'shunt' | 'gameplay-direct' | 'custom';
+export type ProtocolRoute = 'direct' | 'config';
 
 export interface AppRuleState {
   action: RoutingAction;
@@ -58,6 +67,11 @@ export interface AppRuleState {
   bytesUp: number;
   /** Per-app config assignment; null/absent = follow the active/default node. */
   nodeId?: string | null;
+  routingMode?: AppRoutingMode;
+  tcpRoute?: ProtocolRoute;
+  udpRoute?: ProtocolRoute;
+  tcpNodeId?: string | null;
+  udpNodeId?: string | null;
 }
 
 export interface ManualProtocolFields {

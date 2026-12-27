@@ -1,7 +1,8 @@
 //! sing-box config generation.
 use crate::models::{
-    CoreEngine, DnsMode, ManualProtocolFields, ProtocolType, ProxyNode, ProxySettings,
-    RoutingAction, RoutingMode, RuleListType, RuleType, ServiceApp, Store,
+    AppRoutingMode, CoreEngine, DnsMode, ManualProtocolFields, ProtocolRoute, ProtocolType,
+    ProxyNode, ProxySettings, RoutingAction, RoutingMode, RuleListType, RuleType, ServiceApp,
+    Store,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -10,7 +11,13 @@ use serde_json::{json, Value};
 pub fn node_tag(node_id: &str) -> String {
     let clean: String = node_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("out-{clean}")
 }
@@ -18,7 +25,13 @@ pub fn node_tag(node_id: &str) -> String {
 fn inbound_tag(node_id: &str) -> String {
     let clean: String = node_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("in-{clean}")
 }
@@ -48,9 +61,12 @@ pub struct MultiConfig {
 /// When `tun` is on (Wintun mode), per-app split routing is expressed as
 /// sing-box `process_name` route rules built from the same store + catalog
 /// the WinDivert engine uses, so both engines honour identical app rules:
-///   - action Proxy  -> all of the app's traffic via its assigned node
-///     (or the active node when unassigned; blocked when the assigned
-///     node is not running, never silently rerouted)
+///   - action Proxy + Full routing mode -> all of the app's traffic via
+///     its assigned node (or the active node when unassigned; rejected
+///     when the assigned node is not running, never silently rerouted)
+///   - action Proxy + Shunt routing mode -> selective PC-Shunt rules
+///     (see `crate::shunt`): gameplay UDP direct, listed domains / game
+///     TCP ports / other UDP via the assigned node, rest direct
 ///   - action Direct -> direct (explicit, so Full mode still excludes it)
 ///   - action Block  -> blocked
 ///   - udp_boost     -> only the app's UDP via its assigned node
@@ -66,7 +82,9 @@ pub fn config_multi(
     store: &Store,
     catalog: &[ServiceApp],
 ) -> MultiConfig {
-    config_multi_inner(nodes, external, active_id, settings, tun, store, catalog, None)
+    config_multi_inner(
+        nodes, external, active_id, settings, tun, store, catalog, None,
+    )
 }
 
 /// Single-node wrapper kept for existing callers/tests: one node, one mixed
@@ -106,7 +124,10 @@ fn config_multi_inner(
     tag_override: Option<(&str, &str)>,
 ) -> MultiConfig {
     use std::collections::HashMap;
-    let split = matches!(settings.routing_mode, RoutingMode::Split | RoutingMode::Direct);
+    let split = matches!(
+        settings.routing_mode,
+        RoutingMode::Split | RoutingMode::Direct
+    );
     let mut inbounds = Vec::new();
     let mut tun_addrs: Vec<String> = Vec::new();
 
@@ -153,7 +174,10 @@ fn config_multi_inner(
 
     for (node, port) in nodes {
         if used_ports.contains(port) {
-            skipped.push((node.id.clone(), format!("SOCKS port {port} already assigned")));
+            skipped.push((
+                node.id.clone(),
+                format!("SOCKS port {port} already assigned"),
+            ));
             continue;
         }
         if node.host.trim().is_empty() || node.port == 0 {
@@ -212,7 +236,17 @@ fn config_multi_inner(
     }
 
     outbounds.push(json!({"type": "direct", "tag": "direct"}));
-    outbounds.push(json!({"type": "block", "tag": "block"}));
+    // No legacy `block` outbound: removed in sing-box 1.13 while the core
+    // installer always grabs the latest release, so emitting it could stop
+    // the whole process from starting. Blocking is expressed with the
+    // `reject` route-rule action (present since 1.11, the documented 1.13
+    // replacement). `route.final` still needs an outbound tag, so for the
+    // no-active-node Full case a sink socks outbound to a dead loopback
+    // port stands in: dials are refused, nothing leaks direct.
+    outbounds.push(json!({
+        "type": "socks", "tag": "block",
+        "server": "127.0.0.1", "server_port": 9, "version": "5",
+    }));
 
     let active_tag = tag_map.get(active_id).cloned();
 
@@ -261,15 +295,32 @@ fn config_multi_inner(
         root["endpoints"] = json!(endpoints);
     }
 
-    MultiConfig { value: root, included, skipped }
+    MultiConfig {
+        value: root,
+        included,
+        skipped,
+    }
 }
 
-fn list_outbound<'a>(list_type: RuleListType, tag: &'a str) -> &'a str {
+/// Outbound for a custom list rule; None = reject (block).
+fn list_outbound<'a>(list_type: RuleListType, tag: Option<&'a str>) -> Option<&'a str> {
     match list_type {
         RuleListType::Include => tag,
-        RuleListType::Exclude => "direct",
-        RuleListType::Block => "block",
+        RuleListType::Exclude => Some("direct"),
+        RuleListType::Block => None,
     }
+}
+
+/// Attach a verdict to a route rule: an outbound tag, or the `reject`
+/// action when there is no outbound to send to (blocked app, assigned node
+/// not running, no active node). Reject is the sing-box >=1.11 spelling of
+/// the removed legacy `block` outbound (gone in 1.13).
+fn verdict(mut rule: Value, outbound: Option<&str>) -> Value {
+    match outbound {
+        Some(tag) => rule["outbound"] = json!(tag),
+        None => rule["action"] = json!("reject"),
+    }
+    rule
 }
 
 /// Route rules for Wintun mode, mirroring `capture::RuleSet::decide` order:
@@ -287,13 +338,22 @@ fn tun_rules(
     // Outbound for an app rule: its assigned node's tag, the active node's
     // tag when unassigned, and "block" when the assigned node is not
     // running — proxied traffic must never leak direct or exit elsewhere.
-    let app_outbound = |rule: &crate::models::AppRuleState| -> String {
+    let app_outbound = |rule: &crate::models::AppRuleState| -> Option<String> {
         match &rule.node_id {
-            Some(id) => tag_map.get(id).cloned().unwrap_or_else(|| "block".to_string()),
-            None => active_tag.unwrap_or("block").to_string(),
+            Some(id) => tag_map.get(id).cloned(),
+            None => active_tag.map(str::to_string),
         }
     };
-    let tag = active_tag.unwrap_or("block");
+    // Outbound for a protocol-specific config override (Custom mode);
+    // None override = the app's assigned node.
+    let proto_outbound =
+        |rule: &crate::models::AppRuleState, override_id: &Option<String>| -> Option<String> {
+            match override_id {
+                Some(id) => tag_map.get(id).cloned(),
+                None => app_outbound(rule),
+            }
+        };
+    let tag = active_tag;
     let mut rules: Vec<Value> = vec![
         json!({"action": "sniff"}),
         // All DNS goes through sing-box's DNS module (see dns_config), never
@@ -323,9 +383,15 @@ fn tun_rules(
 
     // Never capture ourselves or the core: loop prevention on top of
     // auto_detect_interface.
-    let mut self_names = ["sing-box-extended.exe", "sing-box.exe", "xray.exe", "xray-pattn.exe", "aether.exe"]
-        .map(String::from)
-        .to_vec();
+    let mut self_names = [
+        "sing-box-extended.exe",
+        "sing-box.exe",
+        "xray.exe",
+        "xray-pattn.exe",
+        "aether.exe",
+    ]
+    .map(String::from)
+    .to_vec();
     if let Some(name) = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -338,38 +404,45 @@ fn tun_rules(
     // link-local alone. Appended as a rule instead of replacing the rule
     // list, which used to silently drop the LAN bypass rules.
     if settings.ipv6_protection {
-        rules.push(json!({"ip_cidr": ["2000::/3"], "outbound": "block"}));
+        rules.push(json!({"ip_cidr": ["2000::/3"], "action": "reject"}));
     }
 
     // 1. Custom process rules. Wildcard patterns become path regexes;
     //    plain names match exactly. Keep the catalog's original exe casing
     //    everywhere below (e.g. Overwatch.exe, Discord.exe).
-    for r in store.custom_rules.iter().filter(|r| r.rule_type == RuleType::Process) {
+    for r in store
+        .custom_rules
+        .iter()
+        .filter(|r| r.rule_type == RuleType::Process)
+    {
         let outbound = list_outbound(r.list_type, tag);
         if r.pattern.contains('*') {
-            let regex = format!(
-                "(?i){}$",
-                regex_escape(&r.pattern).replace("\\*", ".*")
-            );
-            rules.push(json!({"process_path_regex": [regex], "outbound": outbound}));
+            let regex = format!("(?i){}$", regex_escape(&r.pattern).replace("\\*", ".*"));
+            rules.push(verdict(json!({"process_path_regex": [regex]}), outbound));
         } else {
-            rules.push(json!({"process_name": [r.pattern], "outbound": outbound}));
+            rules.push(verdict(json!({"process_name": [r.pattern]}), outbound));
         }
     }
 
     // 2. Custom CIDR rules, in user order.
-    for r in store.custom_rules.iter().filter(|r| r.rule_type == RuleType::Cidr) {
-        rules.push(json!({
-            "ip_cidr": [r.pattern],
-            "outbound": list_outbound(r.list_type, tag),
-        }));
+    for r in store
+        .custom_rules
+        .iter()
+        .filter(|r| r.rule_type == RuleType::Cidr)
+    {
+        rules.push(verdict(
+            json!({"ip_cidr": [r.pattern]}),
+            list_outbound(r.list_type, tag),
+        ));
     }
 
     // 3a. Blocked apps first, so LAN bypass cannot resurrect them.
     for svc in catalog {
-        let Some(rule) = store.app_rules.get(&svc.id) else { continue };
+        let Some(rule) = store.app_rules.get(&svc.id) else {
+            continue;
+        };
         if rule.action == RoutingAction::Block && !svc.executables.is_empty() {
-            rules.push(json!({"process_name": svc.executables, "outbound": "block"}));
+            rules.push(json!({"process_name": svc.executables, "action": "reject"}));
         }
     }
 
@@ -390,7 +463,9 @@ fn tun_rules(
     });
     let mut proxied_domains: Vec<String> = Vec::new();
     for svc in ordered {
-        let Some(rule) = store.app_rules.get(&svc.id) else { continue };
+        let Some(rule) = store.app_rules.get(&svc.id) else {
+            continue;
+        };
         if svc.executables.is_empty() {
             // Domain-only service: handled by domain rules below.
             if rule.action == RoutingAction::Proxy {
@@ -400,17 +475,100 @@ fn tun_rules(
         }
         match rule.action {
             RoutingAction::Block => {} // already emitted above
+            RoutingAction::Proxy if rule.routing_mode == AppRoutingMode::Shunt => {
+                // PC-Shunt selective routing for this app (crate::shunt):
+                // gameplay UDP ranges direct, other UDP + game TCP ports +
+                // listed domains via the assigned config, rest direct.
+                // Proxied categories reject when the assigned node is down;
+                // direct categories stay direct either way.
+                let out = app_outbound(rule);
+                let direct_ranges: Vec<String> = crate::shunt::SHUNT_UDP_DIRECT_RANGES
+                    .iter()
+                    .map(|(lo, hi)| format!("{lo}:{hi}"))
+                    .collect();
+                rules.push(json!({
+                    "process_name": svc.executables, "network": "udp",
+                    "port_range": direct_ranges, "outbound": "direct",
+                }));
+                rules.push(verdict(
+                    json!({"process_name": svc.executables, "network": "udp"}),
+                    out.as_deref(),
+                ));
+                rules.push(verdict(
+                    json!({
+                        "process_name": svc.executables, "network": "tcp",
+                        "port": crate::shunt::SHUNT_TCP_PROXY_PORTS,
+                    }),
+                    out.as_deref(),
+                ));
+                rules.push(verdict(
+                    json!({
+                        "process_name": svc.executables, "network": "tcp",
+                        "domain_suffix": crate::shunt::SHUNT_DOMAINS,
+                    }),
+                    out.as_deref(),
+                ));
+                rules.push(json!({"process_name": svc.executables, "outbound": "direct"}));
+                // Shunt domains are per-app only: do not add svc.domains to
+                // the global domain rule (that would proxy other programs).
+            }
             RoutingAction::Proxy => {
-                rules.push(json!({"process_name": svc.executables, "outbound": app_outbound(rule)}));
-                proxied_domains.extend(svc.domains.iter().cloned());
+                // Per-protocol routes. A config-routed protocol rejects
+                // when its node is down; a direct protocol stays direct.
+                let (tcp_cfg, udp_cfg) = match rule.routing_mode {
+                    AppRoutingMode::Full => (true, true),
+                    AppRoutingMode::GameplayDirect => (true, false),
+                    AppRoutingMode::Custom => (
+                        rule.tcp_route == ProtocolRoute::Config,
+                        rule.udp_route == ProtocolRoute::Config,
+                    ),
+                    AppRoutingMode::Shunt => unreachable!("handled above"),
+                };
+                let custom = rule.routing_mode == AppRoutingMode::Custom;
+                let tcp_out = if custom {
+                    proto_outbound(rule, &rule.tcp_node_id)
+                } else {
+                    app_outbound(rule)
+                };
+                let udp_out = if custom {
+                    proto_outbound(rule, &rule.udp_node_id)
+                } else {
+                    app_outbound(rule)
+                };
+                if tcp_cfg && udp_cfg && tcp_out == udp_out {
+                    rules.push(verdict(
+                        json!({"process_name": svc.executables}),
+                        tcp_out.as_deref(),
+                    ));
+                } else {
+                    rules.push(verdict(
+                        json!({"process_name": svc.executables, "network": "tcp"}),
+                        if tcp_cfg {
+                            tcp_out.as_deref()
+                        } else {
+                            Some("direct")
+                        },
+                    ));
+                    rules.push(verdict(
+                        json!({"process_name": svc.executables, "network": "udp"}),
+                        if udp_cfg {
+                            udp_out.as_deref()
+                        } else {
+                            Some("direct")
+                        },
+                    ));
+                }
+                if tcp_cfg {
+                    proxied_domains.extend(svc.domains.iter().cloned());
+                }
             }
             RoutingAction::Direct => {
                 if rule.udp_boost {
-                    rules.push(json!({
-                        "process_name": svc.executables,
-                        "network": "udp",
-                        "outbound": app_outbound(rule),
-                    }));
+                    let out = app_outbound(rule);
+                    rules.push(verdict(
+                        json!({"process_name": svc.executables, "network": "udp"}),
+                        out.as_deref(),
+                    ));
                 }
                 rules.push(json!({"process_name": svc.executables, "outbound": "direct"}));
             }
@@ -422,7 +580,7 @@ fn tun_rules(
     if split && !proxied_domains.is_empty() {
         proxied_domains.sort();
         proxied_domains.dedup();
-        rules.push(json!({"domain_suffix": proxied_domains, "outbound": tag}));
+        rules.push(verdict(json!({"domain_suffix": proxied_domains}), tag));
     }
 
     rules
@@ -492,11 +650,17 @@ fn dns_config(
         DnsMode::RemoteDns => dns["final"] = json!("remote"),
         DnsMode::DirectDns => dns["final"] = json!("bootstrap"),
         DnsMode::SplitDns => {
-            dns["final"] = if split { json!("bootstrap") } else { json!("remote") };
+            dns["final"] = if split {
+                json!("bootstrap")
+            } else {
+                json!("remote")
+            };
             if split {
                 let mut exes: Vec<String> = Vec::new();
                 for svc in catalog {
-                    let Some(rule) = store.app_rules.get(&svc.id) else { continue };
+                    let Some(rule) = store.app_rules.get(&svc.id) else {
+                        continue;
+                    };
                     if rule.action == RoutingAction::Proxy || rule.udp_boost {
                         exes.extend(svc.executables.iter().cloned());
                     }
@@ -511,7 +675,10 @@ fn dns_config(
                 let mut domains: Vec<String> = catalog
                     .iter()
                     .filter(|svc| {
-                        store.app_rules.get(&svc.id).is_some_and(|r| r.action == RoutingAction::Proxy)
+                        store
+                            .app_rules
+                            .get(&svc.id)
+                            .is_some_and(|r| r.action == RoutingAction::Proxy)
                     })
                     .flat_map(|svc| svc.domains.iter().cloned())
                     .collect();
@@ -537,9 +704,7 @@ fn parse_doh(url: &str) -> (String, String) {
         .or_else(|| url.trim().strip_prefix("http://"))
         .unwrap_or("1.1.1.1/dns-query");
     match rest.split_once('/') {
-        Some((host, path)) if !host.is_empty() => {
-            (host.to_string(), format!("/{path}"))
-        }
+        Some((host, path)) if !host.is_empty() => (host.to_string(), format!("/{path}")),
         _ if !rest.is_empty() => (rest.to_string(), "/dns-query".to_string()),
         _ => ("1.1.1.1".to_string(), "/dns-query".to_string()),
     }
@@ -547,7 +712,10 @@ fn parse_doh(url: &str) -> (String, String) {
 
 fn wireguard_endpoint(node: &ProxyNode, tag: &str) -> Result<Value> {
     let f = node.manual_fields.clone().unwrap_or_default();
-    let pk = f.peer_public_key.clone().context_missing("peer public key")?;
+    let pk = f
+        .peer_public_key
+        .clone()
+        .context_missing("peer public key")?;
     let private_key = f.private_key.clone().context_missing("private key")?;
     let address: Vec<String> = f
         .local_address
@@ -578,10 +746,7 @@ fn wireguard_endpoint(node: &ProxyNode, tag: &str) -> Result<Value> {
 }
 
 fn outbound(node: &ProxyNode, tag: &str) -> Result<Value> {
-    let f = node
-        .manual_fields
-        .clone()
-        .unwrap_or_default();
+    let f = node.manual_fields.clone().unwrap_or_default();
     let server = &node.host;
     let port = node.port;
 
@@ -732,7 +897,12 @@ fn ss_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> 
     }))
 }
 
-fn hysteria2_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> Result<Value> {
+fn hysteria2_outbound(
+    f: &ManualProtocolFields,
+    server: &str,
+    port: u16,
+    tag: &str,
+) -> Result<Value> {
     let mut o = json!({
         "type": "hysteria2", "tag": tag, "server": server, "server_port": port,
         "tls": {"enabled": true},
@@ -750,7 +920,8 @@ fn hysteria2_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &s
     }
     if let Some(obfs) = &f.obfs {
         if !obfs.is_empty() {
-            o["obfs"] = json!({"type": obfs, "password": f.obfs_password.clone().unwrap_or_default()});
+            o["obfs"] =
+                json!({"type": obfs, "password": f.obfs_password.clone().unwrap_or_default()});
         }
     }
     if let Some(up) = f.up_mbps {
@@ -762,7 +933,13 @@ fn hysteria2_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &s
     Ok(o)
 }
 
-fn socks_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str, http: bool) -> Result<Value> {
+fn socks_outbound(
+    f: &ManualProtocolFields,
+    server: &str,
+    port: u16,
+    tag: &str,
+    http: bool,
+) -> Result<Value> {
     let mut o = json!({
         "type": if http { "http" } else { "socks" },
         "tag": tag, "server": server, "server_port": port, "version": if http { json!("1") } else { json!("5") },
@@ -814,7 +991,15 @@ mod tests {
         let node = parse_uri("vless://abc@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=PUB&sid=ABCD&fp=chrome#X")
             .unwrap()
             .unwrap();
-        let cfg = config(&node, &ProxySettings::default(), 2080, false, &Store::default(), &[]).unwrap();
+        let cfg = config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            false,
+            &Store::default(),
+            &[],
+        )
+        .unwrap();
         let ob = &cfg["outbounds"][0];
         assert_eq!(ob["type"], "vless");
         assert_eq!(ob["transport"]["type"], "xhttp");
@@ -836,6 +1021,8 @@ mod tests {
             icon_url: None,
             icon_slug: None,
             udp_recommended: None,
+            default_routing_mode: None,
+            region_blocked: None,
             is_custom: None,
         }
     }
@@ -843,7 +1030,9 @@ mod tests {
     #[test]
     fn tun_split_process_rules() {
         use crate::models::AppRuleState;
-        let node = parse_uri("hysteria2://pass@1.2.3.4:443#X").unwrap().unwrap();
+        let node = parse_uri("hysteria2://pass@1.2.3.4:443#X")
+            .unwrap()
+            .unwrap();
         let catalog = vec![
             svc("overwatch2", &["Overwatch.exe"]),
             svc("discord", &["Discord.exe"]),
@@ -851,20 +1040,46 @@ mod tests {
         let mut store = Store::default();
         store.app_rules.insert(
             "overwatch2".into(),
-            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0, node_id: None },
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
         );
         store.app_rules.insert(
             "discord".into(),
-            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0, node_id: None },
+            AppRuleState {
+                action: RoutingAction::Direct,
+                udp_boost: true,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
         );
-        let cfg = config(&node, &ProxySettings::default(), 2080, true, &store, &catalog).unwrap();
+        let cfg = config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            true,
+            &store,
+            &catalog,
+        )
+        .unwrap();
         assert_eq!(cfg["inbounds"][0]["stack"], "system");
         assert_eq!(cfg["inbounds"][0]["strict_route"], true);
         assert_eq!(cfg["route"]["final"], "direct");
         let rules = cfg["route"]["rules"].as_array().unwrap();
         let has = |exe: &str, network: Option<&str>, outbound: &str| {
             rules.iter().any(|r| {
-                r["process_name"].as_array().is_some_and(|a| a.iter().any(|v| v == exe))
+                r["process_name"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == exe))
                     && r["outbound"] == outbound
                     && network.map_or(r.get("network").is_none(), |n| r["network"] == n)
             })
@@ -876,23 +1091,45 @@ mod tests {
         // IPv6 protection must not wipe the other rules (old bug).
         assert!(rules.iter().any(|r| r["ip_cidr"][0] == "2000::/3"));
         // TUN self-address guard against the #4455 packet loop.
-        assert!(rules.iter().any(|r| r["action"] == "reject" && r["method"] == "drop"
-            && r["ip_cidr"].as_array().is_some_and(|a| a.iter().any(|c| c == "172.19.0.1/32"))));
+        assert!(rules.iter().any(|r| r["action"] == "reject"
+            && r["method"] == "drop"
+            && r["ip_cidr"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|c| c == "172.19.0.1/32"))));
         assert!(rules.len() > 5);
     }
 
     #[test]
     fn tun_stream_protocols_carry_udp_through_the_node() {
         use crate::models::AppRuleState;
-        let catalog = vec![svc("discord", &["Discord.exe"]), svc("overwatch2", &["Overwatch.exe"])];
+        let catalog = vec![
+            svc("discord", &["Discord.exe"]),
+            svc("overwatch2", &["Overwatch.exe"]),
+        ];
         let mut store = Store::default();
         store.app_rules.insert(
             "discord".into(),
-            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0, node_id: None },
+            AppRuleState {
+                action: RoutingAction::Direct,
+                udp_boost: true,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
         );
         store.app_rules.insert(
             "overwatch2".into(),
-            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0, node_id: None },
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
         );
         // VLESS, VMess, Trojan and Shadowsocks all relay UDP (over their TCP
         // stream or natively), so nothing may force UDP around the node.
@@ -902,21 +1139,53 @@ mod tests {
             "ss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:443#X",
         ] {
             let node = parse_uri(uri).unwrap().unwrap();
-            let cfg = config(&node, &ProxySettings::default(), 2080, true, &store, &catalog).unwrap();
+            let cfg = config(
+                &node,
+                &ProxySettings::default(),
+                2080,
+                true,
+                &store,
+                &catalog,
+            )
+            .unwrap();
             let rules = cfg["route"]["rules"].as_array().unwrap();
-            assert!(rules.iter().all(|r| !(r["network"] == "udp" && r["outbound"] == "direct")), "{uri}");
-            assert!(rules.iter().any(|r| r["network"] == "udp" && r["outbound"] == "user-out"), "{uri}");
-            assert!(rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe"
-                && r.get("network").is_none()
-                && r["outbound"] == "user-out"), "{uri}");
+            assert!(
+                rules
+                    .iter()
+                    .all(|r| !(r["network"] == "udp" && r["outbound"] == "direct")),
+                "{uri}"
+            );
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r["network"] == "udp" && r["outbound"] == "user-out"),
+                "{uri}"
+            );
+            assert!(
+                rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe"
+                    && r.get("network").is_none()
+                    && r["outbound"] == "user-out"),
+                "{uri}"
+            );
         }
     }
 
     #[test]
     fn tls_outbounds_are_fragmented() {
-        for uri in ["vless://abc@a.com:443?security=tls#X", "trojan://pass@a.com:443#X"] {
+        for uri in [
+            "vless://abc@a.com:443?security=tls#X",
+            "trojan://pass@a.com:443#X",
+        ] {
             let node = parse_uri(uri).unwrap().unwrap();
-            let cfg = config(&node, &ProxySettings::default(), 2080, false, &Store::default(), &[]).unwrap();
+            let cfg = config(
+                &node,
+                &ProxySettings::default(),
+                2080,
+                false,
+                &Store::default(),
+                &[],
+            )
+            .unwrap();
             assert_eq!(cfg["outbounds"][0]["tls"]["fragment"], true, "{uri}");
             assert_eq!(cfg["outbounds"][0]["tls"]["record_fragment"], true, "{uri}");
         }
@@ -928,11 +1197,23 @@ mod tests {
         // otherwise Full mode deadlocks (system resolver -> TUN -> hijack ->
         // remote DoH -> proxy dial -> resolve proxy domain -> system resolver).
         let node = parse_uri("vless://abc@1.2.3.4:443#X").unwrap().unwrap();
-        let cfg = config(&node, &ProxySettings::default(), 2080, true, &Store::default(), &[]).unwrap();
+        let cfg = config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            true,
+            &Store::default(),
+            &[],
+        )
+        .unwrap();
         let dns = &cfg["dns"];
         let bootstrap = &dns["servers"][0];
         assert_eq!(bootstrap["tag"], "bootstrap");
-        assert!(bootstrap["server"].as_str().unwrap().parse::<std::net::IpAddr>().is_ok());
+        assert!(bootstrap["server"]
+            .as_str()
+            .unwrap()
+            .parse::<std::net::IpAddr>()
+            .is_ok());
         assert!(bootstrap.get("detour").is_none());
         assert_eq!(dns["servers"][1]["domain_resolver"], "bootstrap");
         assert_eq!(cfg["route"]["default_domain_resolver"], "bootstrap");
@@ -940,7 +1221,9 @@ mod tests {
         assert_eq!(dns["final"], "bootstrap");
         // ipv6_protection is on by default: AAAA queries get an empty answer.
         let rules = dns["rules"].as_array().unwrap();
-        assert!(rules.iter().any(|r| r["query_type"][0] == 28 && r["action"] == "predefined"));
+        assert!(rules
+            .iter()
+            .any(|r| r["query_type"][0] == 28 && r["action"] == "predefined"));
     }
 
     #[test]
@@ -948,22 +1231,43 @@ mod tests {
         use crate::models::AppRuleState;
         let mut a = parse_uri("vless://abc@1.2.3.4:443#DE").unwrap().unwrap();
         a.id = "node-de".into();
-        let mut b = parse_uri("hysteria2://pass@5.6.7.8:443#FI").unwrap().unwrap();
+        let mut b = parse_uri("hysteria2://pass@5.6.7.8:443#FI")
+            .unwrap()
+            .unwrap();
         b.id = "node-fi".into();
         // A broken node (no uuid) must be skipped, not kill the others.
         let mut broken = a.clone();
         broken.id = "node-broken".into();
         broken.manual_fields.as_mut().unwrap().uuid = None;
 
-        let catalog = vec![svc("overwatch2", &["Overwatch.exe"]), svc("discord", &["Discord.exe"])];
+        let catalog = vec![
+            svc("overwatch2", &["Overwatch.exe"]),
+            svc("discord", &["Discord.exe"]),
+        ];
         let mut store = Store::default();
         store.app_rules.insert(
             "overwatch2".into(),
-            AppRuleState { action: RoutingAction::Proxy, udp_boost: false, bytes_down: 0, bytes_up: 0, node_id: Some("node-fi".into()) },
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: Some("node-fi".into()),
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
         );
         store.app_rules.insert(
             "discord".into(),
-            AppRuleState { action: RoutingAction::Direct, udp_boost: true, bytes_down: 0, bytes_up: 0, node_id: Some("node-gone".into()) },
+            AppRuleState {
+                action: RoutingAction::Direct,
+                udp_boost: true,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: Some("node-gone".into()),
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
         );
 
         let multi = config_multi(
@@ -975,13 +1279,20 @@ mod tests {
             &store,
             &catalog,
         );
-        assert_eq!(multi.included, vec!["node-de".to_string(), "node-fi".to_string()]);
+        assert_eq!(
+            multi.included,
+            vec!["node-de".to_string(), "node-fi".to_string()]
+        );
         assert_eq!(multi.skipped.len(), 1);
         assert_eq!(multi.skipped[0].0, "node-broken");
         let cfg = &multi.value;
         // Distinct mixed inbounds on the assigned ports.
         let inbounds = cfg["inbounds"].as_array().unwrap();
-        let ports: Vec<u64> = inbounds.iter().filter(|i| i["type"] == "mixed").map(|i| i["listen_port"].as_u64().unwrap()).collect();
+        let ports: Vec<u64> = inbounds
+            .iter()
+            .filter(|i| i["type"] == "mixed")
+            .map(|i| i["listen_port"].as_u64().unwrap())
+            .collect();
         assert_eq!(ports, vec![2280, 2282]);
         // Inbound -> own outbound routes come before TUN process rules.
         let rules = cfg["route"]["rules"].as_array().unwrap();
@@ -991,12 +1302,173 @@ mod tests {
         assert_eq!(rules[1]["outbound"], "out-node-fi");
         // External Xray node is a socks outbound for TUN routing.
         let outbounds = cfg["outbounds"].as_array().unwrap();
-        assert!(outbounds.iter().any(|o| o["tag"] == "out-node-xray" && o["type"] == "socks" && o["server_port"] == 2286));
+        assert!(outbounds.iter().any(|o| o["tag"] == "out-node-xray"
+            && o["type"] == "socks"
+            && o["server_port"] == 2286));
         // Per-app assigned node wins over the active node.
-        assert!(rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe" && r["outbound"] == "out-node-fi"));
+        assert!(rules
+            .iter()
+            .any(|r| r["process_name"][0] == "Overwatch.exe" && r["outbound"] == "out-node-fi"));
         // Assigned-but-not-running node blocks instead of leaking.
-        assert!(rules.iter().any(|r| r["process_name"][0] == "Discord.exe" && r["network"] == "udp" && r["outbound"] == "block"));
+        assert!(rules.iter().any(|r| r["process_name"][0] == "Discord.exe"
+            && r["network"] == "udp"
+            && r["action"] == "reject"));
         // Split final stays direct.
         assert_eq!(cfg["route"]["final"], "direct");
+    }
+    #[test]
+    fn tun_shunt_rules_and_no_legacy_block_outbound() {
+        use crate::models::AppRuleState;
+        let node = parse_uri("hysteria2://pass@1.2.3.4:443#X")
+            .unwrap()
+            .unwrap();
+        let catalog = vec![
+            svc("steam", &["steam.exe"]),
+            svc("overwatch2", &["Overwatch.exe"]),
+            svc("fortnite", &["Fortnite.exe"]),
+            svc("custom", &["Custom.exe"]),
+        ];
+        let mut store = Store::default();
+        store.app_rules.insert(
+            "steam".into(),
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Shunt,
+                ..Default::default()
+            },
+        );
+        store.app_rules.insert(
+            "overwatch2".into(),
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Full,
+                ..Default::default()
+            },
+        );
+        store.app_rules.insert(
+            "fortnite".into(),
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::GameplayDirect,
+                ..Default::default()
+            },
+        );
+        store.app_rules.insert(
+            "custom".into(),
+            AppRuleState {
+                action: RoutingAction::Proxy,
+                udp_boost: false,
+                bytes_down: 0,
+                bytes_up: 0,
+                node_id: None,
+                routing_mode: AppRoutingMode::Custom,
+                tcp_route: ProtocolRoute::Direct,
+                udp_route: ProtocolRoute::Config,
+                ..Default::default()
+            },
+        );
+        let cfg = config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            true,
+            &store,
+            &catalog,
+        )
+        .unwrap();
+        // sing-box 1.13 removed the legacy block outbound; never emit it.
+        assert!(cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["type"] != "block"));
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let steam: Vec<&Value> = rules
+            .iter()
+            .filter(|r| {
+                r["process_name"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "steam.exe"))
+            })
+            .collect();
+        // Order: excluded UDP direct, other UDP via node, game TCP ports,
+        // shunt domains, then direct final for the app.
+        assert_eq!(steam.len(), 5);
+        assert_eq!(steam[0]["network"], "udp");
+        assert!(steam[0]["port_range"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "27000:27200"));
+        assert_eq!(steam[0]["outbound"], "direct");
+        assert_eq!(steam[1]["network"], "udp");
+        assert_eq!(steam[1]["outbound"], "user-out");
+        assert!(steam[2]["port"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == 6112));
+        assert_eq!(steam[2]["outbound"], "user-out");
+        assert!(steam[3]["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "battle.net"));
+        assert_eq!(steam[3]["outbound"], "user-out");
+        assert_eq!(steam[4]["outbound"], "direct");
+        // Full-mode Overwatch: one catch-all rule via the node, no direct.
+        let ow: Vec<&Value> = rules
+            .iter()
+            .filter(|r| {
+                r["process_name"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "Overwatch.exe"))
+            })
+            .collect();
+        assert_eq!(ow.len(), 1);
+        assert_eq!(ow[0]["outbound"], "user-out");
+        // Gameplay-direct: TCP via node, UDP direct.
+        let fn_rules: Vec<&Value> = rules
+            .iter()
+            .filter(|r| {
+                r["process_name"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "Fortnite.exe"))
+            })
+            .collect();
+        assert_eq!(fn_rules.len(), 2);
+        assert!(fn_rules
+            .iter()
+            .any(|r| r["network"] == "tcp" && r["outbound"] == "user-out"));
+        assert!(fn_rules
+            .iter()
+            .any(|r| r["network"] == "udp" && r["outbound"] == "direct"));
+        // Custom TCP direct / UDP config.
+        let cu: Vec<&Value> = rules
+            .iter()
+            .filter(|r| {
+                r["process_name"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "Custom.exe"))
+            })
+            .collect();
+        assert!(cu
+            .iter()
+            .any(|r| r["network"] == "tcp" && r["outbound"] == "direct"));
+        assert!(cu
+            .iter()
+            .any(|r| r["network"] == "udp" && r["outbound"] == "user-out"));
     }
 }

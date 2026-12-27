@@ -108,7 +108,10 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     // Aether's Psiphon layer needs the pt/ companions from the same archive;
     // installs predating that extraction must re-fetch once to get them.
     let pt_present = !matches!(spec.engine, CoreEngine::Aether)
-        || dest_dir.join("pt").join("psiphon-tunnel-core.exe").is_file();
+        || dest_dir
+            .join("pt")
+            .join("psiphon-tunnel-core.exe")
+            .is_file();
     if dest.is_file() && pt_present {
         return Ok(dest);
     }
@@ -155,7 +158,13 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
         .and_then(|u| u.as_str())
         .context("asset has no download url")?;
 
-    let bytes = client.get(url).send().await?.error_for_status()?.bytes().await?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
     extract_exe(&bytes, spec.archive_name, &dest)?;
     Ok(dest)
 }
@@ -262,6 +271,9 @@ async fn spawn_core(
     socks_port: u16,
     http_port: u16,
     wait_secs: u64,
+    // Every SOCKS port this process must serve (multi-node sing-box has
+    // one inbound per node; all of them are verified, not just the first).
+    verify_ports: &[u16],
 ) -> Result<StartedCore> {
     let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let tail = log_tail.clone();
@@ -269,14 +281,18 @@ async fn spawn_core(
     let mut cmd = Command::new(bin);
     cmd.args(cmd_args);
     cmd.current_dir(dest_parent(bin));
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn {}", bin.display()))?;
 
     // Drain stdout/stderr into the tail buffer + app log.
     if let Some(stderr) = child.stderr.take() {
@@ -286,15 +302,15 @@ async fn spawn_core(
         spawn_drain(stdout, tail.clone(), "stdout");
     }
 
-    // Wait for the socks port to accept connections. Fail fast (with the
-    // core's last log lines) if the child dies instead of hanging.
-    // socks_port 0 = no inbound to poll (TUN-only sing-box): just make sure
-    // the process survives its first moments.
-    if socks_port == 0 {
+    // Wait until every SOCKS port actually speaks SOCKS5 (see
+    // wait_for_socks_ports). Fail fast (with the core's last log lines) if
+    // the child dies instead of hanging. No ports = TUN-only sing-box:
+    // just make sure the process survives its first moments.
+    if verify_ports.is_empty() {
         wait_child_alive(&mut child, std::time::Duration::from_secs(2), &log_tail).await?;
     } else {
-        wait_for_port(
-            socks_port,
+        wait_for_socks_ports(
+            verify_ports,
             std::time::Duration::from_secs(wait_secs),
             &mut child,
             &log_tail,
@@ -334,25 +350,33 @@ pub async fn start_singbox_multi(
     if tun {
         ensure_wintun_dll(&bin, resource_dir)?;
     }
-    let multi = config::singbox::config_multi(nodes, external, active_id, settings, tun, store, catalog);
+    let multi =
+        config::singbox::config_multi(nodes, external, active_id, settings, tun, store, catalog);
     let cfg_dir = data_dir.join("configs");
     std::fs::create_dir_all(&cfg_dir)?;
     let config_path = cfg_dir.join("singbox-multi.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&multi.value)?)?;
-    // Poll the first included node's SOCKS port; TUN-only has none.
-    let wait_port = nodes
+    // Verify EVERY included node's SOCKS inbound, not just the first: a
+    // port squatted by another program must not pass as this node's.
+    let verify_ports: Vec<u16> = nodes
         .iter()
-        .find(|(n, _)| multi.included.contains(&n.id))
+        .filter(|(n, _)| multi.included.contains(&n.id))
         .map(|(_, p)| *p)
-        .unwrap_or(0);
+        .collect();
+    let wait_port = verify_ports.first().copied().unwrap_or(0);
     let started = spawn_core(
         &bin,
         CoreEngine::SingBox,
-        vec!["run".into(), "-c".into(), config_path.to_string_lossy().to_string()],
+        vec![
+            "run".into(),
+            "-c".into(),
+            config_path.to_string_lossy().to_string(),
+        ],
         config_path,
         wait_port,
         wait_port,
         20,
+        &verify_ports,
     )
     .await?;
     Ok((started, multi.included, multi.skipped))
@@ -375,140 +399,164 @@ pub async fn start_external_node(
     let cfg_dir = data_dir.join("configs");
     std::fs::create_dir_all(&cfg_dir)?;
 
-    let (config_path, cmd_args, wait_secs): (PathBuf, Vec<String>, u64) =
-        if engine == CoreEngine::Aether {
-            // One identity per Aether node, so several Aether configs can run
-            // side by side. Migrate the old single identity on first use.
-            let safe_id: String = node
-                .id
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                .collect();
-            let identity = cfg_dir.join(format!("aether-{safe_id}.toml"));
-            let legacy = cfg_dir.join("aether.toml");
-            if !identity.is_file() && legacy.is_file() {
-                // Move (not copy) so a second Aether node does not clone the
-                // same WARP identity and fight over it.
-                if std::fs::rename(&legacy, &identity).is_err() {
-                    let _ = std::fs::copy(&legacy, &identity);
+    let (config_path, cmd_args, wait_secs): (PathBuf, Vec<String>, u64) = if engine
+        == CoreEngine::Aether
+    {
+        // One identity per Aether node, so several Aether configs can run
+        // side by side. Migrate the old single identity on first use.
+        let safe_id: String = node
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
                 }
+            })
+            .collect();
+        let identity = cfg_dir.join(format!("aether-{safe_id}.toml"));
+        let legacy = cfg_dir.join("aether.toml");
+        if !identity.is_file() && legacy.is_file() {
+            // Move (not copy) so a second Aether node does not clone the
+            // same WARP identity and fight over it.
+            if std::fs::rename(&legacy, &identity).is_err() {
+                let _ = std::fs::copy(&legacy, &identity);
             }
-            let a = node.aether.clone().unwrap_or_default();
-            fn nonempty(s: &Option<String>) -> Option<&str> {
-                s.as_deref().map(str::trim).filter(|t| !t.is_empty())
+        }
+        let a = node.aether.clone().unwrap_or_default();
+        fn nonempty(s: &Option<String>) -> Option<&str> {
+            s.as_deref().map(str::trim).filter(|t| !t.is_empty())
+        }
+        // --psiphon needs the pt/ companion binaries (psiphon-tunnel-core
+        // + lyrebird) that ship beside aether.exe in the release archive.
+        // Installs predating that extraction die on spawn with a cryptic
+        // error — fetch them once, then fail honestly if still missing.
+        if a.psiphon == Some(true) {
+            let pt_bin = cores_dir(data_dir)
+                .join("pt")
+                .join("psiphon-tunnel-core.exe");
+            if !pt_bin.is_file() {
+                log::info!("psiphon requested but pt/ is missing — installing Aether companions …");
+                install_core(&spec, data_dir).await?;
             }
-            // --psiphon needs the pt/ companion binaries (psiphon-tunnel-core
-            // + lyrebird) that ship beside aether.exe in the release archive.
-            // Installs predating that extraction die on spawn with a cryptic
-            // error — fetch them once, then fail honestly if still missing.
-            if a.psiphon == Some(true) {
-                let pt_bin = cores_dir(data_dir).join("pt").join("psiphon-tunnel-core.exe");
-                if !pt_bin.is_file() {
-                    log::info!("psiphon requested but pt/ is missing — installing Aether companions …");
-                    install_core(&spec, data_dir).await?;
-                }
-                if !pt_bin.is_file() {
-                    bail!("the Psiphon layer needs psiphon-tunnel-core, which the Aether archive did not provide — reinstall the Aether core or turn Psiphon off");
-                }
+            if !pt_bin.is_file() {
+                bail!("the Psiphon layer needs psiphon-tunnel-core, which the Aether archive did not provide — reinstall the Aether core or turn Psiphon off");
             }
-            // Explicit protocol/scan flags: without them Aether asks
-            // interactive questions on first run, which hangs a GUI-spawned
-            // child. Every knob below maps 1:1 to a verified Aether CLI flag.
-            let mut args: Vec<String> = vec![
-                match a.protocol.as_deref() {
-                    Some("wg") => "--wg",
-                    Some("gool") => "--gool",
-                    Some("mim") => "--mim",
-                    _ => "--masque",
-                }
-                .into(),
-            ];
-            // --handshake-via is not compatible with --h2 or -6/--ip v6, so a
-            // set helper forces HTTP/3 and leaves the IP family at default.
-            // --h2 is a MASQUE-transport flag only — never sent for wg/gool/mim.
-            let via = nonempty(&a.handshake_via);
-            let is_masque = !matches!(a.protocol.as_deref(), Some("wg") | Some("gool") | Some("mim"));
-            if via.is_some() {
-                args.push("--h3".into());
-            } else if is_masque && a.transport.as_deref() == Some("h2") {
-                args.push("--h2".into());
-            }
-            args.push("--scan".into());
-            args.push(a.scan.clone().unwrap_or_else(|| "balanced".into()));
-            if via.is_none() {
-                args.push("--ip".into());
-                args.push(a.ip.clone().unwrap_or_else(|| "v4".into()));
-            }
-            if let Some(p) = nonempty(&a.peer) {
-                args.push("--peer".into());
-                args.push(p.into());
-            }
-            // Obfuscation: only passed when explicitly chosen, so Aether's own
-            // per-protocol default (firewall for MASQUE, balanced for WG/gool)
-            // applies otherwise.
-            if let Some(n) = nonempty(&a.noize).filter(|n| *n != "auto") {
-                args.push("--noize".into());
-                args.push(n.into());
-            }
-            // HTTP/3 handshake prefix (networks that cut plain UDP flows).
-            if let Some(o) = nonempty(&a.opener).filter(|o| *o != "auto") {
-                args.push("--opener".into());
-                args.push(o.into());
-            }
-            // Exit-country filter (e.g. "DE,SE" allow-only, or "!IR,RU" block).
-            if let Some(e) = nonempty(&a.exit_loc) {
-                args.push("--exit-loc".into());
-                args.push(e.into());
-            }
-            if let Some(v) = via {
-                args.push("--handshake-via".into());
-                args.push(v.into());
-            }
-            if let Some(r) = nonempty(&a.route_direct) {
-                args.push("--route-direct".into());
-                args.push(r.into());
-            }
-            if a.tor == Some(true) {
-                args.push("--tor".into());
-            }
-            if a.psiphon == Some(true) {
-                args.push("--psiphon".into());
-            }
-            if a.fragment == Some(true) {
-                args.push("--fragment".into());
-            }
-            // Relay through an existing local proxy: on networks where
-            // Cloudflare's WARP API is cut (Iran), registration and all dials
-            // go through this. Verified: masque + socks5 relay → WARP exit DE.
-            if let Some(u) = nonempty(&a.upstream) {
-                args.push("--upstream".into());
-                args.push(u.into());
-            }
-            // Raw escape hatch for parity with anything the curated fields
-            // don't cover. Appended BEFORE the app-owned flags below, so
-            // --bind/--http-proxy/--config always win even if repeated here.
-            if let Some(extra) = nonempty(&a.extra_args) {
-                args.extend(extra.split_whitespace().map(str::to_string));
-            }
-            args.push("--bind".into());
-            args.push(format!("127.0.0.1:{socks_port}"));
-            args.push("--http-proxy".into());
-            args.push(format!("127.0.0.1:{http_port}"));
-            args.push("--config".into());
-            args.push(identity.to_string_lossy().to_string());
-            (identity, args, 60)
-        } else {
-            let cfg = config::xray::config(node, settings, socks_port)?;
-            let config_path = cfg_dir.join(format!("{}.json", node.id));
-            std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)?;
-            (
-                config_path.clone(),
-                vec!["run".into(), "-c".into(), config_path.to_string_lossy().to_string()],
-                20,
-            )
-        };
+        }
+        // Explicit protocol/scan flags: without them Aether asks
+        // interactive questions on first run, which hangs a GUI-spawned
+        // child. Every knob below maps 1:1 to a verified Aether CLI flag.
+        let mut args: Vec<String> = vec![match a.protocol.as_deref() {
+            Some("wg") => "--wg",
+            Some("gool") => "--gool",
+            Some("mim") => "--mim",
+            _ => "--masque",
+        }
+        .into()];
+        // --handshake-via is not compatible with --h2 or -6/--ip v6, so a
+        // set helper forces HTTP/3 and leaves the IP family at default.
+        // --h2 is a MASQUE-transport flag only — never sent for wg/gool/mim.
+        let via = nonempty(&a.handshake_via);
+        let is_masque = !matches!(
+            a.protocol.as_deref(),
+            Some("wg") | Some("gool") | Some("mim")
+        );
+        if via.is_some() {
+            args.push("--h3".into());
+        } else if is_masque && a.transport.as_deref() == Some("h2") {
+            args.push("--h2".into());
+        }
+        args.push("--scan".into());
+        args.push(a.scan.clone().unwrap_or_else(|| "balanced".into()));
+        if via.is_none() {
+            args.push("--ip".into());
+            args.push(a.ip.clone().unwrap_or_else(|| "v4".into()));
+        }
+        if let Some(p) = nonempty(&a.peer) {
+            args.push("--peer".into());
+            args.push(p.into());
+        }
+        // Obfuscation: only passed when explicitly chosen, so Aether's own
+        // per-protocol default (firewall for MASQUE, balanced for WG/gool)
+        // applies otherwise.
+        if let Some(n) = nonempty(&a.noize).filter(|n| *n != "auto") {
+            args.push("--noize".into());
+            args.push(n.into());
+        }
+        // HTTP/3 handshake prefix (networks that cut plain UDP flows).
+        if let Some(o) = nonempty(&a.opener).filter(|o| *o != "auto") {
+            args.push("--opener".into());
+            args.push(o.into());
+        }
+        // Exit-country filter (e.g. "DE,SE" allow-only, or "!IR,RU" block).
+        if let Some(e) = nonempty(&a.exit_loc) {
+            args.push("--exit-loc".into());
+            args.push(e.into());
+        }
+        if let Some(v) = via {
+            args.push("--handshake-via".into());
+            args.push(v.into());
+        }
+        if let Some(r) = nonempty(&a.route_direct) {
+            args.push("--route-direct".into());
+            args.push(r.into());
+        }
+        if a.tor == Some(true) {
+            args.push("--tor".into());
+        }
+        if a.psiphon == Some(true) {
+            args.push("--psiphon".into());
+        }
+        if a.fragment == Some(true) {
+            args.push("--fragment".into());
+        }
+        // Relay through an existing local proxy: on networks where
+        // Cloudflare's WARP API is cut (Iran), registration and all dials
+        // go through this. Verified: masque + socks5 relay → WARP exit DE.
+        if let Some(u) = nonempty(&a.upstream) {
+            args.push("--upstream".into());
+            args.push(u.into());
+        }
+        // Raw escape hatch for parity with anything the curated fields
+        // don't cover. Appended BEFORE the app-owned flags below, so
+        // --bind/--http-proxy/--config always win even if repeated here.
+        if let Some(extra) = nonempty(&a.extra_args) {
+            args.extend(extra.split_whitespace().map(str::to_string));
+        }
+        args.push("--bind".into());
+        args.push(format!("127.0.0.1:{socks_port}"));
+        args.push("--http-proxy".into());
+        args.push(format!("127.0.0.1:{http_port}"));
+        args.push("--config".into());
+        args.push(identity.to_string_lossy().to_string());
+        (identity, args, 60)
+    } else {
+        let cfg = config::xray::config(node, settings, socks_port)?;
+        let config_path = cfg_dir.join(format!("{}.json", node.id));
+        std::fs::write(&config_path, serde_json::to_string_pretty(&cfg)?)?;
+        (
+            config_path.clone(),
+            vec![
+                "run".into(),
+                "-c".into(),
+                config_path.to_string_lossy().to_string(),
+            ],
+            20,
+        )
+    };
 
-    spawn_core(&bin, engine, cmd_args, config_path, socks_port, http_port, wait_secs).await
+    spawn_core(
+        &bin,
+        engine,
+        cmd_args,
+        config_path,
+        socks_port,
+        http_port,
+        wait_secs,
+        &[socks_port],
+    )
+    .await
 }
 
 /// Legacy single-node start, kept for compatibility: the node on the old
@@ -552,8 +600,11 @@ fn dest_parent(p: &Path) -> PathBuf {
     p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
 }
 
-fn spawn_drain<R>(reader: R, tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>, _tag: &'static str)
-where
+fn spawn_drain<R>(
+    reader: R,
+    tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    _tag: &'static str,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
@@ -573,14 +624,40 @@ where
     });
 }
 
-/// Poll a TCP port until it accepts, the child dies, or the timeout elapses.
-pub async fn wait_for_port(
-    port: u16,
+/// One SOCKS5 no-auth greeting; true only when the listener answers as a
+/// SOCKS5 server. A bare TCP connect proves nothing about identity: if the
+/// port was already squatted by another program (or a stale core), the new
+/// core dies on bind while connects to the squatter keep succeeding, and
+/// the node would be reported running on someone else's proxy.
+pub async fn socks5_handshake_ok(port: u16) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let probe = async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream.write_all(&[0x05, 0x01, 0x00]).await.ok()?;
+        let mut reply = [0u8; 2];
+        stream.read_exact(&mut reply).await.ok()?;
+        // VER=5, METHOD=0 (no auth) — every inbound we generate is no-auth.
+        Some(reply == [0x05, 0x00])
+    };
+    tokio::time::timeout(std::time::Duration::from_millis(700), probe)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Poll until every port passes the SOCKS5 handshake, the child dies, or
+/// the timeout elapses.
+pub async fn wait_for_socks_ports(
+    ports: &[u16],
     timeout: std::time::Duration,
     child: &mut Child,
     tail: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut pending: Vec<u16> = ports.to_vec();
     loop {
         // Fail fast with the core's own last words instead of hanging.
         if let Ok(Some(status)) = child.try_wait() {
@@ -596,12 +673,10 @@ pub async fn wait_for_port(
             );
         }
         if tokio::time::Instant::now() >= deadline {
-            // Surface the core's own last words — a registration failure or a
-            // config error says far more than "port never opened".
             let lines = tail.lock().await;
             let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
             bail!(
-                "core did not open port {port} within {}s{}",
+                "core did not serve SOCKS5 on port(s) {pending:?} within {}s{}",
                 timeout.as_secs(),
                 if last.is_empty() {
                     String::new()
@@ -610,10 +685,17 @@ pub async fn wait_for_port(
                 }
             );
         }
-        match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
-            Ok(_) => return Ok(()),
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(150)).await,
+        let mut still = Vec::new();
+        for port in pending {
+            if !socks5_handshake_ok(port).await {
+                still.push(port);
+            }
         }
+        pending = still;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 }
 
@@ -684,8 +766,8 @@ pub fn kill_orphan_cores(data_dir: &Path) {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     let cores = cores_dir(data_dir);
@@ -717,8 +799,8 @@ pub fn kill_orphan_cores(data_dir: &Path) {
                         );
                         CloseHandle(h);
                         if got != 0 {
-                            let path = String::from_utf16_lossy(&buf[..len as usize])
-                                .to_lowercase();
+                            let path =
+                                String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
                             if path.starts_with(&cores_prefix) {
                                 found.push(pid);
                             }
@@ -738,5 +820,38 @@ pub fn kill_orphan_cores(data_dir: &Path) {
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::socks5_handshake_ok;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn handshake_rejects_non_socks_listener() {
+        // A squatter that accepts TCP but does not speak SOCKS5 must fail.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 3];
+                let _ = s.read_exact(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            }
+        });
+        assert!(!socks5_handshake_ok(port).await);
+
+        // A real SOCKS5 no-auth greeting passes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 3];
+                let _ = s.read_exact(&mut buf).await;
+                let _ = s.write_all(&[0x05, 0x00]).await;
+            }
+        });
+        assert!(socks5_handshake_ok(port).await);
     }
 }

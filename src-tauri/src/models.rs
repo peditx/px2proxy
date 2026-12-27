@@ -13,12 +13,40 @@ pub enum ServiceCategory {
     Social,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RoutingAction {
     Proxy,
+    #[default]
     Direct,
     Block,
+}
+
+/// How a proxied app's traffic is split, per protocol. Presets:
+/// `Full` = TCP+UDP via the assigned config (required for most games,
+/// region-blocked from both sides for Iran/Russia, e.g. Overwatch);
+/// `GameplayDirect` = TCP via config, UDP direct (only Fortnite, CS2,
+/// Dota 2, GTA V sometimes enter with direct UDP);
+/// `Shunt` = selective PC-Shunt rules (see `crate::shunt`);
+/// `Custom` = the user picks TCP and UDP routes separately
+/// (`tcp_route`/`udp_route`, optionally a specific config per protocol).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppRoutingMode {
+    #[default]
+    Full,
+    Shunt,
+    GameplayDirect,
+    Custom,
+}
+
+/// Route of one protocol in Custom mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtocolRoute {
+    Direct,
+    #[default]
+    Config,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,11 +330,19 @@ pub struct ServiceApp {
     pub icon_slug: Option<String>,
     #[serde(default)]
     pub udp_recommended: Option<bool>,
+    /// Preset routing mode applied when the user first proxies this service.
+    /// Region-blocked games preset `full` (see `region_blocked`).
+    #[serde(default)]
+    pub default_routing_mode: Option<AppRoutingMode>,
+    /// True when the service is blocked for some regions from both sides
+    /// (direct AND via nearby exits), so shunt/direct gameplay cannot work.
+    #[serde(default)]
+    pub region_blocked: Option<bool>,
     #[serde(default)]
     pub is_custom: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AppRuleState {
     pub action: RoutingAction,
@@ -317,6 +353,22 @@ pub struct AppRuleState {
     /// None = the active/default node. Old store.json has no such field.
     #[serde(default)]
     pub node_id: Option<String>,
+    /// Routing preset. Absent in old store.json = Full, so existing apps
+    /// keep their exact previous behaviour.
+    #[serde(default)]
+    pub routing_mode: AppRoutingMode,
+    /// Custom mode only: TCP route (Direct vs config).
+    #[serde(default)]
+    pub tcp_route: ProtocolRoute,
+    /// Custom mode only: UDP route (Direct vs config).
+    #[serde(default)]
+    pub udp_route: ProtocolRoute,
+    /// Custom mode only: specific config for TCP; None = assigned node.
+    #[serde(default)]
+    pub tcp_node_id: Option<String>,
+    /// Custom mode only: specific config for UDP; None = assigned node.
+    #[serde(default)]
+    pub udp_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,7 +546,10 @@ impl Store {
         let mut keep: HashMap<String, u16> = HashMap::new();
         for id in &ids {
             if let Some(&port) = self.node_socks_ports.get(id) {
-                if port >= 1024 && !taken.contains(&port) && !taken.contains(&port.saturating_add(1)) {
+                if port >= 1024
+                    && !taken.contains(&port)
+                    && !taken.contains(&port.saturating_add(1))
+                {
                     taken.push(port);
                     taken.push(port.saturating_add(1));
                     keep.insert(id.clone(), port);
@@ -537,9 +592,15 @@ impl Store {
         self.node_socks_ports.retain(|id, _| ids.contains(id));
         changed |= self.node_socks_ports.len() != before;
         for rule in self.app_rules.values_mut() {
-            if rule.node_id.as_ref().is_some_and(|id| !ids.contains(id)) {
-                rule.node_id = None;
-                changed = true;
+            for slot in [
+                &mut rule.node_id,
+                &mut rule.tcp_node_id,
+                &mut rule.udp_node_id,
+            ] {
+                if slot.as_ref().is_some_and(|id| !ids.contains(id)) {
+                    *slot = None;
+                    changed = true;
+                }
             }
         }
         changed
@@ -740,5 +801,9 @@ mod tests {
         let store: Store = serde_json::from_value(v).unwrap();
         assert!(store.node_socks_ports.is_empty());
         assert_eq!(store.app_rules["overwatch2"].node_id, None);
+        assert_eq!(
+            store.app_rules["overwatch2"].routing_mode,
+            AppRoutingMode::Full
+        );
     }
 }

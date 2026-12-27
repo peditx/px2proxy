@@ -144,6 +144,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     domains: ['counter-strike.net', 'steamserver.net'],
     steamAppId: 730,
     udpRecommended: true,
+    defaultRoutingMode: 'gameplay-direct',
   },
   {
     id: 'dota2',
@@ -155,6 +156,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     domains: ['dota2.com', 'valve.net'],
     steamAppId: 570,
     udpRecommended: true,
+    defaultRoutingMode: 'gameplay-direct',
   },
   {
     id: 'lol',
@@ -177,6 +179,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     domains: ['fortnite.com', 'epicgames.com'],
     iconSlug: 'fortnite',
     udpRecommended: true,
+    defaultRoutingMode: 'gameplay-direct',
   },
   {
     id: 'apex',
@@ -199,6 +202,8 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     domains: ['overwatch.blizzard.com', 'battle.net'],
     steamAppId: 2357570,
     udpRecommended: true,
+    defaultRoutingMode: 'full',
+    regionBlocked: true,
   },
   {
     id: 'r6siege',
@@ -242,6 +247,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     domains: ['rockstargames.com', 'socialclub.rockstargames.com'],
     steamAppId: 271590,
     udpRecommended: true,
+    defaultRoutingMode: 'gameplay-direct',
   },
   {
     id: 'fivem',

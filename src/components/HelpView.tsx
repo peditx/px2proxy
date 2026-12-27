@@ -175,17 +175,20 @@ export const HelpView: React.FC<HelpViewProps> = ({
         </div>
       </section>
 
-      {/* PeDitX design credit */}
+      {/* Made by PeDitX */}
       <footer className="flex flex-col items-center justify-center gap-1 rounded-xl border border-[#232B36] bg-[#11151B] px-4 py-5 text-center">
-        <a
-          href="https://peditx.ir"
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1.5 font-display text-sm font-bold tracking-wide text-[#F1F5F9] hover:text-[#A3E635]"
-        >
-          <span>{t.help.designedBy}</span>
-          <ExternalLink className="h-3.5 w-3.5 text-[#A3E635]" />
-        </a>
+        <div className="inline-flex items-center gap-1.5 font-display text-sm font-bold tracking-wide text-[#F1F5F9]">
+          <span>{t.help.madeBy}</span>
+          <a
+            href="https://peditx.ir"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1.5 hover:text-[#A3E635]"
+          >
+            PeDitX
+            <ExternalLink className="h-3.5 w-3.5 text-[#A3E635]" />
+          </a>
+        </div>
         <a
           href="https://peditx.ir"
           target="_blank"

@@ -67,6 +67,16 @@ export interface TranslationDict {
     favoritesEmpty: string;
     configLabel: string;
     defaultConfig: string;
+    routingMode: string;
+    modeFull: string;
+    modeShunt: string;
+    modeGameplayDirect: string;
+    modeCustom: string;
+    tcpRoute: string;
+    udpRoute: string;
+    routeDirect: string;
+    routeConfig: string;
+    regionBlockedHint: string;
   };
   profiles: {
     title: string;
@@ -178,7 +188,7 @@ export interface TranslationDict {
     licenseTitle: string;
     licenseDesc: string;
     repoLink: string;
-    designedBy: string;
+    madeBy: string;
     copySanitizedDiag: string;
     copied: string;
   };
@@ -270,6 +280,16 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       favoritesEmpty: 'No favorites yet — star an app to pin it here.',
       configLabel: 'Config',
       defaultConfig: 'Default (active)',
+      routingMode: 'Routing',
+      modeFull: 'Full (TCP+UDP via config)',
+      modeShunt: 'Shunt (selective)',
+      modeGameplayDirect: 'Gameplay direct (TCP config, UDP direct)',
+      modeCustom: 'Custom (TCP/UDP separate)',
+      tcpRoute: 'TCP',
+      udpRoute: 'UDP',
+      routeDirect: 'Direct',
+      routeConfig: 'Via config',
+      regionBlockedHint: 'Region-blocked both sides: keep Full — shunt/direct UDP will not enter the game.',
     },
     profiles: {
       title: 'Profiles & Configs',
@@ -381,7 +401,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: 'Open-Source Foundation',
       licenseDesc: 'Built with sing-box, Xray-core, Wintun, WinDivert, and WireGuard.',
       repoLink: 'px2proxy on GitHub',
-      designedBy: 'Designed by PeDitX',
+      madeBy: 'Made by',
       copySanitizedDiag: 'Copy sanitized diagnostics',
       copied: 'Copied',
     },
@@ -471,6 +491,16 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       favoritesEmpty: 'هنوز علاقه‌مندی نداری — یک برنامه را ستاره بزن تا اینجا سنجاق شود.',
       configLabel: 'کانفیگ',
       defaultConfig: 'پیش‌فرض (فعال)',
+      routingMode: 'مسیریابی',
+      modeFull: 'کامل (TCP و UDP از کانفیگ)',
+      modeShunt: 'شانت (انتخابی)',
+      modeGameplayDirect: 'گیم‌پلی مستقیم (TCP از کانفیگ، UDP مستقیم)',
+      modeCustom: 'سفارشی (TCP و UDP جدا)',
+      tcpRoute: 'TCP',
+      udpRoute: 'UDP',
+      routeDirect: 'مستقیم',
+      routeConfig: 'از کانفیگ',
+      regionBlockedHint: 'از هر دو طرف برای منطقه بسته است: روی «کامل» بماند — شانت یا UDP مستقیم وارد بازی نمی‌شود.',
     },
     profiles: {
       title: 'پروفایل‌ها و سرورها',
@@ -582,7 +612,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: 'معماری متن‌باز',
       licenseDesc: 'ساخته‌شده با sing-box، Xray، Wintun، WinDivert و WireGuard.',
       repoLink: 'مشاهده px2proxy در GitHub',
-      designedBy: 'طراحی‌شده توسط PeDitX',
+      madeBy: 'ساخته‌شده توسط',
       copySanitizedDiag: 'کپی گزارش تشخیصی امن',
       copied: 'کپی شد',
     },
@@ -672,6 +702,16 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       favoritesEmpty: 'Пока нет избранного — отметьте приложение звёздочкой.',
       configLabel: 'Config',
       defaultConfig: 'Default (active)',
+      routingMode: 'Routing',
+      modeFull: 'Full (TCP+UDP via config)',
+      modeShunt: 'Shunt (selective)',
+      modeGameplayDirect: 'Gameplay direct (TCP config, UDP direct)',
+      modeCustom: 'Custom (TCP/UDP separate)',
+      tcpRoute: 'TCP',
+      udpRoute: 'UDP',
+      routeDirect: 'Direct',
+      routeConfig: 'Via config',
+      regionBlockedHint: 'Region-blocked both sides: keep Full — shunt/direct UDP will not enter the game.',
     },
     profiles: {
       title: 'Профили и серверы',
@@ -783,7 +823,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: 'Открытый код',
       licenseDesc: 'Построено на sing-box, Xray-core, Wintun, WinDivert и WireGuard.',
       repoLink: 'px2proxy на GitHub',
-      designedBy: 'Дизайн: PeDitX',
+      madeBy: 'Сделано',
       copySanitizedDiag: 'Копировать диагностику',
       copied: 'Скопировано',
     },
@@ -873,6 +913,16 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       favoritesEmpty: '还没有收藏夹——给应用加星即可固定到这里。',
       configLabel: 'Config',
       defaultConfig: 'Default (active)',
+      routingMode: 'Routing',
+      modeFull: 'Full (TCP+UDP via config)',
+      modeShunt: 'Shunt (selective)',
+      modeGameplayDirect: 'Gameplay direct (TCP config, UDP direct)',
+      modeCustom: 'Custom (TCP/UDP separate)',
+      tcpRoute: 'TCP',
+      udpRoute: 'UDP',
+      routeDirect: 'Direct',
+      routeConfig: 'Via config',
+      regionBlockedHint: 'Region-blocked both sides: keep Full — shunt/direct UDP will not enter the game.',
     },
     profiles: {
       title: '节点配置',
@@ -984,7 +1034,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       licenseTitle: '开源基础',
       licenseDesc: '基于 sing-box、Xray、Wintun、WinDivert 与 WireGuard 构建。',
       repoLink: '访问 px2proxy GitHub',
-      designedBy: 'Designed by PeDitX',
+      madeBy: 'Made by',
       copySanitizedDiag: '复制脱敏诊断报告',
       copied: '已复制',
     },

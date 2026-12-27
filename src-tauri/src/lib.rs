@@ -9,6 +9,7 @@ mod logs;
 mod models;
 mod proxy;
 mod scanner;
+mod shunt;
 mod state;
 mod store;
 #[cfg(windows)]
@@ -174,7 +175,7 @@ fn install_close_handler(app: tauri::AppHandle, w: tauri::WebviewWindow) {
 /// administrator" a silent no-op).
 #[cfg(windows)]
 fn windows_startup(elevated_relaunch: bool) -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     // Hold the singleton mutex for the lifetime of the process.

@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { LayoutGrid, List, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
 import type {
+  AppRoutingMode,
   AppRuleState,
+  ProtocolRoute,
   ProxyNode,
   RoutingAction,
   ServiceApp,
@@ -44,12 +46,7 @@ interface AppsCatalogViewProps {
   activeNodeId: string;
   udpCapable: boolean;
   onSetAction: (id: string, action: RoutingAction) => void;
-  onSetAppRule: (
-    id: string,
-    action: RoutingAction,
-    udpBoost: boolean,
-    nodeId: string | null,
-  ) => void;
+  onSetAppRule: (id: string, patch: Partial<AppRuleState>) => void;
   onToggleUdp: (id: string) => void;
   onBulkAction: (ids: string[], action: RoutingAction) => void;
   onAddCustomApp: (app: ServiceApp) => void;
@@ -81,13 +78,13 @@ function formatBytes(bytes: number): string {
 const AppNodeConfigSelect: React.FC<{
   t: TranslationDict;
   appName: string;
-  rule: AppRuleState;
+  value?: string | null;
   nodes: ProxyNode[];
   activeNodeId: string;
   onSelect: (nodeId: string | null) => void;
-}> = ({ t, appName, rule, nodes, activeNodeId, onSelect }) => {
+}> = ({ t, appName, value, nodes, activeNodeId, onSelect }) => {
   const activeNode = nodes.find((n) => n.id === activeNodeId);
-  const assignedId = rule.nodeId ?? '';
+  const assignedId = value ?? '';
   // An assignment to a since-deleted node would otherwise silently display as
   // "default" while still being stored — surface it as its own option.
   const orphanId =
@@ -111,6 +108,102 @@ const AppNodeConfigSelect: React.FC<{
       ))}
       {orphanId && <option value={orphanId}>{orphanId}</option>}
     </select>
+  );
+};
+
+
+const selectCls =
+  'h-7 min-w-0 flex-1 truncate rounded border border-[#232B36] bg-[#0B0D10] px-1.5 text-[11px] text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none';
+
+/** Routing preset + (in Custom) separate TCP/UDP route & config pickers. */
+const AppRoutingControls: React.FC<{
+  t: TranslationDict;
+  app: ServiceApp;
+  rule: AppRuleState;
+  nodes: ProxyNode[];
+  activeNodeId: string;
+  onPatch: (patch: Partial<AppRuleState>) => void;
+}> = ({ t, app, rule, nodes, activeNodeId, onPatch }) => {
+  const mode: AppRoutingMode = rule.routingMode ?? app.defaultRoutingMode ?? 'full';
+  const protoRow = (
+    label: string,
+    route: ProtocolRoute,
+    nodeId: string | null | undefined,
+    patchRoute: (r: ProtocolRoute) => void,
+    patchNode: (n: string | null) => void,
+  ) => (
+    <div className="flex items-center gap-1.5">
+      <span className="w-8 shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
+        {label}
+      </span>
+      <select
+        value={route}
+        onChange={(e) => patchRoute(e.target.value as ProtocolRoute)}
+        aria-label={`${label}: ${app.name}`}
+        className={selectCls}
+      >
+        <option value="config">{t.apps.routeConfig}</option>
+        <option value="direct">{t.apps.routeDirect}</option>
+      </select>
+      {route === 'config' && (
+        <AppNodeConfigSelect
+          t={t}
+          appName={app.name}
+          value={nodeId}
+          nodes={nodes}
+          activeNodeId={activeNodeId}
+          onSelect={patchNode}
+        />
+      )}
+    </div>
+  );
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-1.5">
+        <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
+          {t.apps.configLabel}
+        </span>
+        <AppNodeConfigSelect
+          t={t}
+          appName={app.name}
+          value={rule.nodeId}
+          nodes={nodes}
+          activeNodeId={activeNodeId}
+          onSelect={(nodeId) => onPatch({ nodeId })}
+        />
+      </div>
+      {app.executables.length > 0 && (
+        <div className="flex items-center gap-1.5">
+          <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
+            {t.apps.routingMode}
+          </span>
+          <select
+            value={mode}
+            onChange={(e) => onPatch({ routingMode: e.target.value as AppRoutingMode })}
+            aria-label={`${t.apps.routingMode}: ${app.name}`}
+            className={selectCls}
+          >
+            <option value="full">{t.apps.modeFull}</option>
+            <option value="gameplay-direct">{t.apps.modeGameplayDirect}</option>
+            <option value="shunt">{t.apps.modeShunt}</option>
+            <option value="custom">{t.apps.modeCustom}</option>
+          </select>
+        </div>
+      )}
+      {mode === 'custom' && app.executables.length > 0 && (
+        <>
+          {protoRow(t.apps.tcpRoute, rule.tcpRoute ?? 'config', rule.tcpNodeId,
+            (tcpRoute) => onPatch({ tcpRoute }),
+            (tcpNodeId) => onPatch({ tcpNodeId }))}
+          {protoRow(t.apps.udpRoute, rule.udpRoute ?? 'config', rule.udpNodeId,
+            (udpRoute) => onPatch({ udpRoute }),
+            (udpNodeId) => onPatch({ udpNodeId }))}
+        </>
+      )}
+      {app.regionBlocked && mode !== 'full' && (
+        <p className="text-[10px] leading-snug text-[#F59E0B]">{t.apps.regionBlockedHint}</p>
+      )}
+    </div>
   );
 };
 
@@ -507,21 +600,14 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                 </div>
 
                 {(isProxied || rule.udpBoost) && (
-                  <div className="flex items-center gap-1.5">
-                    <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
-                      {t.apps.configLabel}
-                    </span>
-                    <AppNodeConfigSelect
-                      t={t}
-                      appName={app.name}
-                      rule={rule}
-                      nodes={nodes}
-                      activeNodeId={activeNodeId}
-                      onSelect={(nodeId) =>
-                        onSetAppRule(app.id, rule.action, rule.udpBoost, nodeId)
-                      }
-                    />
-                  </div>
+                  <AppRoutingControls
+                    t={t}
+                    app={app}
+                    rule={rule}
+                    nodes={nodes}
+                    activeNodeId={activeNodeId}
+                    onPatch={(patch) => onSetAppRule(app.id, patch)}
+                  />
                 )}
               </div>
             );
@@ -613,16 +699,14 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     </td>
                     <td className="px-3.5 py-2">
                       {rule.action === 'proxy' || rule.udpBoost ? (
-                        <div className="flex w-44 max-w-full">
-                          <AppNodeConfigSelect
+                        <div className="w-56 max-w-full">
+                          <AppRoutingControls
                             t={t}
-                            appName={app.name}
+                            app={app}
                             rule={rule}
                             nodes={nodes}
                             activeNodeId={activeNodeId}
-                            onSelect={(nodeId) =>
-                              onSetAppRule(app.id, rule.action, rule.udpBoost, nodeId)
-                            }
+                            onPatch={(patch) => onSetAppRule(app.id, patch)}
                           />
                         </div>
                       ) : (

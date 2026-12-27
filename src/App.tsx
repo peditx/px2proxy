@@ -16,7 +16,9 @@ import {
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { save } from '@tauri-apps/plugin-dialog';
 import type {
+  AppRoutingMode,
   AppRuleState,
+  ProtocolRoute,
   CustomRule,
   LogEntry,
   ProxyNode,
@@ -361,37 +363,56 @@ export default function App() {
     [applyFull, showWindowHint],
   );
 
+  // Persist an app rule, preserving every field the caller did not change
+  // (assigned config, routing preset, per-protocol routes/configs).
+  const saveAppRule = useCallback(
+    async (id: string, patch: Partial<AppRuleState>) => {
+      const cur = appRules[id];
+      const svc = allServices.find((x) => x.id === id);
+      applyFull(
+        await api.setAppRule(
+          id,
+          patch.action ?? cur?.action ?? 'direct',
+          patch.udpBoost ?? cur?.udpBoost ?? null,
+          patch.nodeId !== undefined ? patch.nodeId : (cur?.nodeId ?? null),
+          // First time this app gets a rule, apply its preset (Overwatch
+          // full, Fortnite/CS2/Dota 2/GTA V gameplay-direct).
+          patch.routingMode ??
+            cur?.routingMode ??
+            svc?.defaultRoutingMode ??
+            'full',
+          patch.tcpRoute ?? cur?.tcpRoute ?? 'config',
+          patch.udpRoute ?? cur?.udpRoute ?? 'config',
+          patch.tcpNodeId !== undefined ? patch.tcpNodeId : (cur?.tcpNodeId ?? null),
+          patch.udpNodeId !== undefined ? patch.udpNodeId : (cur?.udpNodeId ?? null),
+        ),
+      );
+    },
+    [applyFull, appRules, allServices],
+  );
+
   const handleSetAppAction = useCallback(
     async (id: string, action: RoutingAction) => {
       try {
-        // Auto-enable UDP for services that recommend it (games, voice chat, etc.).
         const svc = allServices.find((s) => s.id === id);
-        const udpBoost = action === 'proxy' && svc?.udpRecommended ? true : null;
-        // Preserve any per-app config assignment — only the action changes.
-        applyFull(await api.setAppRule(id, action, udpBoost, appRules[id]?.nodeId ?? null));
+        const udpBoost = action === 'proxy' && svc?.udpRecommended ? true : undefined;
+        await saveAppRule(id, { action, udpBoost });
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [applyFull, showWindowHint, allServices, appRules],
+    [saveAppRule, showWindowHint, allServices],
   );
 
-  // Per-app config assignment: keep the current action/udpBoost, swap nodeId
-  // (null = back to the default/active config).
   const handleSetAppRule = useCallback(
-    async (
-      id: string,
-      action: RoutingAction,
-      udpBoost: boolean,
-      nodeId: string | null,
-    ) => {
+    async (id: string, patch: Partial<AppRuleState>) => {
       try {
-        applyFull(await api.setAppRule(id, action, udpBoost, nodeId));
+        await saveAppRule(id, patch);
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [applyFull, showWindowHint],
+    [saveAppRule, showWindowHint],
   );
 
   const handleToggleAppQuick = useCallback(
@@ -465,19 +486,12 @@ export default function App() {
     async (id: string) => {
       const cur = appRules[id];
       try {
-        applyFull(
-          await api.setAppRule(
-            id,
-            cur?.action ?? 'direct',
-            !(cur?.udpBoost ?? false),
-            cur?.nodeId ?? null,
-          ),
-        );
+        await saveAppRule(id, { udpBoost: !(cur?.udpBoost ?? false) });
       } catch (e) {
         showWindowHint(String(e));
       }
     },
-    [appRules, applyFull, showWindowHint],
+    [appRules, saveAppRule, showWindowHint],
   );
 
   const handleBulkAction = useCallback(
@@ -591,6 +605,11 @@ export default function App() {
         appRules[id].action,
         appRules[id].udpBoost,
         appRules[id].nodeId ?? null,
+        appRules[id].routingMode ?? 'full',
+        appRules[id].tcpRoute ?? 'config',
+        appRules[id].udpRoute ?? 'config',
+        appRules[id].tcpNodeId ?? null,
+        appRules[id].udpNodeId ?? null,
       ]),
   ]);
   const appliedRoutingKey = useRef(routingKey);
@@ -839,15 +858,18 @@ export default function App() {
                 <span className="text-[#A3E635]">{activeNode.latencyMs} ms</span>
               </div>
             </div>
-            {/* Designed by PeDitX */}
-            <a
-              href="https://peditx.ir"
-              target="_blank"
-              rel="noreferrer"
-              className="block rounded-md px-3 py-2 text-center font-display text-[10px] font-semibold uppercase tracking-wide text-[#6C7787] transition-colors hover:text-[#A3E635]"
-            >
-              {t.help.designedBy}
-            </a>
+            {/* Made by PeDitX */}
+            <div className="rounded-md px-3 py-2 text-center font-display text-[10px] font-semibold uppercase tracking-wide text-[#6C7787]">
+              {t.help.madeBy}{' '}
+              <a
+                href="https://peditx.ir"
+                target="_blank"
+                rel="noreferrer"
+                className="transition-colors hover:text-[#A3E635]"
+              >
+                PeDitX
+              </a>
+            </div>
           </div>
         </aside>
 

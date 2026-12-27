@@ -1,7 +1,9 @@
 // Typed wrappers around the Tauri backend commands.
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AppRoutingMode,
   AppRuleState,
+  ProtocolRoute,
   CustomRule,
   LogEntry,
   ProxyNode,
@@ -147,7 +149,23 @@ export const api = {
     action: RoutingAction,
     udpBoost: boolean | null,
     nodeId?: string | null,
-  ) => invoke<FullState>('set_app_rule', { id, action, udpBoost, nodeId: nodeId ?? null }),
+    routingMode?: AppRoutingMode | null,
+    tcpRoute?: ProtocolRoute | null,
+    udpRoute?: ProtocolRoute | null,
+    tcpNodeId?: string | null,
+    udpNodeId?: string | null,
+  ) =>
+    invoke<FullState>('set_app_rule', {
+      id,
+      action,
+      udpBoost,
+      nodeId: nodeId ?? null,
+      routingMode: routingMode ?? null,
+      tcpRoute: tcpRoute ?? null,
+      udpRoute: udpRoute ?? null,
+      tcpNodeId: tcpNodeId ?? null,
+      udpNodeId: udpNodeId ?? null,
+    }),
   bulkAppRule: (ids: string[], action: RoutingAction) =>
     invoke<FullState>('bulk_app_rule', { ids, action }),
   addCustomApp: (app: ServiceApp) => invoke<FullState>('add_custom_app', { app }),

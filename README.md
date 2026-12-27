@@ -30,6 +30,12 @@ Designed by [PeDitX](https://peditx.ir)
   internal mixed proxy.
 - The single-port **SOCKS5 + HTTP** mixed proxy (default `127.0.0.1:2080`)
   still exists for manually-configured apps and exits via the active config.
+- **Per-app TCP/UDP routing**: Full (both via config — required for
+  region-blocked games like Overwatch), Gameplay-direct (TCP via config,
+  UDP direct — Fortnite/CS2/Dota 2/GTA V preset), Shunt (selective
+  PC-Shunt rules: listed domains, game TCP ports and most UDP via config,
+  gameplay UDP ranges direct), or Custom (TCP and UDP routes — and even
+  configs — picked separately).
 - **Full UDP forwarding** via SOCKS5 UDP ASSOCIATE (games, Discord voice,
   QUIC/HTTP3), verified per config with a real UDP DNS round-trip — the
   gaming-ready badge means UDP actually carried, not just TCP reachability.
