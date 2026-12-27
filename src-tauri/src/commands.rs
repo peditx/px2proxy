@@ -1377,9 +1377,10 @@ pub async fn set_active_node(
     let before = conn_snapshot(&state).await;
     {
         let mut store = state.store.write().await;
-        if store.nodes.iter().any(|n| n.id == id) {
-            store.active_node_id = id;
+        if !store.nodes.iter().any(|n| n.id == id) {
+            return Err(format!("node not found: {id}"));
         }
+        store.active_node_id = id;
     }
     state.save_store().await.map_err(err)?;
     // Switching the active node while connected restarts the tunnel on it.
@@ -2990,6 +2991,20 @@ pub async fn set_app_rule(
 ) -> Result<FullState, String> {
     let before = conn_snapshot(&state).await;
     {
+        // Unknown service ids were silently stored as dead rules.
+        let catalog = state.catalog.read().await;
+        // Custom apps are valid before the frontend re-pushes the catalog.
+        let is_custom = state
+            .store
+            .read()
+            .await
+            .custom_services
+            .iter()
+            .any(|svc| svc.id == id);
+        if !catalog.is_empty() && !is_custom && !catalog.iter().any(|svc| svc.id == id) {
+            return Err(format!("unknown app/service: {id}"));
+        }
+        drop(catalog);
         let mut store = state.store.write().await;
         // Start from the existing rule so byte counters and any field the
         // caller did not mention survive. Node ids: Some(id) assigns that
@@ -3043,6 +3058,11 @@ pub async fn bulk_app_rule(
     let before = conn_snapshot(&state).await;
     {
         let catalog = state.catalog.read().await;
+        if !catalog.is_empty() {
+            if let Some(bad) = ids.iter().find(|id| !catalog.iter().any(|svc| &svc.id == *id)) {
+                return Err(format!("unknown app/service: {bad}"));
+            }
+        }
         let mut store = state.store.write().await;
         for id in ids {
             // Bulk action changes preserve assignment and routing mode; a
@@ -3196,11 +3216,15 @@ pub async fn update_settings(
         let mut store = state.store.write().await;
         // Merge patch into settings via JSON round-trip.
         let mut val = serde_json::to_value(&store.settings).map_err(err)?;
-        if let Some(obj) = patch.as_object() {
-            let target = val.as_object_mut().ok_or("settings not an object")?;
-            for (k, v) in obj {
-                target.insert(k.clone(), v.clone());
+        let obj = patch
+            .as_object()
+            .ok_or_else(|| "settings patch must be an object".to_string())?;
+        let target = val.as_object_mut().ok_or("settings not an object")?;
+        for (k, v) in obj {
+            if !target.contains_key(k) {
+                return Err(format!("unknown setting: {k}"));
             }
+            target.insert(k.clone(), v.clone());
         }
         let merged: ProxySettings = serde_json::from_value(val).map_err(err)?;
         // Validate BEFORE persisting: an invalid local_port / tun

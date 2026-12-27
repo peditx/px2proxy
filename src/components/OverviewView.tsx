@@ -38,7 +38,12 @@ interface OverviewViewProps {
   services: ServiceApp[];
   appRules: Record<string, AppRuleState>;
   favorites: string[];
-  healthStatus: { googleMs: number | null; cloudflareMs: number | null; checking: boolean };
+  healthStatus: {
+    googleMs: number | null;
+    cloudflareMs: number | null;
+    checking: boolean;
+    error: string | null;
+  };
   /** Live reference ping (ms), polled by App — never a stored value. */
   pingMs: number | null;
   /** Persistent connection error with reason; null when fine. */
@@ -50,6 +55,10 @@ interface OverviewViewProps {
   onToggleAppQuick: (id: string) => void;
   onNavigate: (tab: ViewTab) => void;
   onOpenImport: () => void;
+  nodes: ProxyNode[];
+  onSelectNode: (id: string) => void;
+  pendingMutations: number;
+  onError: (e: unknown) => void;
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -150,6 +159,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   onToggleAppQuick,
   onNavigate,
   onOpenImport,
+  nodes,
+  onSelectNode,
+  pendingMutations,
+  onError,
 }) => {
   const [copiedEndpoint, setCopiedEndpoint] = useState(false);
 
@@ -179,11 +192,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   const handleCopyEndpoint = async () => {
     try {
       await navigator.clipboard.writeText(`${settings.localHost}:${settings.localPort}`);
-    } catch {
-      // ignore
+      setCopiedEndpoint(true);
+      window.setTimeout(() => setCopiedEndpoint(false), 1500);
+    } catch (e) {
+      // Never show the copied check when the copy actually failed.
+      setCopiedEndpoint(false);
+      onError(e);
     }
-    setCopiedEndpoint(true);
-    window.setTimeout(() => setCopiedEndpoint(false), 1500);
   };
 
   const modeList: Array<{ id: RoutingMode; label: string }> = [
@@ -310,7 +325,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <button
                 onClick={onToggleConnection}
                 disabled={false}
-                aria-label={isConnected ? t.disconnect : t.connect}
+                aria-label={isConnected || isConnecting ? t.disconnect : t.connect}
                 className={`group relative flex h-36 w-36 flex-col items-center justify-center gap-1.5 rounded-full border-2 transition-all duration-200 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#A3E635]/40 ${
                   isConnected
                     ? 'border-[#BEF264] bg-[#A3E635] text-[#07090D] shadow-[0_0_55px_rgba(163,230,53,0.38)] hover:scale-[1.03]'
@@ -321,11 +336,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               >
                 <Power className={`h-10 w-10 transition-transform duration-150 group-active:scale-95 ${isConnecting ? 'animate-spin' : ''}`} strokeWidth={2.4} />
                 <span className="font-display text-sm font-bold uppercase tracking-widest">
-                  {isConnecting
-                    ? 'SYNC'
-                    : isConnected
-                      ? t.disconnect
-                      : t.connect}
+                  {isConnecting ? t.disconnect : isConnected ? t.disconnect : t.connect}
                 </span>
               </button>
             </div>
@@ -372,6 +383,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
           </div>
 
+          {pendingMutations > 0 && (
+            <div className="relative z-10 mb-1 text-center font-mono text-[10px] text-[#F59E0B]" role="status">
+              Applying {pendingMutations} change{pendingMutations === 1 ? '' : 's'}…
+            </div>
+          )}
           {/* Routing Mode Selector */}
           <div className="relative z-10 grid grid-cols-2 gap-1 rounded-md border border-[#242E3F] bg-[#07090D]/90 p-1 sm:grid-cols-4">
             {modeList.map((mode) => {
@@ -418,7 +434,27 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   <span className="tnum">MTU {settings.tunMtu}</span>
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                <select
+                  aria-label={t.home.activeProfile}
+                  value={activeNode.id}
+                  disabled={nodes.length === 0}
+                  onChange={(e) => onSelectNode(e.target.value)}
+                  className="h-8 max-w-[170px] rounded border border-[#2F3C50] bg-[#141B26] px-2 text-[11px] font-semibold text-[#F1F5F9] disabled:opacity-50"
+                >
+                  {nodes.length === 0 && <option value="">{activeNode.name}</option>}
+                  {nodes.map((n) => (
+                    <option key={n.id} value={n.id}>
+                      {n.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={() => onNavigate('diagnostics')}
+                  className="h-8 rounded border border-[#2F3C50] bg-[#141B26] px-3 text-[11px] font-semibold text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
+                >
+                  {t.nav.diagnostics}
+                </button>
                 <button
                   onClick={onOpenImport}
                   className="chamfer-sm inline-flex h-8 items-center gap-1 bg-[#A3E635] px-3 font-display text-[11px] font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
@@ -488,6 +524,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 {healthStatus.checking ? '...' : t.home.checkNow}
               </button>
             </div>
+            {healthStatus.error && (
+              <div role="alert" className="mb-2.5 break-words rounded border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-1.5 text-[11px] text-[#FCA5A5]">
+                {healthStatus.error}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2.5 font-mono text-[11px]">
               <div className="flex items-center justify-between rounded border border-[#1E2736] bg-[#07090D] px-3 py-1.5">
                 <span className="text-[#8B97AA]">google.com:443</span>

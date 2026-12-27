@@ -145,7 +145,8 @@ export default function App() {
     googleMs: number | null;
     cloudflareMs: number | null;
     checking: boolean;
-  }>({ googleMs: null, cloudflareMs: null, checking: false });
+    error: string | null;
+  }>({ googleMs: null, cloudflareMs: null, checking: false, error: null });
   // Live reference ping for the Overview readout (real probe, every 5s).
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [isProbing, setIsProbing] = useState(false);
@@ -153,6 +154,14 @@ export default function App() {
   // Persistent connection error (never a silent failure / tiny toast).
   const [connectError, setConnectError] = useState<string | null>(null);
   const [pendingMutations, setPendingMutations] = useState(0);
+  const pendingRef = useRef(0);
+  const activeNodeIdRef = useRef('');
+  const favoritesRef = useRef<string[]>([]);
+  const connectTokenRef = useRef(0);
+  const statusRef = useRef<ConnStatusPayload>(IDLE_STATUS);
+  // Persistent, dismissible action error: dashboard failures must never
+  // be a 2.6s header hint the user can miss (or a silent no-op).
+  const [actionError, setActionError] = useState<string | null>(null);
   const appRulesRef = useRef(appRules);
   appRulesRef.current = appRules;
   const settingsRef = useRef(settings);
@@ -161,10 +170,14 @@ export default function App() {
   // Serialize backend mutations: rapid dashboard clicks must not queue
   // N full tunnel restarts or revert each other via stale closures.
   const enqueueMutation = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
-    setPendingMutations((n) => n + 1);
+    pendingRef.current += 1;
+    setPendingMutations(pendingRef.current);
     const run = mutationQueue.current.then(fn, fn);
     mutationQueue.current = run.catch(() => undefined);
-    return run.finally(() => setPendingMutations((n) => Math.max(0, n - 1)));
+    return run.finally(() => {
+      pendingRef.current = Math.max(0, pendingRef.current - 1);
+      setPendingMutations(pendingRef.current);
+    });
   }, []);
 
   const showWindowHint = useCallback((msg: string) => {
@@ -172,17 +185,44 @@ export default function App() {
     window.setTimeout(() => setWindowNotice(null), 2600);
   }, []);
 
+  const showActionError = useCallback((e: unknown) => {
+    setActionError(String(e));
+  }, []);
+
   const applyFull = useCallback((fs: FullState) => {
     if (fs.status.status === 'error' && fs.status.error) setConnectError(fs.status.error);
+    // While later optimistic clicks are still queued, an earlier
+    // mutation's FullState must not revert them on screen (the exact
+    // "selections are dead" symptom): keep the optimistic app rules /
+    // settings / active node / favorites until the queue drains; the
+    // final mutation's FullState is authoritative.
+    const preserveOptimistic = pendingRef.current > 1;
     setCustomServices(fs.store.customServices);
-    setAppRules(fs.store.appRules);
+    if (!preserveOptimistic) {
+      appRulesRef.current = fs.store.appRules;
+      setAppRules(fs.store.appRules);
+      settingsRef.current = fs.store.settings;
+      setSettings(fs.store.settings);
+      activeNodeIdRef.current = fs.store.activeNodeId;
+      setActiveNodeId(fs.store.activeNodeId);
+      favoritesRef.current = fs.store.favorites ?? [];
+      setFavorites(fs.store.favorites ?? []);
+    }
     setNodes(fs.store.nodes);
     setSubscriptions(fs.store.subscriptions);
-    setActiveNodeId(fs.store.activeNodeId);
     setCustomRules(fs.store.customRules);
-    setSettings(fs.store.settings);
-    setFavorites(fs.store.favorites ?? []);
-    setStatus(fs.status);
+    // A mutation's FullState can carry a status older than the 1s poll
+    // (e.g. still Connecting after the gate already flipped Connected);
+    // never let it resurrect the SYNC spinner.
+    if (
+      !(
+        fs.status.status === 'connecting' &&
+        (statusRef.current.status === 'connected' || statusRef.current.status === 'error')
+      )
+    ) {
+      statusRef.current = fs.status;
+      setStatus(fs.status);
+    }
     setLogs(fs.logs);
     setLoaded(true);
   }, []);
@@ -208,11 +248,12 @@ export default function App() {
       void api
         .getStatus()
         .then((s) => {
+          statusRef.current = s;
           setStatus(s);
           if (s.status === 'error' && s.error) setConnectError(s.error);
           if (s.status === 'connected' || s.status === 'reconnecting') setConnectError(null);
         })
-        .catch(() => undefined);
+        .catch((e) => setConnectError(`status unavailable: ${String(e)}`));
     }, 1000);
     return () => {
       window.clearInterval(t);
@@ -313,16 +354,23 @@ export default function App() {
   }, []);
 
   const handleRunHealthCheck = useCallback(async () => {
-    setHealthStatus((s) => ({ ...s, checking: true }));
+    setHealthStatus((s) => ({ ...s, checking: true, error: null }));
     try {
       const h = await api.healthCheck();
+      const googleMs = h.googleMs !== null ? Math.round(h.googleMs) : null;
+      const cloudflareMs = h.cloudflareMs !== null ? Math.round(h.cloudflareMs) : null;
       setHealthStatus({
-        googleMs: h.googleMs !== null ? Math.round(h.googleMs) : null,
-        cloudflareMs: h.cloudflareMs !== null ? Math.round(h.cloudflareMs) : null,
+        googleMs,
+        cloudflareMs,
         checking: false,
+        // Both probes failing is a visible failure, not a silent no-op.
+        error:
+          googleMs === null && cloudflareMs === null
+            ? 'google.com:443 and cloudflare.com:443 unreachable'
+            : null,
       });
-    } catch {
-      setHealthStatus((s) => ({ ...s, checking: false }));
+    } catch (e) {
+      setHealthStatus((s) => ({ ...s, checking: false, error: String(e) }));
     }
   }, []);
 
@@ -332,12 +380,20 @@ export default function App() {
       status.status === 'reconnecting' ||
       status.status === 'connecting';
     if (busy && !disconnecting) return;
+    // Token guards the connect/disconnect race: clicking power while
+    // SYNC cancels, and the still-running connect promise must not
+    // resurrect Connected afterwards.
+    const token = ++connectTokenRef.current;
     setBusy(true);
     setConnectError(null);
+    setActionError(null);
     try {
       if (disconnecting) {
-        setStatus(await api.disconnect());
-        setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false });
+        const st = await api.disconnect();
+        if (connectTokenRef.current !== token) return;
+        statusRef.current = st;
+        setStatus(st);
+        setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false, error: null });
       } else {
         // Immediate visible reaction, before the backend even answers.
         setStatus((prev) => ({
@@ -349,6 +405,8 @@ export default function App() {
           latencyMs: null,
         }));
         const st = await api.connect(activeNode.id || null);
+        if (connectTokenRef.current !== token) return;
+        statusRef.current = st;
         setStatus(st);
         if (st.status === 'error') {
           setConnectError(st.error ?? t.connectFailed);
@@ -357,12 +415,13 @@ export default function App() {
         }
       }
     } catch (e) {
+      if (connectTokenRef.current !== token) return;
       // Clear, persistent error with the backend's reason — never silent.
       setConnectError(String(e));
       setStatus((prev) => ({ ...prev, status: 'error', error: String(e) }));
       void reload();
     } finally {
-      setBusy(false);
+      if (connectTokenRef.current === token) setBusy(false);
     }
   }, [
     activeNode.id,
@@ -483,10 +542,11 @@ export default function App() {
         const udpBoost = action === 'proxy' && svc?.udpRecommended ? true : undefined;
         await saveAppRule(id, { action, udpBoost });
       } catch (e) {
-        showWindowHint(String(e));
+        showActionError(e);
+        void reload();
       }
     },
-    [saveAppRule, showWindowHint, allServices],
+    [saveAppRule, showActionError, reload, allServices],
   );
 
   const handleSetAppRule = useCallback(
@@ -494,10 +554,11 @@ export default function App() {
       try {
         await saveAppRule(id, patch);
       } catch (e) {
-        showWindowHint(String(e));
+        showActionError(e);
+        void reload();
       }
     },
-    [saveAppRule, showWindowHint],
+    [saveAppRule, showActionError, reload],
   );
 
   const handleToggleAppQuick = useCallback(
@@ -510,13 +571,19 @@ export default function App() {
 
   const handleToggleFavorite = useCallback(
     async (id: string) => {
+      const next = favoritesRef.current.includes(id)
+        ? favoritesRef.current.filter((f) => f !== id)
+        : [...favoritesRef.current, id];
+      favoritesRef.current = next;
+      setFavorites(next);
       try {
-        applyFull(await api.toggleFavorite(id));
+        await enqueueMutation(async () => applyFull(await api.toggleFavorite(id)));
       } catch (e) {
-        showWindowHint(String(e));
+        showActionError(e);
+        void reload();
       }
     },
-    [applyFull, showWindowHint],
+    [applyFull, enqueueMutation, reload, showActionError],
   );
 
   // Download/refresh app+game logos into the on-disk cache. `force` re-pulls
@@ -602,10 +669,11 @@ export default function App() {
       try {
         await enqueueMutation(async () => applyFull(await api.bulkAppRule(ids, action)));
       } catch (e) {
-        showWindowHint(String(e));
+        showActionError(e);
+        void reload();
       }
     },
-    [applyFull, showWindowHint, allServices, enqueueMutation],
+    [applyFull, showActionError, reload, allServices, enqueueMutation],
   );
 
   const handleToggleCategoryPreset = useCallback(
@@ -690,11 +758,11 @@ export default function App() {
           applyFull(await api.updateSettings(patch as Record<string, unknown>)),
         );
       } catch (e) {
-        showWindowHint(String(e));
+        showActionError(e);
         void reload();
       }
     },
-    [applyFull, reload, showWindowHint, enqueueMutation],
+    [applyFull, reload, showActionError, enqueueMutation],
   );
 
   // Rule/settings changes while connected are applied by the backend
@@ -731,17 +799,18 @@ export default function App() {
 
   const handleSelectNode = useCallback(
     async (id: string) => {
+      activeNodeIdRef.current = id;
       setActiveNodeId(id);
       try {
         await enqueueMutation(async () => applyFull(await api.setActiveNode(id)));
         if (settingsRef.current.healthCheckEnabled) void handleRunHealthCheck();
       } catch (e) {
-        showWindowHint(String(e));
+        showActionError(e);
         void reload();
       }
     },
     [
-      activeNodeId,
+      showActionError,
       applyFull,
       busy,
       handleRunHealthCheck,
@@ -971,6 +1040,18 @@ export default function App() {
         {/* Scrollable Content Viewport */}
         <main className="gaming-grid-bg flex-1 overflow-y-auto bg-[#07090D] p-4 sm:p-5">
           <div className="mx-auto max-w-6xl">
+            {actionError && (
+              <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-2.5 text-xs text-[#FCA5A5]">
+                <span className="min-w-0 flex-1 break-words">{actionError}</span>
+                <button
+                  onClick={() => setActionError(null)}
+                  aria-label="Dismiss error"
+                  className="shrink-0 rounded border border-[#7F1D1D] px-2 py-0.5 font-semibold hover:bg-[#3A1212]"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             {(connectError || status.error) && status.status !== 'connected' && (
               <div role="alert" className="mb-4 rounded-xl border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-2.5 text-xs text-[#FCA5A5]">
                 <span className="font-semibold">{t.connectFailed}: </span>
@@ -1037,6 +1118,10 @@ export default function App() {
                 onToggleAppQuick={handleToggleAppQuick}
                 onNavigate={setActiveTab}
                 onOpenImport={() => setGlobalImportOpen(true)}
+                nodes={nodes}
+                onSelectNode={(id: string) => void handleSelectNode(id)}
+                pendingMutations={pendingMutations}
+                onError={showActionError}
               />
             )}
 
