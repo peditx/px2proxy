@@ -51,6 +51,16 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
     },
     body: JSON.stringify(args ?? {}),
   });
+  if (res.status === 401) {
+    // Typed the address by hand instead of scanning the QR (which
+    // carries the token): ask once, remember, retry — instead of a
+    // silently broken UI.
+    const entered = window.prompt('Remote token required / توکن ریموت را وارد کن:');
+    if (entered) {
+      try { sessionStorage.setItem(TOKEN_KEY, entered.trim()); } catch { /* ignore */ }
+      return invoke<T>(cmd, args);
+    }
+  }
   const data = (await res.json().catch(() => ({}))) as {
     result?: T;
     error?: string;
@@ -81,6 +91,8 @@ export interface RemoteStatus {
   tokenRequired: boolean;
   error: string | null;
   firewall: string | null;
+  diagnostics: string[];
+  lastClient: string;
 }
 
 /** Browser download helper for remote exports (no native save dialog). */
@@ -392,6 +404,13 @@ export const api = {
   cacheIcons: (entries: IconCacheEntry[], force: boolean) =>
     invoke<Record<string, string>>('cache_icons', { entries, force }),
 
+  fetchArtwork: (id: string, urls: string[], wikiTitle?: string) =>
+    invoke<string | null>('fetch_artwork', { id, urls, wikiTitle: wikiTitle ?? null }),
+  getCustomArtwork: () => invoke<Record<string,{icon?:string;poster?:string}>>('get_custom_artwork'),
+  setCustomArtwork: (id:string,kind:'icon'|'poster',dataBase64:string|null,url:string|null) =>
+    invoke<string>('set_custom_artwork',{id,kind,dataBase64,url}),
+  resetCustomArtwork: (id:string,kind:'icon'|'poster'|null) =>
+    invoke<void>('reset_custom_artwork',{id,kind}),
   setCatalog: (services: ServiceApp[]) => invoke<void>('set_catalog', { services }),
   getEngineStats: () => invoke<WdStats | null>('get_engine_stats'),
   isAdmin: () => invoke<boolean>('is_admin'),

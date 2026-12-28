@@ -198,7 +198,7 @@ export const FIXED_ICON_KEYS = new Set([
   'flstudio', 'ableton', 'cubase', 'studioone', 'protools', 'reaper', 'bitwig', 'reason', 'cakewalk', 'audacity', 'ilok', 'wavescentral', 'nativeaccess', 'uaconnect', 'arturia', 'splice',
   // Video editing: Adobe/CapCut marks are not in simple-icons, render offline
   'capcut', 'premierepro', 'aftereffects', 'photoshop', 'illustrator', 'creativecloud', 'davinciresolve', 'vegaspro', 'sonycatalyst', 'filmora', 'camtasia', 'obsstudio',
-  'binance','okx','bybit','kucoin','coinbase','kraken','tradingview','bitget','mexc','gateio',
+  'binance','okx','bybit','kucoin','coinbase','kraken','tradingview','bitget','mexc','gateio','metatrader','ctrader',
 ]);
 
 const VIDEO_ICON_KEYS = new Set([
@@ -237,6 +237,8 @@ const MONOGRAM_ICONS: Record<string, { text: string; bg: string; fg: string }> =
   bitget: { text: 'Bg', bg: '#0B1220', fg: '#00F0FF' },
   mexc: { text: 'MX', bg: '#0A1F1A', fg: '#00B897' },
   gateio: { text: 'Gt', bg: '#0A1633', fg: '#6E9BFF' },
+  metatrader: { text: 'MT', bg: '#0E2A12', fg: '#4CAF50' },
+  ctrader: { text: 'cT', bg: '#0A2018', fg: '#00C853' },
 };
 
 const FixedIcon: React.FC<{ logoKey: string; className: string }> = ({ logoKey, className }) => {
@@ -441,6 +443,7 @@ interface ServiceLogoProps {
   steamAppId?: number;
   /** Stable service id used to look up the persisted logo cache. */
   cacheKey?: string;
+  customIcon?: string;
   size?: 'xs' | 'sm' | 'md' | 'lg';
 }
 
@@ -453,6 +456,7 @@ export const ServiceLogo: React.FC<ServiceLogoProps> = ({
   iconSlug,
   steamAppId,
   cacheKey,
+  customIcon,
   size = 'md',
 }) => {
   const { cache } = useIconCache();
@@ -514,7 +518,9 @@ export const ServiceLogo: React.FC<ServiceLogoProps> = ({
       }}
       aria-hidden="true"
     >
-      {fixed ? (
+      {customIcon ? (
+        <img src={customIcon} alt="" className="h-full w-full object-cover" />
+      ) : fixed ? (
         <FixedIcon logoKey={logoKey} className={svgClass} />
       ) : currentUrl ? (
         <img

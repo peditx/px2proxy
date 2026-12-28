@@ -377,6 +377,10 @@ pub struct ServiceApp {
     pub region_blocked: Option<bool>,
     #[serde(default)]
     pub is_custom: Option<bool>,
+    /// Website-only service (no Windows app): domain routing only,
+    /// executables are ignored even if a stale catalog sends some.
+    #[serde(default)]
+    pub website_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -566,12 +570,16 @@ fn default_direct_dns() -> String {
     "1.1.1.1".into()
 }
 
+fn default_remote_enabled() -> bool {
+    true
+}
+
 fn default_remote_port() -> u16 {
     9191
 }
 
 fn default_remote_https() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -614,16 +622,16 @@ pub struct ProxySettings {
     pub run_as_admin: bool,
     pub auto_check_updates: bool,
     pub sanitize_logs: bool,
-    /// LAN Remote web UI. Off by default; token is optional because the
+    /// LAN Remote web UI. On by default; token is optional because the
     /// router/LAN boundary is the user's chosen trust boundary.
-    #[serde(default)]
+    #[serde(default = "default_remote_enabled")]
     pub remote_enabled: bool,
     #[serde(default = "default_remote_port")]
     pub remote_port: u16,
     /// Serve LAN Remote over HTTPS with a locally generated CA (the
     /// phone installs the CA once, then the UI is a secure context and
     /// installable as a PWA). Plain HTTP stays on the same port as the
-    /// CA-download bootstrap / fallback. Absent in old store.json = on.
+    /// CA-download bootstrap / fallback. Absent in old store.json = off (optional, user enables it).
     #[serde(default = "default_remote_https")]
     pub remote_https: bool,
     /// User-chosen fixed Remote address (LAN IP or hostname, e.g.
@@ -796,7 +804,7 @@ impl Default for ProxySettings {
             run_as_admin: true,
             auto_check_updates: true,
             sanitize_logs: true,
-            remote_enabled: false,
+            remote_enabled: default_remote_enabled(),
             remote_port: default_remote_port(),
             remote_https: default_remote_https(),
             remote_host: String::new(),
@@ -806,7 +814,7 @@ impl Default for ProxySettings {
 }
 
 /// Everything persisted to `store.json`.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Store {
     pub nodes: Vec<ProxyNode>,
@@ -825,6 +833,32 @@ pub struct Store {
     /// syncs; pruned when its node is deleted.
     #[serde(default)]
     pub node_socks_ports: HashMap<String, u16>,
+    /// One-time Remote defaults repair (v0.4.3): earlier builds persisted
+    /// remoteEnabled=false + remoteHttps=true as *defaults*, so changing
+    /// the code defaults alone never reached existing users — Remote
+    /// stayed off and its QR pointed at an untrusted HTTPS address.
+    /// Once true, the user's own toggles are never touched again.
+    #[serde(default)]
+    pub remote_defaults_v2_applied: bool,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            subscriptions: Vec::new(),
+            custom_services: Vec::new(),
+            app_rules: HashMap::new(),
+            custom_rules: Vec::new(),
+            settings: ProxySettings::default(),
+            active_node_id: String::new(),
+            favorites: Vec::new(),
+            node_socks_ports: HashMap::new(),
+            // A fresh/reset store already has the new Remote defaults;
+            // only a persisted old store.json (field absent) migrates.
+            remote_defaults_v2_applied: true,
+        }
+    }
 }
 
 impl Store {
@@ -1539,11 +1573,14 @@ mod tests {
         obj.remove("directDns");
         obj.remove("directDnsStrategy");
         obj.remove("remoteHttps");
+        obj.remove("remoteEnabled");
         let back: ProxySettings = serde_json::from_value(v).unwrap();
         assert_eq!(back.direct_dns, "1.1.1.1");
         assert_eq!(back.direct_dns_strategy, DirectDnsStrategy::TcpUdp);
-        assert!(d.remote_https);
-        assert!(back.remote_https);
+        assert!(d.remote_enabled);
+        assert!(!d.remote_https);
+        assert!(!back.remote_https);
+        assert!(back.remote_enabled);
         // Validation rejects nonsense resolvers.
         let mut bad = ProxySettings::default();
         bad.remote_dns = "8.8.8.8".into();

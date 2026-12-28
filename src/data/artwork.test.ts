@@ -8,13 +8,16 @@ test('every game has banner candidates or a designed poster fallback path', () =
     // Steam games get the full CDN chain; non-Steam games get a verified
     // official banner or fall through to PosterFallback (logo+name).
     if (app.steamAppId) assert.ok(bannerCandidates(app).length >= 5, app.id);
+    // Non-Steam games must have the alternate artwork DB (Wikipedia) so
+    // poster/icon never depend on a single official CDN.
+    else assert.ok(app.wikiTitle, app.id);
     assert.ok(app.logoKey && app.brandColor, app.id);
   }
 });
 
 test('financial entries have fixed icons and poster or fallback', () => {
   const fin = DEFAULT_SERVICES.filter((a) => a.category === 'financial');
-  assert.equal(fin.length, 10);
+  assert.equal(fin.length, 13);
   for (const app of fin) assert.ok(app.logoKey, app.id);
   assert.ok(fin.filter((a) => a.bannerUrl).length >= 5);
 });
@@ -24,5 +27,30 @@ test('banner candidates are unique and https', () => {
     const c = bannerCandidates(app);
     assert.equal(new Set(c).size, c.length, app.id);
     for (const u of c) assert.ok(u.startsWith('https://'), u);
+  }
+});
+
+test('financial: exchanges website-only, trading apps have executables', () => {
+  const fin = DEFAULT_SERVICES.filter((a) => a.category === 'financial');
+  const apps = ['tradingview', 'metatrader4', 'metatrader5', 'ctrader'];
+  for (const app of fin) {
+    if (apps.includes(app.id)) {
+      assert.ok(app.executables.length > 0, app.id);
+      assert.ok(!app.websiteOnly, app.id);
+    } else {
+      assert.equal(app.websiteOnly, true, app.id);
+      assert.deepEqual(app.executables, [], app.id);
+      assert.ok(app.domains.length > 0, app.id);
+    }
+  }
+});
+
+test('website-only entries never carry executables; empty-exe entries are marked', () => {
+  for (const app of DEFAULT_SERVICES) {
+    if (app.websiteOnly) {
+      assert.deepEqual(app.executables, [], app.id);
+      assert.ok(app.domains.length > 0, app.id);
+    }
+    if (app.executables.length === 0) assert.equal(app.websiteOnly, true, app.id);
   }
 });

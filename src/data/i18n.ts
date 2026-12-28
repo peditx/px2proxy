@@ -63,6 +63,8 @@ export interface TranslationDict {
     colApp: string;
     colCategory: string;
     colProcess: string;
+    websiteOnly: string;
+    customArt: string; customIcon: string; customPoster: string; uploadImage: string; imageUrl: string; applyUrl: string; resetDefault: string; close: string;
     colTraffic: string;
     colAction: string;
     colUdp: string;
@@ -371,6 +373,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colApp: 'Application',
       colCategory: 'Category',
       colProcess: 'Process / Domain',
+      websiteOnly: 'Website',
+      customArt: 'Custom icon / poster', customIcon: 'Icon', customPoster: 'Poster', uploadImage: 'Upload image', imageUrl: 'https image URL', applyUrl: 'Apply URL', resetDefault: 'Reset to default', close: 'Close',
       colTraffic: 'Traffic',
       colAction: 'Route',
       colUdp: 'UDP',
@@ -677,6 +681,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colApp: 'برنامه',
       colCategory: 'دسته',
       colProcess: 'فایل / دامنه',
+      websiteOnly: 'وب‌سایت',
+      customArt: 'آیکون / پوستر سفارشی', customIcon: 'آیکون', customPoster: 'پوستر', uploadImage: 'آپلود تصویر', imageUrl: 'آدرس https تصویر', applyUrl: 'اعمال آدرس', resetDefault: 'بازنشانی به پیش‌فرض', close: 'بستن',
       colTraffic: 'حجم',
       colAction: 'مسیر',
       colUdp: 'UDP',
@@ -983,6 +989,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colApp: 'Приложение',
       colCategory: 'Категория',
       colProcess: 'Процесс / Домен',
+      websiteOnly: 'Веб-сайт',
+      customArt: 'Своя иконка / постер', customIcon: 'Иконка', customPoster: 'Постер', uploadImage: 'Загрузить изображение', imageUrl: 'URL изображения https', applyUrl: 'Применить URL', resetDefault: 'Сбросить', close: 'Закрыть',
       colTraffic: 'Трафик',
       colAction: 'Маршрут',
       colUdp: 'UDP',
@@ -1289,6 +1297,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       colApp: '应用',
       colCategory: '分类',
       colProcess: '进程 / 域名',
+      websiteOnly: '网站',
+      customArt: '自定义图标/海报', customIcon: '图标', customPoster: '海报', uploadImage: '上传图片', imageUrl: 'https 图片地址', applyUrl: '应用地址', resetDefault: '恢复默认', close: '关闭',
       colTraffic: '流量',
       colAction: '路由',
       colUdp: 'UDP',

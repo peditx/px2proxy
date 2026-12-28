@@ -4154,6 +4154,116 @@ pub async fn cache_icons(
     Ok(out)
 }
 
+
+/// Artwork retry: the webview <img> load already tried one path (direct, or
+/// via the Windows system proxy when that is on). When every candidate
+/// failed there, fetch once more from the backend on BOTH paths — direct
+/// (no_proxy) first, then through the mixed proxy / active node — so a CDN
+/// blocked on one path still resolves on the other, and vice versa.
+/// Success is cached on disk (banners/<id>.img) and returned as a data URL;
+/// exactly one backend pass per call, no retry loop.
+#[tauri::command]
+pub async fn fetch_artwork(
+    state: State<'_, AppState>,
+    id: String,
+    urls: Vec<String>,
+    wiki_title: Option<String>,
+) -> Result<Option<String>, String> {
+    let dir = state.data_dir.join("banners");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let cache_path = dir.join(format!("{}.img", safe_icon_key(&id)));
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Some(u) = image_data_url(&bytes) { return Ok(Some(u)); }
+    }
+    let mut candidates: Vec<String> = urls.into_iter()
+        .filter(|u| u.starts_with("https://")).collect();
+    candidates.dedup();
+    let local_port = state.store.read().await.settings.local_port;
+    let connected = state.status.read().await.status == ConnStatus::Connected;
+    let mut clients = vec![reqwest::Client::builder().no_proxy()
+        .user_agent("px2proxy").timeout(std::time::Duration::from_secs(15))
+        .build().map_err(err)?];
+    if connected {
+        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{local_port}")) {
+            if let Ok(c) = reqwest::Client::builder().proxy(proxy)
+                .user_agent("px2proxy").timeout(std::time::Duration::from_secs(15)).build() {
+                clients.push(c);
+            }
+        }
+    }
+    for client in &clients {
+        let mut urls_try = candidates.clone();
+        // Alternate DB lookup on the same path when no direct candidate.
+        if let Some(title) = &wiki_title {
+            let api = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{}",
+                title.replace(' ', "%20"));
+            if let Ok(resp) = client.get(&api).header("accept", "application/json").send().await {
+                if let Ok(j) = resp.json::<serde_json::Value>().await {
+                    for k in ["originalimage", "thumbnail"] {
+                        if let Some(u) = j[k]["source"].as_str() { urls_try.push(u.to_string()); }
+                    }
+                }
+            }
+        }
+        for url in &urls_try {
+            if !url.starts_with("https://") { continue; }
+            let Ok(resp) = client.get(url.as_str()).send().await else { continue };
+            if !resp.status().is_success() { continue; }
+            if resp.content_length().map(|n| n > 4 * 1024 * 1024).unwrap_or(false) { continue; }
+            let Ok(bytes) = resp.bytes().await else { continue };
+            if bytes.len() > 4 * 1024 * 1024 { continue; }
+            if let Some(data_url) = image_data_url(&bytes) {
+                let _ = std::fs::write(&cache_path, &bytes[..]);
+                return Ok(Some(data_url));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// --- User custom icon/poster per app (stored in app data, Remote-safe) ---
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[serde(rename_all="camelCase")]
+pub struct CustomArtwork { #[serde(skip_serializing_if="Option::is_none")] pub icon: Option<String>, #[serde(skip_serializing_if="Option::is_none")] pub poster: Option<String> }
+fn custom_art_path(state:&State<'_,AppState>,id:&str,kind:&str)->Result<std::path::PathBuf,String>{
+ if kind!="icon"&&kind!="poster"{return Err("kind must be icon or poster".into())}
+ let dir=state.data_dir.join("custom-art"); std::fs::create_dir_all(&dir).map_err(err)?;
+ Ok(dir.join(format!("{}-{}.img",safe_icon_key(id),kind)))}
+#[tauri::command]
+pub async fn get_custom_artwork(state:State<'_,AppState>)->Result<std::collections::HashMap<String,CustomArtwork>,String>{
+ let dir=state.data_dir.join("custom-art"); let mut out:std::collections::HashMap<String,CustomArtwork>=Default::default();
+ if let Ok(rd)=std::fs::read_dir(&dir){for e in rd.flatten(){let name=e.file_name().to_string_lossy().to_string();
+  for kind in ["icon","poster"]{if let Some(id)=name.strip_suffix(&format!("-{kind}.img")){
+   if let Ok(b)=std::fs::read(e.path()){if let Some(u)=image_data_url(&b){let en=out.entry(id.to_string()).or_default();
+    if kind=="icon"{en.icon=Some(u)}else{en.poster=Some(u)}}}}}}}
+ Ok(out)}
+#[tauri::command]
+pub async fn set_custom_artwork(state:State<'_,AppState>,id:String,kind:String,data_base64:Option<String>,url:Option<String>)->Result<String,String>{
+ let bytes:Vec<u8>=if let Some(b64)=data_base64.filter(|v|!v.trim().is_empty()){
+   use base64::Engine; base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e|format!("invalid image data: {e}"))?
+ } else if let Some(u)=url.filter(|v|!v.trim().is_empty()){
+   let u=u.trim().to_string(); if !u.starts_with("https://"){return Err("image URL must start with https://".into())}
+   let local_port=state.store.read().await.settings.local_port;
+   let connected=state.status.read().await.status==ConnStatus::Connected;
+   let mut clients=vec![reqwest::Client::builder().no_proxy().user_agent("px2proxy").timeout(std::time::Duration::from_secs(20)).build().map_err(err)?];
+   if connected{if let Ok(px)=reqwest::Proxy::all(format!("http://127.0.0.1:{local_port}")){
+     if let Ok(c)=reqwest::Client::builder().proxy(px).user_agent("px2proxy").timeout(std::time::Duration::from_secs(20)).build(){clients.push(c)}}}
+   let mut got=None; let mut last=String::new();
+   for c in &clients{match c.get(&u).send().await{Ok(r) if r.status().is_success()=>{
+      match r.bytes().await{Ok(b)=>{got=Some(b.to_vec());break}Err(e)=>last=e.to_string()}}
+     Ok(r)=>last=format!("HTTP {}",r.status()),Err(e)=>last=e.to_string()}}
+   got.ok_or_else(||format!("could not download image (direct and via proxy): {last}"))?
+ } else {return Err("choose an image file or paste an https image URL".into())};
+ if bytes.len()>8*1024*1024{return Err("image is larger than 8 MB".into())}
+ let data_url=image_data_url(&bytes).ok_or("file is not a supported image (png/jpg/webp/gif/svg/ico)")?;
+ std::fs::write(custom_art_path(&state,&id,&kind)?,&bytes).map_err(err)?;
+ Ok(data_url)}
+#[tauri::command]
+pub async fn reset_custom_artwork(state:State<'_,AppState>,id:String,kind:Option<String>)->Result<(),String>{
+ let kinds:Vec<&str>=match kind.as_deref(){Some("icon")=>vec!["icon"],Some("poster")=>vec!["poster"],_=>vec!["icon","poster"]};
+ for k in kinds{let _=std::fs::remove_file(custom_art_path(&state,&id,k)?);}
+ Ok(())}
+
 // ---------------------------------------------------------------------------
 // Diagnostics — per-node probes, DNS-path check, redacted support bundle
 // (implementation in crate::diagnostics; appended here so the command

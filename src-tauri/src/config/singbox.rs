@@ -1152,6 +1152,10 @@ fn proto_outbound(
 /// entries are dropped (logged once here) instead of emitting a
 /// `process_name` sing-box can never match.
 fn valid_executables(svc: &ServiceApp, log: bool) -> Vec<String> {
+    // Website-only services route by domain only; ignore any stale exe.
+    if svc.website_only == Some(true) {
+        return Vec::new();
+    }
     let mut seen = std::collections::HashSet::new();
     let mut exes = Vec::new();
     for exe in &svc.executables {
@@ -3043,6 +3047,7 @@ mod tests {
             default_routing_mode: None,
             region_blocked: None,
             is_custom: None,
+            website_only: None,
         }
     }
 

@@ -55,6 +55,18 @@ impl StoreFile {
             store.settings.remote_port = 9191;
             changed = true;
         }
+        // v0.4.3 Remote defaults repair: builds up to v0.4.2 shipped
+        // Remote OFF and HTTPS ON as defaults and persisted both into
+        // store.json on the first settings save, so the new defaults
+        // (Remote on, HTTPS optional/off) never applied to existing
+        // users and Remote simply did not connect. Apply the new
+        // defaults exactly once; after that the user's toggles win.
+        if !store.remote_defaults_v2_applied {
+            store.settings.remote_enabled = true;
+            store.settings.remote_https = false;
+            store.remote_defaults_v2_applied = true;
+            changed = true;
+        }
         let n0 = store.nodes.len();
         // v0.3.0 shipped preset nodes/subscriptions pointing at
         // `px2proxy.net` — a domain that never resolved. Connecting to them

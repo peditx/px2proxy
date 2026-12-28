@@ -3,7 +3,7 @@
 //! backend command functions the desktop webview calls. No second state,
 //! no second implementation.
 //!
-//! HTTPS (default on): a locally generated CA + server certificate
+//! HTTPS (optional, default off): a locally generated CA + server certificate
 //! (persisted under `<data_dir>/remote-tls/`) make the Remote UI a
 //! secure context on the phone — required for PWA install — once the
 //! user installs the CA on the device. One port serves both protocols:
@@ -63,6 +63,11 @@ pub struct RemoteStatus {
     pub token_required: bool,
     pub error: Option<String>,
     pub firewall: Option<String>,
+    /// Human-readable reachability diagnostics (bind, self-test,
+    /// chosen-host ranking, last client seen) for the Remote tab.
+    pub diagnostics: Vec<String>,
+    /// Last LAN client that reached the server ("" = none yet).
+    pub last_client: String,
 }
 
 struct Runtime {
@@ -116,13 +121,17 @@ fn blank_status() -> RemoteStatus {
         chosen_host: String::new(),
         chosen_url: String::new(),
         chosen_available: true,
-        https: true,
+        https: false,
         ca_url: String::new(),
         token_required: false,
         error: None,
         firewall: None,
+        diagnostics: Vec::new(),
+        last_client: String::new(),
     }
 }
+
+static LAST_CLIENT: Mutex<String> = Mutex::new(String::new());
 
 #[tauri::command]
 pub fn get_remote_status() -> RemoteStatus {
@@ -165,7 +174,51 @@ pub fn status() -> RemoteStatus {
     } else {
         String::new()
     };
+    st.last_client = LAST_CLIENT.lock().unwrap().clone();
+    if st.running {
+        let stored = std::mem::take(&mut st.diagnostics);
+        st.diagnostics = stored.into_iter().chain(build_diagnostics(&st)).collect();
+    }
     st
+}
+
+fn build_diagnostics(st: &RemoteStatus) -> Vec<String> {
+    let mut out = vec![format!(
+        "listening on 0.0.0.0:{} ({})",
+        st.port,
+        if st.https { "HTTPS + HTTP fallback" } else { "HTTP" }
+    )];
+    if let Some(fw) = &st.firewall {
+        out.push(fw.clone());
+    }
+    if !st.chosen_host.is_empty() && !st.chosen_available {
+        out.push(format!(
+            "chosen address {} is not detected on this PC right now",
+            st.chosen_host
+        ));
+    } else if let Some(first) = st.hosts.first() {
+        if !st.chosen_host.is_empty() && &st.chosen_host != first {
+            out.push(format!(
+                "chosen address {} is not the top-ranked LAN address ({first}); if the phone cannot connect, pick {first}",
+                st.chosen_host
+            ));
+        }
+    }
+    if st.https {
+        out.push(
+            "HTTPS is on: phones without the CA installed get a certificate warning; plain HTTP on the same port still works as fallback"
+                .to_string(),
+        );
+    }
+    if st.token_required {
+        out.push("token is set: open the QR link (it carries the token) or enter it when asked".to_string());
+    }
+    if st.last_client.is_empty() {
+        out.push("no phone/client has reached the server yet".to_string());
+    } else {
+        out.push(format!("last client seen: {}", st.last_client));
+    }
+    out
 }
 
 /// Candidate fixed addresses: private LAN IPs first (most reliable), then
@@ -177,7 +230,8 @@ pub fn candidate_hosts() -> Vec<String> {
         hosts.push(format!("{name}.local"));
         hosts.push(name);
     }
-    hosts.dedup();
+    let mut seen = std::collections::HashSet::new();
+    hosts.retain(|h| seen.insert(h.clone()));
     hosts
 }
 
@@ -235,6 +289,26 @@ pub fn sync(
 }
 
 async fn sync_inner(app: tauri::AppHandle) {
+    // Preselect the first detected LAN address as the fixed default the
+    // first time Remote is seen (fresh install / never chosen). Once
+    // persisted it never changes automatically; the user can pick
+    // another address in the Remote tab at any time.
+    {
+        let state = app.state::<AppState>();
+        let mut preselected = false;
+        {
+            let mut store = state.store.write().await;
+            if store.settings.remote_host.trim().is_empty() {
+                if let Some(first) = candidate_hosts().into_iter().next() {
+                    store.settings.remote_host = first;
+                    preselected = true;
+                }
+            }
+        }
+        if preselected {
+            let _ = state.save_store().await;
+        }
+    }
     let (settings, data_dir) = {
         let state = app.state::<AppState>();
         let store = state.store.read().await;
@@ -297,11 +371,22 @@ async fn sync_inner(app: tauri::AppHandle) {
             rt.status.running = false;
         }
     }
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", settings.remote_port)).await {
+    // Retry briefly: on restart/upgrade the previous instance (or its
+    // listener in TIME_WAIT) can hold the port for a moment, and a
+    // single failed bind used to leave Remote dead until toggled.
+    let mut bind_result = tokio::net::TcpListener::bind(("0.0.0.0", settings.remote_port)).await;
+    for _ in 0..10 {
+        if bind_result.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        bind_result = tokio::net::TcpListener::bind(("0.0.0.0", settings.remote_port)).await;
+    }
+    let listener = match bind_result {
         Ok(l) => l,
         Err(e) => {
             let msg = format!(
-                "remote: cannot listen on port {}: {e}",
+                "remote: cannot listen on port {}: {e}. Another program (or an old px2proxy) may hold it — close it or change the Remote port.",
                 settings.remote_port
             );
             logs::record(LogLevel::Error, "remote", msg.clone());
@@ -393,7 +478,8 @@ async fn sync_inner(app: tauri::AppHandle) {
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
+                    *LAST_CLIENT.lock().unwrap() = peer.to_string();
                     let app = app2.clone();
                     let acceptor = acceptor.clone();
                     let ca_pem = ca_pem.clone();
@@ -408,6 +494,22 @@ async fn sync_inner(app: tauri::AppHandle) {
             }
         }
     });
+    // Loopback self-test: prove the listener actually answers HTTP
+    // before reporting "running" (a bound-but-dead server looked
+    // identical to a working one in the UI).
+    let self_test = self_test(port).await;
+    match &self_test {
+        Ok(()) => logs::record(
+            LogLevel::Info,
+            "remote",
+            format!("remote self-test OK on 127.0.0.1:{port}"),
+        ),
+        Err(e) => logs::record(
+            LogLevel::Error,
+            "remote",
+            format!("remote self-test FAILED on 127.0.0.1:{port}: {e}"),
+        ),
+    }
     set_status(
         RemoteStatus {
             enabled: true,
@@ -417,13 +519,44 @@ async fn sync_inner(app: tauri::AppHandle) {
             chosen_host: settings.remote_host.trim().to_string(),
             https,
             token_required: !settings.remote_token.is_empty(),
-            error: None,
+            error: self_test.as_ref().err().cloned(),
             firewall,
+            diagnostics: match &self_test {
+                Ok(()) => vec![format!("self-test OK: http://127.0.0.1:{port}/ answers")],
+                Err(e) => vec![format!("self-test FAILED: {e}")],
+            },
             ..blank_status()
         },
         Some(task),
         fingerprint,
     );
+}
+
+/// Plain-HTTP GET / against our own listener (works in both modes:
+/// HTTP is always served on the port as fallback/bootstrap).
+async fn self_test(port: u16) -> Result<(), String> {
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| "connect timed out".to_string())?
+    .map_err(|e| format!("connect: {e}"))?;
+    stream
+        .write_all(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .map_err(|_| "read timed out".to_string())?
+        .map_err(|e| format!("read: {e}"))?;
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    if head.starts_with("HTTP/1.1 200") {
+        Ok(())
+    } else {
+        Err(format!("unexpected response: {}", head.lines().next().unwrap_or("")))
+    }
 }
 
 /// Windows: allow inbound TCP on the chosen port, Private profile,
@@ -459,7 +592,11 @@ async fn ensure_firewall_rule(port: u16) -> Option<String> {
                 "action=allow".into(),
                 "protocol=TCP".into(),
                 format!("localport={port}"),
-                "profile=private".into(),
+                // NOT private-only: many home PCs sit on a Public
+                // network profile, and a private-only rule then never
+                // applies — the phone simply cannot connect. The
+                // localsubnet restriction keeps it LAN-only either way.
+                "profile=any".into(),
                 "remoteip=localsubnet".into(),
                 format!("program={exe}"),
                 "enable=yes".into(),
@@ -468,7 +605,7 @@ async fn ensure_firewall_rule(port: u16) -> Option<String> {
         .await;
         match result {
             Ok(Ok(out)) if out.status.success() => Some(format!(
-                "Windows Firewall: private/local-subnet rule for TCP {port}"
+                "Windows Firewall: allow TCP {port} from local subnet (any network profile)"
             )),
             Ok(Ok(out)) => Some(format!(
                 "Windows Firewall rule failed: {}",
@@ -485,13 +622,70 @@ async fn ensure_firewall_rule(port: u16) -> Option<String> {
     }
 }
 
-/// Private IPv4 addresses of this machine, best-effort per platform.
+/// One network adapter from `ipconfig`: name, IPv4, has-default-gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LanAdapter {
+    name: String,
+    ip: Ipv4Addr,
+    has_gateway: bool,
+}
+
+/// Virtual/TUN/VPN adapters whose address a phone on the real LAN can
+/// never reach. Preselecting one of these as the fixed Remote address
+/// (the old numeric sort happily put 172.19.x TUN / 192.168.56.x
+/// VirtualBox first) made Remote unreachable while looking "running".
+fn is_virtual_adapter(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "virtual", "vmware", "virtualbox", "hyper-v", "vethernet",
+        "tailscale", "wintun", "wireguard", "zerotier", "hamachi",
+        "docker", "wsl", "loopback", "bluetooth", "tap-", "tun",
+        "vpn", "sing-box", "clash", "meta tunnel",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
+
+/// Rank: real adapter with a default gateway first, then gateway,
+/// then real, virtual last; inside a tier prefer 192.168, 10, 172.
+fn adapter_rank(a: &LanAdapter) -> (u8, u8) {
+    let tier = match (a.has_gateway, is_virtual_adapter(&a.name)) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, false) => 2,
+        (false, true) => 3,
+    };
+    let octets = a.ip.octets();
+    let range = match octets[0] {
+        192 => 0,
+        10 => 1,
+        _ => 2,
+    };
+    (tier, range)
+}
+
+fn rank_adapters(mut adapters: Vec<LanAdapter>) -> Vec<Ipv4Addr> {
+    adapters.retain(|a| a.ip.is_private());
+    adapters.sort_by_key(adapter_rank);
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for a in adapters {
+        if !out.contains(&a.ip) {
+            out.push(a.ip);
+        }
+    }
+    out
+}
+
+/// Private IPv4 addresses of this machine, best (phone-reachable)
+/// first. Best-effort per platform.
 pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
     let mut out: Vec<Ipv4Addr> = Vec::new();
     #[cfg(windows)]
     {
         if let Ok(outp) = crate::proc::std_command("ipconfig").output() {
-            out.extend(parse_ipconfig(&String::from_utf8_lossy(&outp.stdout)));
+            out = rank_adapters(parse_ipconfig_adapters(
+                &String::from_utf8_lossy(&outp.stdout),
+            ));
         }
     }
     #[cfg(not(windows))]
@@ -502,6 +696,11 @@ pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
                     out.push(ip);
                 }
             }
+            out = rank_adapters(
+                out.into_iter()
+                    .map(|ip| LanAdapter { name: String::new(), ip, has_gateway: false })
+                    .collect(),
+            );
         }
     }
     if out.is_empty() {
@@ -510,30 +709,57 @@ pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
             if sock.connect("8.8.8.8:80").is_ok() {
                 if let Ok(addr) = sock.local_addr() {
                     if let std::net::IpAddr::V4(ip) = addr.ip() {
-                        out.push(ip);
+                        if ip.is_private() {
+                            out.push(ip);
+                        }
                     }
                 }
             }
         }
     }
-    out.retain(|ip| ip.is_private());
-    out.sort();
-    out.dedup();
     out
 }
 
-fn parse_ipconfig(text: &str) -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
+/// Parse `ipconfig` sections: adapter header line (no leading space,
+/// ends with ':'), then indented IPv4 / Default Gateway lines.
+fn parse_ipconfig_adapters(text: &str) -> Vec<LanAdapter> {
+    let mut adapters: Vec<LanAdapter> = Vec::new();
+    let mut current_name = String::new();
     for line in text.lines() {
+        let trimmed = line.trim();
+        if !line.starts_with([' ', '\t']) && trimmed.ends_with(':') && !trimmed.is_empty() {
+            current_name = trimmed.trim_end_matches(':').to_string();
+            continue;
+        }
         if line.contains("IPv4") {
             if let Some((_, rest)) = line.rsplit_once(':') {
                 if let Ok(ip) = rest.trim().parse::<Ipv4Addr>() {
-                    out.push(ip);
+                    adapters.push(LanAdapter {
+                        name: current_name.clone(),
+                        ip,
+                        has_gateway: false,
+                    });
+                }
+            }
+        } else if line.contains("Default Gateway") {
+            if let Some((_, rest)) = line.rsplit_once(':') {
+                if rest.trim().parse::<Ipv4Addr>().is_ok() {
+                    if let Some(last) = adapters
+                        .iter_mut()
+                        .rev()
+                        .find(|a| a.name == current_name)
+                    {
+                        last.has_gateway = true;
+                    }
                 }
             }
         }
     }
-    out
+    adapters
+}
+
+fn parse_ipconfig(text: &str) -> Vec<Ipv4Addr> {
+    parse_ipconfig_adapters(text).into_iter().map(|a| a.ip).collect()
 }
 
 fn lan_urls(port: u16, https: bool) -> Vec<String> {
@@ -1294,6 +1520,12 @@ async fn dispatch(
         "cache_icons" => to_value(
             commands::cache_icons(state, arg(args, "entries")?, arg(args, "force")?).await?,
         ),
+        "fetch_artwork" => to_value(
+            commands::fetch_artwork(state, arg(args, "id")?, arg(args, "urls")?, arg(args, "wikiTitle")?).await?,
+        ),
+        "get_custom_artwork" => to_value(commands::get_custom_artwork(state).await?),
+        "set_custom_artwork" => to_value(commands::set_custom_artwork(state, arg(args,"id")?, arg(args,"kind")?, arg(args,"dataBase64")?, arg(args,"url")?).await?),
+        "reset_custom_artwork" => { commands::reset_custom_artwork(state, arg(args,"id")?, arg(args,"kind")?).await?; Ok(serde_json::Value::Null) }
         "set_catalog" => {
             commands::set_catalog(state, arg(args, "services")?).await?;
             Ok(serde_json::Value::Null)
@@ -1322,6 +1554,14 @@ mod tests {
             parse_ipconfig(text),
             vec![Ipv4Addr::new(192, 168, 1, 50), Ipv4Addr::new(10, 1, 1, 142)]
         );
+    }
+
+    #[test]
+    fn lan_ranking_prefers_gateway_adapter_over_virtual() {
+        let text = "Ethernet adapter vEthernet (WSL):\r\n   IPv4 Address. . . . . . . . . . . : 172.19.0.1\r\n   Default Gateway . . . . . . . . . :\r\nWireless LAN adapter Wi-Fi:\r\n   IPv4 Address. . . . . . . . . . . : 192.168.1.50\r\n   Default Gateway . . . . . . . . . : 192.168.1.1\r\nEthernet adapter VirtualBox Host-Only Network:\r\n   IPv4 Address. . . . . . . . . . . : 192.168.56.1\r\n   Default Gateway . . . . . . . . . :\r\n";
+        let ranked = rank_adapters(parse_ipconfig_adapters(text));
+        assert_eq!(ranked[0], Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(ranked[ranked.len() - 1], Ipv4Addr::new(172, 19, 0, 1));
     }
 
     #[test]

@@ -66,9 +66,16 @@ export interface ServiceApp {
   iconSlug?: string;
   /** Wide artwork/banner URL for the big-card view (falls back to icon). */
   bannerUrl?: string;
+  /** Alternate artwork database (Wikipedia/Wikimedia) page title, used
+   *  for poster+icon when the game is not on Steam / official CDN fails.
+   *  SteamGridDB/IGDB need API keys, so Wikipedia is the keyless DB. */
+  wikiTitle?: string;
   /** Game genre key for the genre chips (games only). */
   genre?: GameGenre;
   udpRecommended?: boolean;
+  /** Website-only service (no Windows app): routed by domains, never by
+   *  process. executables must be empty. */
+  websiteOnly?: boolean;
   defaultRoutingMode?: AppRoutingMode;
   regionBlocked?: boolean;
   isCustom?: boolean;

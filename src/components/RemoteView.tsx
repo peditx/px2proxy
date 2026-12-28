@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, Download, ExternalLink, RefreshCw, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
 import { api, isRemote, type RemoteStatus } from '../api';
@@ -25,7 +25,7 @@ const STR = {
     clear: 'Clear',
     addresses: 'Fixed address',
     addressHint:
-      'Pick one address: it stays fixed forever (saved), even if the detected list changes. 9191 is only the default port — change it above any time.',
+      'The first detected LAN address is preselected by default and saved as the fixed address; pick another any time and it then stays fixed, even if the detected list changes. 9191 is only the default port — change it above any time.',
     customHost: 'Custom IP / hostname',
     unavailable:
       'Your chosen address is not detected right now. It is kept as-is (never switched automatically) — check the cable/Wi-Fi or pick another.',
@@ -38,10 +38,10 @@ const STR = {
     scan: 'Scan with your phone',
     desktopOnly:
       'You are viewing this remotely. File dialogs and Restart as Admin stay on the desktop app; everything else works here.',
-    lanNote: 'LAN only by design: the firewall rule is Private-profile, local-subnet. Do not port-forward this.',
+    lanNote: 'LAN only by design: the firewall rule allows the local subnet on any network profile (Private/Public). Do not port-forward this.',
     https: 'HTTPS (local certificate)',
     httpsHint:
-      'Recommended: the phone treats the Remote UI as a secure context (installable as an app) and traffic is encrypted. Install the CA below on the phone once; plain HTTP stays on the same port for that download and as a fallback.',
+      'Optional and off by default. Turn it on only if you want installable PWA/encryption: the phone treats the Remote UI as a secure context (installable as an app) and traffic is encrypted. Install the CA below on the phone once; plain HTTP stays on the same port for that download and as a fallback.',
     httpsOnTitle: 'HTTPS on — what you get',
     httpsOnBody:
       'Android/Chrome can install Remote as an app (PWA: home-screen icon, full-screen, no browser bars) — browsers only allow that over HTTPS. Traffic between phone and PC is encrypted. Cost: a one-time CA install on each phone (steps below); without it the browser shows a certificate warning.',
@@ -56,6 +56,8 @@ const STR = {
     androidSteps:
       'Settings → Security & privacy → More security settings → Encryption & credentials → Install a certificate → CA certificate → choose px2proxy-ca.crt (menu names vary by brand).',
     iosTitle: 'iPhone / iPad',
+    diag: 'Connection diagnostics',
+    httpFallback: 'Plain-HTTP fallback (works without CA install):',
     iosSteps:
       'Open the link in Safari and download the profile → Settings → Profile Downloaded → Install. Then Settings → General → About → Certificate Trust Settings → enable full trust for “px2proxy Remote CA”.',
   },
@@ -74,7 +76,7 @@ const STR = {
     clear: 'پاک‌کردن',
     addresses: 'آدرس ثابت',
     addressHint:
-      'یک آدرس انتخاب کن: برای همیشه ثابت و ذخیره‌شده می‌ماند، حتی اگر لیست شناسایی‌شده عوض شود. 9191 فقط پورت پیش‌فرض است و هر وقت خواستی از بالا عوضش کن.',
+      'اولین آدرس شناسایی‌شده‌ی شبکه‌ی داخلی به‌صورت پیش‌فرض انتخاب و به‌عنوان آدرس ثابت ذخیره می‌شود؛ هر وقت خواستی آدرس دیگری انتخاب کن و از آن به بعد ثابت می‌ماند، حتی اگر لیست شناسایی‌شده عوض شود. 9191 فقط پورت پیش‌فرض است و هر وقت خواستی از بالا عوضش کن.',
     customHost: 'IP / هاست‌نیم دلخواه',
     unavailable:
       'آدرس انتخابی‌ات الان شناسایی نمی‌شود. همان‌طور نگه داشته شده و خودکار عوض نمی‌شود؛ کابل/Wi-Fi را چک کن یا آدرس دیگری انتخاب کن.',
@@ -87,10 +89,10 @@ const STR = {
     scan: 'با گوشی اسکن کن',
     desktopOnly:
       'داری ریموت می‌بینی. انتخاب فایل و اجرای ادمین روی اپ دسکتاپ می‌ماند؛ بقیه همین‌جا کار می‌کند.',
-    lanNote: 'فقط شبکه‌ی داخلی: قانون فایروال Private و محدود به ساب‌نت محلی است. پورت‌فوروارد نکن.',
+    lanNote: 'فقط شبکه‌ی داخلی: قانون فایروال ساب‌نت محلی را روی هر پروفایل شبکه (Private/Public) اجازه می‌دهد. پورت‌فوروارد نکن.',
     https: 'HTTPS (گواهی محلی)',
     httpsHint:
-      'پیشنهاد می‌شود: گوشی رابط ریموت را امن حساب می‌کند (قابل نصب مثل اپ) و ترافیک رمزنگاری می‌شود. CA زیر را یک‌بار روی گوشی نصب کن؛ HTTP ساده روی همان پورت برای دانلود CA و به‌عنوان جایگزین می‌ماند.',
+      'اختیاری و به‌صورت پیش‌فرض خاموش است. فقط اگر نصب مثل اپ و رمزنگاری می‌خواهی روشنش کن: گوشی رابط ریموت را امن حساب می‌کند (قابل نصب مثل اپ) و ترافیک رمزنگاری می‌شود. CA زیر را یک‌بار روی گوشی نصب کن؛ HTTP ساده روی همان پورت برای دانلود CA و به‌عنوان جایگزین می‌ماند.',
     httpsOnTitle: 'HTTPS روشن — چه چیزی می‌گیری',
     httpsOnBody:
       'اندروید/کروم می‌تواند ریموت را مثل اپ نصب کند (PWA: آیکون روی صفحه‌ی اصلی، تمام‌صفحه، بدون نوار مرورگر)؛ مرورگرها این را فقط روی HTTPS اجازه می‌دهند. ترافیک بین گوشی و کامپیوتر هم رمزنگاری می‌شود. هزینه‌اش: نصب یک‌باره‌ی CA روی هر گوشی (قدم‌های پایین)؛ بدون آن مرورگر هشدار گواهی نشان می‌دهد.',
@@ -105,6 +107,8 @@ const STR = {
     androidSteps:
       'Settings ← Security & privacy ← More security settings ← Encryption & credentials ← Install a certificate ← CA certificate ← فایل px2proxy-ca.crt را انتخاب کن (اسم منوها بسته به برند فرق می‌کند).',
     iosTitle: 'آیفون / آیپد',
+    diag: 'تشخیص اتصال',
+    httpFallback: 'جایگزین HTTP ساده (بدون نصب CA کار می‌کند):',
     iosSteps:
       'لینک را در Safari باز کن و پروفایل را دانلود کن ← Settings ← Profile Downloaded ← Install. بعد Settings ← General ← About ← Certificate Trust Settings ← اعتماد کامل به «px2proxy Remote CA» را فعال کن.',
   },
@@ -142,8 +146,8 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
   const hosts = status?.hosts ?? [];
   const chosenHost = settings.remoteHost || status?.chosenHost || '';
   const effectiveHost = chosenHost || hosts[0] || '';
-  // Older persisted settings may lack remoteHttps; backend default is on.
-  const https = settings.remoteHttps ?? true;
+  // Older persisted settings may lack remoteHttps; default is off.
+  const https = settings.remoteHttps ?? false;
   const scheme = https ? 'https' : 'http';
   // Backend chosenUrl already follows the setting; rewrite the scheme
   // locally so QR/links flip instantly when the toggle changes, before
@@ -167,6 +171,16 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
     : '';
   const hostOptions =
     chosenHost && !hosts.includes(chosenHost) ? [chosenHost, ...hosts] : hosts;
+
+  // If no address was preselected at startup (network came up later),
+  // persist the first detected LAN address as the fixed default once.
+  const preselectTried = useRef(false);
+  useEffect(() => {
+    if (!settings.remoteHost && hosts.length > 0 && !preselectTried.current) {
+      preselectTried.current = true;
+      onUpdateSettings({ remoteHost: hosts[0] });
+    }
+  }, [settings.remoteHost, hosts, onUpdateSettings]);
 
   useEffect(() => {
     if (!shareUrl) {
@@ -368,6 +382,16 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
         {status?.firewall && (
           <p className="mt-3 font-mono text-[11px] text-[#6C7787]">{status.firewall}</p>
         )}
+        {status && status.diagnostics.length > 0 && (
+          <div className="mt-3 rounded-lg border border-[#232B36] bg-[#0B0D10] p-3">
+            <div className="text-[11px] font-semibold text-[#9BA6B6]">{t.diag}</div>
+            <ul dir="ltr" className="mt-1 space-y-0.5 text-left font-mono text-[11px] leading-5 text-[#6C7787]">
+              {status.diagnostics.map((d) => (
+                <li key={d}>{d}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         <p className="mt-2 text-[11px] text-[#6C7787]">{t.lanNote}</p>
         {isRemote && <p className="mt-1 text-[11px] text-[#FCD34D]">{t.desktopOnly}</p>}
       </section>
@@ -465,6 +489,20 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
             )}
             {!settings.remoteEnabled && primaryUrl && (
               <p className="mt-2 text-[11px] text-[#6C7787]">{t.previewOff}</p>
+            )}
+            {https && effectiveHost && (
+              <p className="mt-2 text-[11px] text-[#6C7787]">
+                {t.httpFallback}{' '}
+                <a
+                  dir="ltr"
+                  className="font-mono font-semibold text-[#A3E635] hover:underline"
+                  href={`http://${effectiveHost}:${settings.remotePort}/`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {`http://${effectiveHost}:${settings.remotePort}/`}
+                </a>
+              </p>
             )}
           </div>
           {qr ? (

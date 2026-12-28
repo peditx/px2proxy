@@ -40,7 +40,10 @@ pub fn run() {
         builder
     } else {
         builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            // Second launch: never a second process/tray/cores — restore
+            // and focus the existing window (incl. minimized / tray-hidden).
             if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
             }
@@ -147,6 +150,10 @@ pub fn run() {
             commands::open_external_url,
             commands::load_icon_cache,
             commands::cache_icons,
+            commands::fetch_artwork,
+            commands::get_custom_artwork,
+            commands::set_custom_artwork,
+            commands::reset_custom_artwork,
             commands::set_catalog,
             commands::get_engine_stats,
             commands::is_admin,
@@ -273,7 +280,7 @@ fn windows_startup(elevated_relaunch: bool) -> bool {
 
     start_takeover_watcher();
 
-    if elevated && (already_running || elevated_relaunch) {
+    if elevated && elevated_relaunch && already_running {
         // Signal the running instance to shut down cleanly, then run
         // without the single-instance plugin.
         let _ = std::fs::write(takeover_flag_path(), std::process::id().to_string());

@@ -82,9 +82,9 @@ const DEFAULT_SETTINGS: ProxySettings = {
   runAsAdmin: true,
   autoCheckUpdates: true,
   sanitizeLogs: true,
-  remoteEnabled: false,
+  remoteEnabled: true,
   remotePort: 9191,
-  remoteHttps: true,
+  remoteHttps: false,
   remoteHost: '',
   remoteToken: '',
 };

@@ -1361,9 +1361,10 @@ pub fn build_rule_set(
         } else {
             socks
         };
+        let website_only = svc.website_only == Some(true) || svc.executables.is_empty();
         let shunt = rule.action == RoutingAction::Proxy
             && effective_mode == AppRoutingMode::Shunt
-            && !svc.executables.is_empty();
+            && !website_only;
         if shunt {
             shunt_domain_names.extend(crate::shunt::SHUNT_DOMAINS.iter().map(|d| d.to_string()));
             // DNS-only domain routes for this shunt service (svchost).
@@ -1391,7 +1392,7 @@ pub fn build_rule_set(
             socks_tcp,
             socks_udp,
         };
-        for exe in &svc.executables {
+        for exe in if website_only { &[][..] } else { &svc.executables[..] } {
             let exe = exe.to_lowercase();
             if exes
                 .get(&exe)
@@ -1417,7 +1418,7 @@ pub fn build_rule_set(
         let collect_domains = !shunt
             && (tcp == Action::Proxy
                 || udp == Action::Proxy
-                || (svc.executables.is_empty() && rule.action != RoutingAction::Proxy));
+                || (website_only && rule.action != RoutingAction::Proxy));
         if collect_domains {
             let route = DomainRoute {
                 tcp,
@@ -3585,6 +3586,7 @@ mod tests {
             default_routing_mode: None,
             region_blocked: None,
             is_custom: None,
+            website_only: None,
         }
     }
 

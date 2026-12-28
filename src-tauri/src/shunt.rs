@@ -153,6 +153,7 @@ pub const SHUNT_DOMAINS: &[&str] = &[
     "binance.com","bnbstatic.com","okx.com","okex.com","bybit.com",
     "kucoin.com","kucdn.com","coinbase.com","kraken.com","bitget.com",
     "mexc.com","gate.io","gate.com",
+    "tradingview.com","metatrader4.com","metatrader5.com","mql5.com","metaquotes.net","ctrader.com","spotware.com",
     // --- geosite: expansions (approximate apexes, see module docs) ---
     // geosite:blizzard (exact Blizzard/Battle.net + CDN hosts; no broad
     // akamaihd.net/akamaized.net suffix)

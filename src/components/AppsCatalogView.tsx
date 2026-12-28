@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { LayoutGrid, List, Plus, RectangleHorizontal, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { LayoutGrid, List, Plus, RectangleHorizontal, RefreshCw, Search, Star, Trash2, X, ImagePlus } from 'lucide-react';
 import type {
   AppRoutingMode,
   AppRuleState,
@@ -11,9 +11,11 @@ import type {
   GameGenre,
 } from '../types/proxy';
 import { GAME_GENRES } from '../data/services';
+import { wikiArtwork } from '../data/wikiArt';
 import type { TranslationDict } from '../data/i18n';
 import { ServiceLogo, guessDomainFromName, resolveAutoIconCandidates } from './ServiceLogo';
 import { useIconCache } from '../iconCache';
+import { api, fileToBase64 } from '../api';
 
 const QUICK_CUSTOM_PRESETS: Array<{
   name: string;
@@ -94,7 +96,7 @@ export function bannerCandidates(app: ServiceApp): string[] {
 /** Designed fixed poster: brand gradient + pattern + logo + name. Used when
  *  no artwork URL exists or every candidate failed (offline / CDN blocked),
  *  so a card never looks broken or empty. */
-const PosterFallback: React.FC<{ app: ServiceApp }> = ({ app }) => (
+const PosterFallback: React.FC<{ app: ServiceApp; customIcon?: string }> = ({ app, customIcon }) => (
   <div
     className="relative flex h-32 w-full flex-col items-center justify-center gap-2 overflow-hidden sm:h-36"
     style={{
@@ -105,27 +107,65 @@ const PosterFallback: React.FC<{ app: ServiceApp }> = ({ app }) => (
       style={{ backgroundImage: `repeating-linear-gradient(115deg, ${app.brandColor} 0 1px, transparent 1px 14px)` }} />
     <ServiceLogo logoKey={app.logoKey} brandColor={app.brandColor} name={app.name}
       domain={app.domains[0]} iconUrl={app.iconUrl} iconSlug={app.iconSlug}
-      steamAppId={app.steamAppId} cacheKey={app.id} size="lg" />
+      steamAppId={app.steamAppId} cacheKey={app.id} customIcon={customIcon} size="lg" />
     <span className="relative max-w-[90%] truncate text-sm font-bold tracking-wide text-white/90">
       {app.name}
     </span>
   </div>
 );
 
-const AppBanner: React.FC<{ app: ServiceApp }> = ({ app }) => {
+const AppBanner: React.FC<{ app: ServiceApp; customIcon?: string; customPoster?: string }> = ({ app, customIcon, customPoster }) => {
   const candidates = bannerCandidates(app);
   const [idx, setIdx] = useState(0);
-  // Reset when the card is reused for another app (filter/search), otherwise
-  // a previously-exhausted candidate list hides the new app's artwork.
+  const [wikiUrl, setWikiUrl] = useState<string | null>(null);
+  const [wikiTried, setWikiTried] = useState(false);
+  const [backendUrl, setBackendUrl] = useState<string | null>(null);
+  const [backendTried, setBackendTried] = useState(false);
   const [forId, setForId] = useState(app.id);
-  if (forId !== app.id) { setForId(app.id); setIdx(0); }
-  const url = candidates[idx];
-  if (!url) return <PosterFallback app={app} />;
+  if (forId !== app.id) {
+    setForId(app.id); setIdx(0); setWikiUrl(null); setWikiTried(false);
+    setBackendUrl(null); setBackendTried(false);
+  }
+  const exhausted = idx >= candidates.length;
+  useEffect(() => {
+    if (!exhausted || wikiTried || !app.wikiTitle) return;
+    let live = true;
+    wikiArtwork(app.wikiTitle).then((u) => { if (live) { setWikiUrl(u); setWikiTried(true); } });
+    return () => { live = false; };
+  }, [exhausted, wikiTried, app.wikiTitle]);
+  const directUrl = candidates[idx] ?? (wikiTried ? wikiUrl ?? undefined : undefined);
+  const allDirectFailed = exhausted && (!app.wikiTitle || (wikiTried && !wikiUrl));
+  // One backend retry on the other path(s): direct <-> via active proxy.
+  // Guarded by backendTried so it never loops; success is disk-cached.
+  useEffect(() => {
+    if (!allDirectFailed || backendTried) return;
+    setBackendTried(true);
+    let live = true;
+    api.fetchArtwork(app.id, candidates, app.wikiTitle)
+      .then((u) => { if (live && u) setBackendUrl(u); })
+      .catch(() => { /* designed poster stays */ });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allDirectFailed, backendTried, app.id]);
+  const url = customPoster ?? directUrl ?? backendUrl ?? undefined;
+  if (!url) return <PosterFallback app={app} customIcon={customIcon} />;
   return (
-    <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer"
-      onError={() => setIdx((i) => i + 1)}
-      onLoad={() => { try { localStorage.setItem(`px2-banner:${app.id}`, url); } catch { /* cache best-effort */ } }}
-      className="h-32 w-full object-cover sm:h-36" />
+    <div className="relative">
+      <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer"
+        onError={() => {
+          if (idx < candidates.length) setIdx((i) => i + 1);
+          else if (wikiUrl && url === wikiUrl) setWikiUrl(null);
+          else setBackendUrl(null);
+        }}
+        onLoad={() => { try { localStorage.setItem(`px2-banner:${app.id}`, url.startsWith('data:') ? 'cached' : url); } catch { /* best-effort */ } }}
+        className="h-32 w-full object-cover sm:h-36" />
+      {/* Service icon overlaid on the poster */}
+      <div className="absolute start-2 top-2 rounded-xl bg-black/45 p-1 shadow-lg ring-1 ring-white/25 backdrop-blur-sm">
+        <ServiceLogo logoKey={app.logoKey} brandColor={app.brandColor} name={app.name}
+          domain={app.domains[0]} iconUrl={app.iconUrl} iconSlug={app.iconSlug}
+          steamAppId={app.steamAppId} cacheKey={app.id} customIcon={customIcon} size="md" />
+      </div>
+    </div>
   );
 };
 
@@ -305,6 +345,19 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   const [selectedGenre, setSelectedGenre] = useState<'all' | GameGenre>('all');
   const changeView = (v: 'cards' | 'grid' | 'table') => { setViewMode(v); try { localStorage.setItem('px2-apps-view', v); } catch { /* ignore */ } };
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [customArt, setCustomArt] = useState<Record<string,{icon?:string;poster?:string}>>({});
+  const [artApp, setArtApp] = useState<ServiceApp|null>(null);
+  const [artUrl, setArtUrl] = useState<Record<string,string>>({});
+  const [artError, setArtError] = useState('');
+  useEffect(()=>{api.getCustomArtwork().then(setCustomArt).catch(()=>{});},[]);
+  const applyArt=async(kind:'icon'|'poster',file?:File)=>{
+    if(!artApp)return; setArtError('');
+    try{const dataUrl=await api.setCustomArtwork(artApp.id,kind,file?await fileToBase64(file):null,file?null:(artUrl[kind]||null));
+      setCustomArt(prev=>({...prev,[artApp.id]:{...prev[artApp.id],[kind]:dataUrl}}));
+    }catch(e){setArtError(String(e));}};
+  const resetArt=async(kind:'icon'|'poster')=>{if(!artApp)return;
+    await api.resetCustomArtwork(artApp.id,kind).catch(()=>{});
+    setCustomArt(prev=>{const n={...prev[artApp.id]};delete n[kind];return{...prev,[artApp.id]:n};});};
 
   const [newName, setNewName] = useState('');
   const [newExe, setNewExe] = useState('');
@@ -591,13 +644,14 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
             return (
               <div key={app.id} className={`overflow-hidden rounded-2xl border transition-colors ${isProxied ? 'border-[#A3E635]/45 bg-[#141A15]' : 'border-[#232B36] bg-[#11151B] hover:border-[#313C4B]'}`}>
                 <div className="relative">
-                  <AppBanner app={app} />
+                  <AppBanner app={app} customIcon={customArt[app.id]?.icon} customPoster={customArt[app.id]?.poster} />
                   <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-8">
                     <div className="flex items-end justify-between gap-2">
                       <div className="min-w-0">
                         <div className="truncate text-sm font-bold text-white">{app.name}</div>
                         <div className="truncate font-mono text-[10px] text-white/70">{app.executables[0] || app.domains[0] || '—'}</div>
                       </div>
+                      <button onClick={() => {setArtApp(app);setArtError('');}} aria-label={t.apps.customArt} title={t.apps.customArt} className="shrink-0 text-white/70 hover:text-[#A3E635]"><ImagePlus className="h-4 w-4" /></button>
                       <button onClick={() => onToggleFavorite(app.id)} aria-label="Toggle favorite" className="shrink-0 text-white/70 hover:text-[#FACC15]">
                         <Star className={`h-4 w-4 ${favorites.includes(app.id) ? 'fill-[#FACC15] text-[#FACC15]' : ''}`} />
                       </button>
@@ -606,7 +660,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                 </div>
                 <div className="space-y-2.5 p-3">
                   <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#9BA6B6]">
-                    <span>{t.categories[app.category]}</span>
+                    <span className="flex items-center gap-1.5">{t.categories[app.category]}{app.websiteOnly && <span className="shrink-0 rounded border border-[#38BDF8]/40 bg-[#38BDF8]/10 px-1.5 py-0.5 text-[9px] font-medium text-[#38BDF8]">{t.apps.websiteOnly}</span>}</span>
                     <span>↓ {formatBytes(rule.bytesDown)} · ↑ {formatBytes(rule.bytesUp)}</span>
                   </div>
                   <div className="flex items-center justify-between gap-1.5">
@@ -666,7 +720,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     iconUrl={app.iconUrl}
                     iconSlug={app.iconSlug}
                     steamAppId={app.steamAppId}
-                    cacheKey={app.id}
+                    cacheKey={app.id} customIcon={customArt[app.id]?.icon}
                     size="lg"
                   />
                   <div className="min-w-0 flex-1">
@@ -674,7 +728,9 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                       <span className="truncate text-xs font-semibold text-[#F1F5F9]">
                         {app.name}
                       </span>
+                      {app.websiteOnly && <span className="shrink-0 rounded border border-[#38BDF8]/40 bg-[#38BDF8]/10 px-1.5 py-0.5 text-[9px] font-medium text-[#38BDF8]">{t.apps.websiteOnly}</span>}
                       <span className="flex shrink-0 items-center gap-0.5">
+                        <button onClick={() => {setArtApp(app);setArtError('');}} aria-label={t.apps.customArt} title={t.apps.customArt} className="text-[#6C7787] hover:text-[#A3E635]"><ImagePlus className="h-3.5 w-3.5" /></button>
                         <button
                           onClick={() => onToggleFavorite(app.id)}
                           className="text-[#6C7787] hover:text-[#FACC15]"
@@ -796,12 +852,13 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                           iconUrl={app.iconUrl}
                           iconSlug={app.iconSlug}
                           steamAppId={app.steamAppId}
-                          cacheKey={app.id}
+                          cacheKey={app.id} customIcon={customArt[app.id]?.icon}
                           size="sm"
                         />
                         <span className="font-medium text-[#F1F5F9] whitespace-nowrap">
                           {app.name}
                         </span>
+                        {app.websiteOnly && <span className="shrink-0 rounded border border-[#38BDF8]/40 bg-[#38BDF8]/10 px-1.5 py-0.5 text-[9px] font-medium text-[#38BDF8]">{t.apps.websiteOnly}</span>}
                         <button
                           onClick={() => onToggleFavorite(app.id)}
                           className="shrink-0 text-[#6C7787] hover:text-[#FACC15]"
@@ -1096,6 +1153,33 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {artApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={()=>setArtApp(null)}>
+          <div className="w-full max-w-md rounded-2xl border border-[#232B36] bg-[#11151B] p-4" onClick={e=>e.stopPropagation()}>
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-[#F1F5F9]">{t.apps.customArt}: {artApp.name}</h3>
+              <button onClick={()=>setArtApp(null)} aria-label={t.apps.close} className="text-[#6C7787] hover:text-white"><X className="h-4 w-4"/></button>
+            </div>
+            {(['icon','poster'] as const).map(kind=>(
+              <div key={kind} className="mb-4 rounded-xl border border-[#232B36] p-3">
+                <div className="mb-2 text-xs font-semibold text-[#F1F5F9]">{kind==='icon'?t.apps.customIcon:t.apps.customPoster}</div>
+                {customArt[artApp.id]?.[kind]
+                  ? <img src={customArt[artApp.id]?.[kind]} alt="" className={kind==='icon'?'mb-2 h-16 w-16 rounded-lg object-cover':'mb-2 h-28 w-full rounded-lg object-cover'} />
+                  : <div className="mb-2 flex h-16 items-center justify-center rounded-lg bg-[#0B0D10] text-[11px] text-[#6C7787]">{artApp.name}</div>}
+                <label className="mb-2 block cursor-pointer rounded-lg border border-[#232B36] px-3 py-2 text-center text-xs text-[#9BA6B6] hover:text-white">
+                  {t.apps.uploadImage}
+                  <input type="file" accept="image/*,.ico,.svg" className="hidden" onChange={e=>{const f=e.target.files?.[0];if(f)void applyArt(kind,f);e.target.value='';}} />
+                </label>
+                <div className="flex gap-2">
+                  <input value={artUrl[kind]||''} onChange={e=>setArtUrl(prev=>({...prev,[kind]:e.target.value}))} placeholder={t.apps.imageUrl} className="h-8 min-w-0 flex-1 rounded-lg border border-[#232B36] bg-[#0B0D10] px-2 font-mono text-[11px] text-[#F1F5F9]" />
+                  <button onClick={()=>void applyArt(kind)} className="h-8 shrink-0 rounded-lg bg-[#A3E635] px-3 text-[11px] font-bold text-[#0B0D10]">{t.apps.applyUrl}</button>
+                </div>
+                {customArt[artApp.id]?.[kind] && <button onClick={()=>void resetArt(kind)} className="mt-2 text-[11px] text-[#EF4444]">{t.apps.resetDefault}</button>}
+              </div>))}
+            {artError && <p className="text-xs text-[#EF4444]">{artError}</p>}
           </div>
         </div>
       )}
