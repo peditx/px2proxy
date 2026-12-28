@@ -97,7 +97,7 @@ pub fn run() {
             // LAN Remote web UI, if the user left it enabled.
             let remote_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                remote::sync(&remote_handle).await;
+                remote::sync(remote_handle).await;
             });
             Ok(())
         })

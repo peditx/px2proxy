@@ -151,7 +151,21 @@ fn set_status(status: RemoteStatus, task: Option<tokio::task::JoinHandle<()>>) {
 
 /// Reconcile the server with persisted settings: start, stop, or restart
 /// on a new port/token. Called at startup and after every settings save.
-pub async fn sync(app: &tauri::AppHandle) {
+///
+/// Returns a boxed `Send` future on purpose: the call graph is recursive
+/// (handle_conn -> dispatch -> update_settings -> sync -> spawn
+/// handle_conn), and an unboxed async fn makes that whole cycle one
+/// opaque future type whose `Send`-ness the compiler cannot prove
+/// (Windows build: "future cannot be sent between threads" at the
+/// tokio::spawn in the accept loop). Boxing here is the recursion
+/// boundary; everything inside still runs on the same runtime.
+pub fn sync(
+    app: tauri::AppHandle,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(sync_inner(app))
+}
+
+async fn sync_inner(app: tauri::AppHandle) {
     let settings = {
         let state = app.state::<AppState>();
         let store = state.store.read().await;
@@ -168,6 +182,28 @@ pub async fn sync(app: &tauri::AppHandle) {
             None,
         );
         return;
+    }
+    // Already serving on this port: token/host are read live from the
+    // store per request, so only refresh the reported status and keep
+    // the listener. (Binding again first would fail AddrInUse against
+    // our own listener on every settings save.)
+    {
+        let mut guard = RUNTIME.lock().unwrap();
+        if let Some(rt) = guard.as_mut() {
+            if rt.status.running && rt.status.port == settings.remote_port {
+                rt.status.enabled = true;
+                rt.status.chosen_host = settings.remote_host.trim().to_string();
+                rt.status.token_required = !settings.remote_token.is_empty();
+                rt.status.error = None;
+                return;
+            }
+            // Port changed (or not running): stop the old listener
+            // before binding the new one.
+            if let Some(old) = rt.task.take() {
+                old.abort();
+            }
+            rt.status.running = false;
+        }
     }
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", settings.remote_port)).await {
         Ok(l) => l,
