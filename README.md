@@ -95,6 +95,32 @@ The installer lands in `src-tauri/target/release/bundle/nsis/`.
 > TUN mode (system-wide tunnel) needs administrator rights and the Wintun driver, which the
 > sing-box core fetches automatically. The local mixed proxy works without admin.
 
+## Copyright & License
+
+**Copyright © 2026 PeDitX (PeDram).** px2proxy is PeDitX's original
+project, licensed under the **PolyForm Noncommercial License 1.0.0**
+(see [LICENSE](LICENSE)).
+
+You may use, modify, and share px2proxy for personal and other
+**noncommercial** purposes, as long as the copyright and license notices
+stay in place. **Commercial use is not permitted** without prior written
+permission from PeDitX (PeDram) — that includes selling px2proxy or a
+derivative of it, charging people for it, bundling it into a paid product
+or service, or otherwise monetizing this code. Unauthorized commercial use
+is copyright infringement and may be reported for takedown (for example,
+a DMCA notice) on the platform hosting or selling it.
+
+Third-party components (sing-box, Xray-core, Aether, WinDivert, Wintun, …)
+remain under their own licenses. For a commercial license, contact the
+copyright holder through https://peditx.ir.
+
+**خلاصه‌ی فارسی:** px2proxy پروژه‌ی اصلی PeDitX (پدرام) است و تحت
+PolyForm Noncommercial License 1.0.0 منتشر می‌شود. استفاده‌ی شخصی و
+غیرتجاری، تغییر و اشتراک‌گذاری با حفظ نوتیس‌ها مجاز است؛ فروش، پول
+گرفتن از مردم، گنجاندن در محصول یا سرویس پولی و هر کسب درآمد از این
+کد بدون اجازه‌ی کتبی قبلی ممنوع است و می‌تواند برای حذف (DMCA)
+گزارش شود. متن رسمی انگلیسی در [LICENSE](LICENSE) حاکم است.
+
 ## Disclaimer
 
 px2proxy is a network tool for managing your own proxy connections. You are responsible

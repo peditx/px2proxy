@@ -3,6 +3,8 @@ name = "px2proxy"
 version = "0.3.44"
 description = "px2proxy — Windows split-tunnel proxy client with per-app routing and UDP forwarding"
 authors = ["PeDitX"]
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
 edition = "2021"
 rust-version = "1.77.2"
 

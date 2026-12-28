@@ -1,6 +1,8 @@
 {
   "name": "px2proxy",
   "private": true,
+  "license": "LicenseRef-PolyForm-Noncommercial-1.0.0",
+  "author": "PeDitX",
   "version": "0.3.44",
   "type": "module",
   "scripts": {
