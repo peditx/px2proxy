@@ -1,5 +1,5 @@
 // Typed wrappers around the Tauri backend commands.
-import { invoke } from '@tauri-apps/api/core';
+import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import type {
   AppRoutingMode,
   AppRuleState,
@@ -12,6 +12,82 @@ import type {
   ServiceApp,
   SubscriptionSource,
 } from './types/proxy';
+
+
+// ---------------------------------------------------------------------------
+// Transport: desktop webview -> Tauri invoke; LAN Remote browser -> HTTP
+// POST /api/<command> on the same origin that served this UI. Every api.*
+// wrapper below is unchanged; only this shim switches.
+// ---------------------------------------------------------------------------
+export const isRemote =
+  typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
+
+const TOKEN_KEY = 'px2proxy-remote-token';
+function remoteToken(): string {
+  try {
+    const fromUrl = new URLSearchParams(window.location.search).get('token');
+    if (fromUrl) {
+      sessionStorage.setItem(TOKEN_KEY, fromUrl);
+      // Keep the token out of the visible URL/history after bootstrap.
+      const url = new URL(window.location.href);
+      url.searchParams.delete('token');
+      window.history.replaceState(null, '', url.toString());
+      return fromUrl;
+    }
+    return sessionStorage.getItem(TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isRemote) return tauriInvoke<T>(cmd, args);
+  const token = remoteToken();
+  const res = await fetch(`/api/${cmd}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-Px2-Token': token } : {}),
+    },
+    body: JSON.stringify(args ?? {}),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    result?: T;
+    error?: string;
+  };
+  if (!res.ok || data.error) {
+    throw new Error(data.error ?? `remote request failed (${res.status})`);
+  }
+  return data.result as T;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  urls: string[];
+  /** Detected candidate hosts: LAN IPs + hostname.local + hostname. */
+  hosts: string[];
+  /** Persisted user choice ('' = not chosen yet). Never auto-changed. */
+  chosenHost: string;
+  /** Stable URL built from the chosen host (or first detected host). */
+  chosenUrl: string;
+  /** False when the chosen host is no longer detected (warn, don't switch). */
+  chosenAvailable: boolean;
+  tokenRequired: boolean;
+  error: string | null;
+  firewall: string | null;
+}
+
+/** Browser download helper for remote exports (no native save dialog). */
+export function downloadText(filename: string, text: string): void {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
@@ -186,7 +262,11 @@ export const api = {
   getLogs: () => invoke<LogEntry[]>('get_logs'),
   getStatus: () => invoke<ConnStatusPayload>('get_status'),
   clearLogs: () => invoke<void>('clear_logs'),
-  openExternal: (url: string) => invoke<void>('open_external_url', { url }),
+  openExternal: (url: string) =>
+    isRemote
+      ? Promise.resolve(window.open(url, '_blank', 'noreferrer')).then(() => undefined)
+      : invoke<void>('open_external_url', { url }),
+  getRemoteStatus: () => invoke<RemoteStatus>('get_remote_status'),
 
   saveNode: (node: ProxyNode) => invoke<FullState>('save_node', { node }),
   deleteNode: (id: string) => invoke<FullState>('delete_node', { id }),

@@ -12,7 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { save } from '@tauri-apps/plugin-dialog';
-import { api, type DiagnosticsNode, type DiagnosticsReport } from '../api';
+import { api, downloadText, isRemote, type DiagnosticsNode, type DiagnosticsReport } from '../api';
 import type { TranslationDict } from '../data/i18n';
 import { formatPing } from '../data/ping';
 
@@ -78,6 +78,11 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ t }) => {
     if (bundleBusy) return;
     setBundleBusy(true);
     try {
+      if (isRemote) {
+        downloadText('px2proxy-diagnostics.txt', await api.getDiagnosticsBundle());
+        flashBundle('exported');
+        return;
+      }
       const path = await save({
         defaultPath: 'px2proxy-diagnostics.txt',
         filters: [{ name: 'Diagnostics', extensions: ['txt', 'json'] }],

@@ -49,6 +49,12 @@ impl StoreFile {
             store.settings.remote_dns = "https://8.8.8.8/dns-query".into();
             changed = true;
         }
+        // Remote default port moved 9090 -> 9191 before first release;
+        // migrate the exact old default so UI/QR show 9191 everywhere.
+        if store.settings.remote_port == 9090 {
+            store.settings.remote_port = 9191;
+            changed = true;
+        }
         let n0 = store.nodes.len();
         // v0.3.0 shipped preset nodes/subscriptions pointing at
         // `px2proxy.net` — a domain that never resolved. Connecting to them

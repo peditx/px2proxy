@@ -16,7 +16,7 @@ import type {
   SubscriptionSource,
 } from '../types/proxy';
 import { parseBulkUris, parseRawOrFileConfig, protocolToCore } from '../data/nodes';
-import { api } from '../api';
+import { api, isRemote } from '../api';
 
 type ImportTab = 'subscribe' | 'uri' | 'manual' | 'file' | 'raw';
 
@@ -116,8 +116,38 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
 
   // Manual tab → WireGuard: load a standard config file (.conf)
   // and import it through the backend parser (same path as the File tab).
+
+  // Remote: no native dialog — read the chosen file in the browser and
+  // send its text through the same backend parser (import_text).
+  const pickFileRemote = (onText: (name: string, text: string) => Promise<void>) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      setBusy(true);
+      try {
+        await onText(file.name, await file.text());
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+      }
+    };
+    input.click();
+  };
+
   const handleLoadConfigFile = async (exts: string[]) => {
     setError('');
+    if (isRemote) {
+      pickFileRemote(async (_name, text) => {
+        const res = await api.importText(text);
+        if (res.nodes.length === 0) throw new Error('Could not detect a valid server config inside this file.');
+        onImportNodes(res.nodes);
+        onClose();
+      });
+      return;
+    }
     setBusy(true);
     try {
       const path = await open({
@@ -145,6 +175,17 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
 
   const handleFileChange = async () => {
     setError('');
+    if (isRemote) {
+      pickFileRemote(async (name, text) => {
+        const res = await api.importText(text);
+        if (res.nodes.length === 0) throw new Error('Could not detect any valid server nodes inside this file.');
+        setFileName(name);
+        setFileParsed({ nodes: res.nodes, detectedFormat: `${res.nodes.length} node(s) imported` });
+        onImportNodes(res.nodes);
+        onClose();
+      });
+      return;
+    }
     setBusy(true);
     try {
       const path = await open({

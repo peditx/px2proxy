@@ -117,3 +117,10 @@
     animation: none;
   }
 }
+
+/* LAN Remote on phones: never let a wide table/card force page zoom-out. */
+@media (max-width: 767px) {
+  main { overflow-x: hidden; }
+  main table { display: block; max-width: 100%; overflow-x: auto; }
+  input, select, textarea { font-size: 16px; } /* stop iOS focus zoom */
+}

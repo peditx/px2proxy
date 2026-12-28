@@ -9,6 +9,7 @@ mod import;
 mod logs;
 mod models;
 mod proxy;
+mod remote;
 mod scanner;
 mod shunt;
 mod state;
@@ -93,6 +94,11 @@ pub fn run() {
             }
 
             logs::record(models::LogLevel::Info, "app", "px2proxy started");
+            // LAN Remote web UI, if the user left it enabled.
+            let remote_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                remote::sync(&remote_handle).await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -141,6 +147,7 @@ pub fn run() {
             commands::run_diagnostics,
             commands::export_diagnostics,
             commands::get_diagnostics_bundle,
+            remote::get_remote_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

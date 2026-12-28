@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Download, RotateCcw } from 'lucide-react';
 import type { CoreEngine, Language, ProxySettings } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
-import { api } from '../api';
+import { api, isRemote } from '../api';
 
 // Tunnel cores the user can download (backend `install_core_cmd` ids).
 const CORE_ROWS = [
@@ -498,7 +498,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {admin ? t.settings.adminRunning : t.settings.adminNotRunning}
                 </p>
               </div>
-              {!admin && (
+              {!admin && !isRemote && (
                 <button
                   onClick={onRestartAdmin}
                   className="chamfer-sm inline-flex h-8 shrink-0 items-center gap-1.5 border border-[#A3E635]/50 bg-[#121A13] px-3 font-display text-[10px] font-bold uppercase tracking-wide text-[#A3E635] hover:bg-[#182214]"

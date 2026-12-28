@@ -21,6 +21,7 @@ export type ViewTab =
   | 'logs'
   | 'diagnostics'
   | 'settings'
+  | 'remote'
   | 'help';
 
 export type CoreEngine = 'sing-box' | 'xray' | 'wireguard' | 'hysteria2' | 'aether' | 'pattn';
@@ -259,4 +260,12 @@ export interface ProxySettings {
   runAsAdmin: boolean;
   autoCheckUpdates: boolean;
   sanitizeLogs: boolean;
+  /** LAN Remote web UI (full app on a user-chosen port). */
+  remoteEnabled: boolean;
+  remotePort: number;
+  /** Fixed user-chosen Remote address (LAN IP/hostname); '' = not chosen.
+   *  Once chosen it never changes automatically. */
+  remoteHost: string;
+  /** Optional; empty = no token (LAN/router is the trust boundary). */
+  remoteToken: string;
 }

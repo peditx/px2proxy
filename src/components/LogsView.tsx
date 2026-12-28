@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Copy, Download, Trash2 } from 'lucide-react';
 import { save } from '@tauri-apps/plugin-dialog';
-import { api, type AppTrafficStat } from '../api';
+import { api, downloadText, isRemote, type AppTrafficStat } from '../api';
 import type { AppRuleState, LogEntry, ServiceApp } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { sanitizeLogMessage } from '../data/nodes';
@@ -65,6 +65,11 @@ export const LogsView: React.FC<LogsViewProps> = ({
     if (bundleBusy) return;
     setBundleBusy(true);
     try {
+      if (isRemote) {
+        downloadText('px2proxy-diagnostics.txt', await api.getDiagnosticsBundle());
+        flashBundle('exported');
+        return;
+      }
       const path = await save({
         defaultPath: 'px2proxy-diagnostics.txt',
         filters: [{ name: 'Diagnostics', extensions: ['txt', 'json'] }],

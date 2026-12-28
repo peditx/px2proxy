@@ -14,3 +14,7 @@ src-tauri/WixTools/
 
 # leftover from the design template
 bun.lock
+
+# PWA icons are generated at build time from src-tauri/icons/app-icon.png
+# (scripts/generate-pwa-icons.mjs, prebuild hook) — binary, not in git
+public/icons/

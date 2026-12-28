@@ -561,6 +561,10 @@ fn default_direct_dns() -> String {
     "1.1.1.1".into()
 }
 
+fn default_remote_port() -> u16 {
+    9191
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettings {
@@ -601,6 +605,20 @@ pub struct ProxySettings {
     pub run_as_admin: bool,
     pub auto_check_updates: bool,
     pub sanitize_logs: bool,
+    /// LAN Remote web UI. Off by default; token is optional because the
+    /// router/LAN boundary is the user's chosen trust boundary.
+    #[serde(default)]
+    pub remote_enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+    /// User-chosen fixed Remote address (LAN IP or hostname, e.g.
+    /// "192.168.1.50" or "mypc.local"). Empty = not chosen yet; once
+    /// chosen it NEVER changes automatically, even if the detected
+    /// address list changes — the UI warns instead of switching.
+    #[serde(default)]
+    pub remote_host: String,
+    #[serde(default)]
+    pub remote_token: String,
 }
 
 impl ProxySettings {
@@ -692,6 +710,34 @@ impl ProxySettings {
                 self.direct_dns
             ));
         }
+        if self.remote_port < 1024 {
+            return Err(format!(
+                "remotePort must be between 1024 and 65535 (got {})",
+                self.remote_port
+            ));
+        }
+        if self.remote_enabled && self.remote_port == self.local_port {
+            return Err("remotePort must differ from localPort".into());
+        }
+        let rh = self.remote_host.trim();
+        let rh_ok = rh.is_empty()
+            || (rh.len() <= 253
+                && !rh.starts_with(['.', '-'])
+                && !rh.ends_with(['.', '-'])
+                && !rh.contains("..")
+                && rh.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                && rh.split('.').all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-')));
+        if !rh_ok {
+            return Err(format!(
+                "remoteHost must be a LAN IP or hostname without scheme/port (got {:?})",
+                self.remote_host
+            ));
+        }
+        if self.remote_token.len() > 256 || self.remote_token.chars().any(|c| c.is_control()) {
+            return Err(
+                "remoteToken must be at most 256 characters without control characters".into(),
+            );
+        }
         if self.health_check_interval_sec == 0 || self.health_check_interval_sec > 3600 {
             return Err(format!(
                 "healthCheckIntervalSec must be between 1 and 3600 (got {})",
@@ -735,6 +781,10 @@ impl Default for ProxySettings {
             run_as_admin: true,
             auto_check_updates: true,
             sanitize_logs: true,
+            remote_enabled: false,
+            remote_port: default_remote_port(),
+            remote_host: String::new(),
+            remote_token: String::new(),
         }
     }
 }
@@ -952,9 +1002,7 @@ impl Store {
             // Forced-Full services (see `forced_full`; no catalog here, so
             // the hardcoded ids) ride their assigned node even when a
             // stored Custom mode says both protocols direct.
-            if rule.action == RoutingAction::Proxy
-                && forced_full(sid, None, overwatch_proxied)
-            {
+            if rule.action == RoutingAction::Proxy && forced_full(sid, None, overwatch_proxied) {
                 push(rule.node_id.as_deref(), &mut out);
                 continue;
             }

@@ -11,7 +11,7 @@ import {
 import { open } from '@tauri-apps/plugin-dialog';
 import type { AppRuleState, ServiceApp } from '../types/proxy';
 import { ServiceLogo, guessDomainFromName } from './ServiceLogo';
-import { api } from '../api';
+import { api, isRemote } from '../api';
 
 interface ScannerViewProps {
   services: ServiceApp[];
@@ -60,6 +60,10 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
   }, [services]);
 
   const handleChooseFolder = async () => {
+    if (isRemote) {
+      setErrorText('Folder scan needs the desktop app (native folder picker). Process scan still works remotely.');
+      return;
+    }
     setScanning(true);
     setAddedBanner('');
     setErrorText('');

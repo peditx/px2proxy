@@ -3677,6 +3677,8 @@ pub async fn update_settings(
         }
         refresh_engine_rules(&state).await;
     }
+    // Remote enable/port/token changes apply immediately.
+    crate::remote::sync(&app).await;
     full_state(&state).await
 }
 
@@ -3711,6 +3713,7 @@ pub async fn import_backup(
     // The whole store was replaced: reconnect on the imported state (or
     // disconnect with a clear error if it has no node).
     if let Err(e) = maybe_reconnect(&app, &state, &before, true, "backup import").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
+    crate::remote::sync(&app).await;
     full_state(&state).await
 }
 
@@ -3728,6 +3731,7 @@ pub async fn reset_defaults(
     // No nodes survive a reset: this disconnects with a clear error
     // instead of leaving the old tunnel serving deleted configs.
     if let Err(e) = maybe_reconnect(&app, &state, &before, true, "reset to defaults").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
+    crate::remote::sync(&app).await;
     full_state(&state).await
 }
 

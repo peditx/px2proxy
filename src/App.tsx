@@ -13,6 +13,7 @@ import {
   Settings,
   Shield,
   Square,
+  Wifi,
   X,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -35,7 +36,7 @@ import type {
 import { DEFAULT_SERVICES } from './data/services';
 import { TRANSLATIONS } from './data/i18n';
 import { applyProbeResult, formatPing, normalizePing } from './data/ping';
-import { api, type ConnStatusPayload, type FullState, type WdStats } from './api';
+import { api, downloadText, isRemote, type ConnStatusPayload, type FullState, type WdStats } from './api';
 import { OverviewView } from './components/OverviewView';
 import { AppsCatalogView } from './components/AppsCatalogView';
 import { NodesView } from './components/NodesView';
@@ -43,6 +44,7 @@ import { RoutingView } from './components/RoutingView';
 import { LogsView } from './components/LogsView';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { SettingsView } from './components/SettingsView';
+import { RemoteView } from './components/RemoteView';
 import { HelpView } from './components/HelpView';
 import { ImportProfileModal } from './components/ImportProfileModal';
 import { ScannerView } from './components/ScannerView';
@@ -79,6 +81,10 @@ const DEFAULT_SETTINGS: ProxySettings = {
   runAsAdmin: true,
   autoCheckUpdates: true,
   sanitizeLogs: true,
+  remoteEnabled: false,
+  remotePort: 9191,
+  remoteHost: '',
+  remoteToken: '',
 };
 
 const IDLE_STATUS: ConnStatusPayload = {
@@ -861,6 +867,12 @@ export default function App() {
 
   const handleExportBackup = useCallback(async () => {
     try {
+      if (isRemote) {
+        const fs = await api.getState();
+        downloadText('px2proxy-backup.json', JSON.stringify(fs.store, null, 2));
+        showWindowHint('Backup downloaded');
+        return;
+      }
       const path = await save({
         defaultPath: 'px2proxy-backup.json',
         filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -959,6 +971,7 @@ export default function App() {
     { id: 'logs', icon: ScrollText },
     { id: 'diagnostics', icon: Activity },
     { id: 'settings', icon: Settings },
+    { id: 'remote', icon: Wifi },
     { id: 'help', icon: HelpCircle },
   ];
 
@@ -1011,9 +1024,13 @@ export default function App() {
         </div>
 
         <div className="flex h-full items-center">
+          {isRemote && (
+            <span className="me-3 font-mono text-[10px] font-bold uppercase text-[#A3E635]">Remote</span>
+          )}
           {windowNotice && (
             <span className="me-3 font-mono text-[10px] text-[#A3E635]">{windowNotice}</span>
           )}
+          {!isRemote && (<>
           <button
             onClick={handleMinimize}
             aria-label="Minimize window"
@@ -1035,6 +1052,7 @@ export default function App() {
           >
             <X className="h-3.5 w-3.5" />
           </button>
+          </>)}
         </div>
       </header>
 
@@ -1296,6 +1314,10 @@ export default function App() {
               />
             )}
 
+            {activeTab === 'remote' && (
+              <RemoteView settings={settings} onUpdateSettings={handleUpdateSettings} />
+            )}
+
             {activeTab === 'help' && (
               <HelpView
                 t={t}
@@ -1309,14 +1331,14 @@ export default function App() {
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav className="flex md:hidden h-12 shrink-0 items-center justify-around border-t border-[#1C2432] bg-[#0B0E14] px-1">
-        {navItems.slice(0, 7).map(({ id, icon: Icon }) => {
+      <nav className="flex md:hidden h-12 shrink-0 items-center gap-1 overflow-x-auto border-t border-[#1C2432] bg-[#0B0E14] px-1">
+        {navItems.map(({ id, icon: Icon }) => {
           const active = activeTab === id;
           return (
             <button
               key={id}
               onClick={() => setActiveTab(id)}
-              className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1 text-[10px] ${
+              className={`flex shrink-0 flex-col items-center justify-center gap-0.5 px-2 py-1 text-[10px] ${
                 active ? 'text-[#A3E635]' : 'text-[#6C7787]'
               }`}
             >
