@@ -68,6 +68,13 @@ pub fn run() {
             #[cfg(windows)]
             {
                 std::thread::spawn(move || engine::kill_orphan_cores(&data_dir));
+                // Upgrade leftovers renamed aside by the installer
+                // (*.px2old<N>) are deleted here, best-effort, instead of
+                // the installer scheduling them for reboot deletion -
+                // which made NSIS prompt for a reboot after upgrading.
+                // Still-locked ones (driver not yet unloaded) simply stay
+                // and are retried on the next startup.
+                std::thread::spawn(cleanup_px2old_leftovers);
             }
 
             // Window close: honor minimize-to-tray; otherwise shut down
@@ -136,6 +143,55 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// True for installer rename-aside leftovers: `<name>.px2old<N>`.
+#[cfg(windows)]
+fn is_px2old_name(name: &str) -> bool {
+    match name.rsplit_once(".px2old") {
+        Some((_, suffix)) => !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Best-effort deletion of `*.px2old<N>` leftovers next to the exe and in
+/// the windivert/wintun folders. Silent on failure: a still-loaded driver
+/// keeps its file locked and it is retried next startup. Never reboots,
+/// never prompts.
+#[cfg(windows)]
+fn cleanup_px2old_leftovers() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    for sub in [dir.to_path_buf(), dir.join("windivert"), dir.join("wintun")] {
+        let Ok(entries) = std::fs::read_dir(&sub) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if is_px2old_name(&name.to_string_lossy()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod px2old_tests {
+    use super::is_px2old_name;
+
+    #[test]
+    fn matches_only_rename_aside_leftovers() {
+        assert!(is_px2old_name("WinDivert64.sys.px2old1"));
+        assert!(is_px2old_name("px2proxy.exe.px2old20"));
+        assert!(!is_px2old_name("WinDivert64.sys"));
+        assert!(!is_px2old_name("WinDivert64.sys.px2old"));
+        assert!(!is_px2old_name("WinDivert64.sys.px2old1.bak"));
+        assert!(!is_px2old_name("px2old1"));
+    }
 }
 
 /// Close button: hide to tray (the default, like every VPN client) or run a

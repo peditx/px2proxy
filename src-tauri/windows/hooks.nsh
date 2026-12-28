@@ -16,7 +16,10 @@
 ;   3. Whatever is still locked gets renamed aside (*.px2old<N>) - Windows
 ;      allows renaming a loaded driver/DLL/exe - so extraction always has a
 ;      free target path. Leftovers are deleted, or scheduled for deletion
-;      on reboot, in POSTINSTALL/POSTUNINSTALL.
+;      silently left for the next installer run / app startup to delete.
+;      NEVER /REBOOTOK: that sets the NSIS reboot flag and the installer
+;      prompts the user to reboot after an upgrade (reported on v0.3.33).
+;      A leftover .px2old file is harmless; a reboot prompt is not.
 ; The next WinDivertOpen reinstalls the driver service from the fresh
 ; WinDivert64.sys, so deleting the service here is safe.
 
@@ -80,9 +83,9 @@
   ; Give the kernel a moment to unload the driver and release the .sys.
   Sleep 1500
   ; Clean leftovers from a previous upgrade, then free the targets.
-  Delete /REBOOTOK "$INSTDIR\*.px2old*"
-  Delete /REBOOTOK "$INSTDIR\windivert\*.px2old*"
-  Delete /REBOOTOK "$INSTDIR\wintun\*.px2old*"
+  Delete "$INSTDIR\*.px2old*"
+  Delete "$INSTDIR\windivert\*.px2old*"
+  Delete "$INSTDIR\wintun\*.px2old*"
   StrCpy $0 "$INSTDIR\px2proxy.exe"
   !insertmacro PX2_RENAME_ASIDE ${PREFIX}_aside_exe
   StrCpy $0 "$INSTDIR\windivert\WinDivert.dll"
@@ -94,23 +97,27 @@
 !macroend
 
 !macro PX2_CLEAN_LEFTS
-  Delete /REBOOTOK "$INSTDIR\*.px2old*"
-  Delete /REBOOTOK "$INSTDIR\windivert\*.px2old*"
-  Delete /REBOOTOK "$INSTDIR\wintun\*.px2old*"
+  Delete "$INSTDIR\*.px2old*"
+  Delete "$INSTDIR\windivert\*.px2old*"
+  Delete "$INSTDIR\wintun\*.px2old*"
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  SetRebootFlag false
   !insertmacro PX2_RELEASE_LOCKS install
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
+  SetRebootFlag false
   !insertmacro PX2_CLEAN_LEFTS
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  SetRebootFlag false
   !insertmacro PX2_RELEASE_LOCKS uninstall
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  SetRebootFlag false
   !insertmacro PX2_CLEAN_LEFTS
 !macroend
