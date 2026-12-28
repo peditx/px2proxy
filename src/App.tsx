@@ -34,6 +34,7 @@ import type {
 } from './types/proxy';
 import { DEFAULT_SERVICES } from './data/services';
 import { TRANSLATIONS } from './data/i18n';
+import { applyProbeResult, formatPing, normalizePing } from './data/ping';
 import { api, type ConnStatusPayload, type FullState, type WdStats } from './api';
 import { OverviewView } from './components/OverviewView';
 import { AppsCatalogView } from './components/AppsCatalogView';
@@ -347,7 +348,7 @@ export default function App() {
       inFlight = true;
       try {
         const ms = await api.pingReference();
-        if (alive) setPingMs(ms !== null ? Math.round(ms) : null);
+        if (alive) setPingMs(normalizePing(ms).ms);
       } catch {
         if (alive) setPingMs(null);
       } finally {
@@ -818,12 +819,12 @@ export default function App() {
     setIsProbing(true);
     try {
       const results = await api.probeAll();
+      // Normalized: a failed probe becomes the timeout state instead of
+      // keeping the previous stale ping (see data/ping.ts).
       setNodes((prev) =>
         prev.map((node) => {
-          const r = results.find((x) => x.nodeId === node.id);
-          return r && r.ok
-            ? { ...node, latencyMs: Math.round(r.latencyMs), lossPercent: r.lossPercent }
-            : node;
+          const applied = applyProbeResult(results.find((x) => x.nodeId === node.id));
+          return applied ? { ...node, ...applied } : node;
         }),
       );
     } catch (e) {
@@ -1090,11 +1091,7 @@ export default function App() {
               <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#6C7787]">
                 <span>{activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}</span>
                 <span className="text-[#A3E635]">
-                  {pingMs !== null
-                    ? `${pingMs} ms`
-                    : status.latencyMs !== null
-                      ? `${Math.round(status.latencyMs)} ms`
-                      : '—'}
+                  {formatPing(pingMs ?? status.latencyMs)}
                 </span>
               </div>
               {status.killSwitchActive && (
@@ -1199,7 +1196,7 @@ export default function App() {
                 appRules={appRules}
                 favorites={favorites}
                 healthStatus={healthStatus}
-                pingMs={pingMs ?? (status.latencyMs !== null ? Math.round(status.latencyMs) : null)}
+                pingMs={normalizePing(pingMs ?? status.latencyMs).ms}
                 connectError={connectError ?? (status.status === 'error' ? status.error : null)}
                 onToggleConnection={handleToggleConnection}
                 onChangeMode={(mode: RoutingMode) => void handleUpdateSettings({ routingMode: mode })}

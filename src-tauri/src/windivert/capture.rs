@@ -609,6 +609,10 @@ pub struct RuleSet {
     pub active_socks: Option<SocketAddr>,
     /// Id of the active node (for logging/diagnostics).
     pub active_node_id: String,
+    /// Server IPs of running nodes. Traffic to them is the core's own
+    /// outbound (or a probe of it): always direct, never proxied into
+    /// itself, and not logged as an unknown flow.
+    pub core_server_ips: HashSet<IpAddr>,
 }
 
 /// Where a hijacked DNS answer's IPs should be learned.
@@ -656,6 +660,10 @@ impl RuleSet {
         dst_port: u16,
         udp: bool,
     ) -> Decision {
+        // 0. The core's own server: direct, unconditionally.
+        if self.core_server_ips.contains(&dst) {
+            return Decision::direct();
+        }
         // 1. Per-app rule (its own assigned node, shunt included). This is
         //    the user's explicit verdict for the program; nothing below
         //    may resurrect a blocked app or reroute an assigned one.
@@ -1509,6 +1517,12 @@ pub fn build_rule_set(
         kill_switch: store.settings.kill_switch,
         active_socks,
         active_node_id: active_node_id.to_string(),
+        core_server_ips: store
+            .nodes
+            .iter()
+            .filter(|n| node_socks.contains_key(&n.id))
+            .filter_map(|n| n.host.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .collect(),
     }
 }
 
@@ -3704,6 +3718,10 @@ mod tests {
         let unknown = rules.decide_unidentified(dst, true);
         assert_eq!(unknown.action, Action::Proxy);
         assert_eq!(unknown.socks, rules.active_socks);
+        // Core server IP: always direct, even in Full mode.
+        rules.core_server_ips.insert(dst);
+        assert_eq!(rules.decide_port(None, dst, 80, false), Decision::direct());
+        rules.core_server_ips.clear();
         // Split mode: unattributed traffic stays direct.
         rules.mode = Mode::Split;
         assert_eq!(rules.decide_unidentified(dst, true), Decision::direct());

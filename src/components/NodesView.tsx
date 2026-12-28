@@ -1,10 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Activity, Check, Cloud, Copy, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
 import { effectiveCore, type AetherOptions, type CoreEngine, type ProxyNode, type SubscriptionSource } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ImportProfileModal } from './ImportProfileModal';
 import { parseProxyUri } from '../data/nodes';
 import { api, type ConnStatusPayload } from '../api';
+import { formatPing, groupByPing, normalizePing, type PingBand } from '../data/ping';
 
 const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'hysteria2', 'aether'];
 
@@ -86,6 +87,7 @@ const DEFAULT_AETHER: AetherOptions = {
   noize: 'auto',
   opener: 'auto',
   ip: 'v4',
+  fragment: true,
   exitLoc: '',
 };
 
@@ -245,7 +247,7 @@ const AetherFields: React.FC<{
         <AetherCheck
           label="Fragment ClientHello"
           hint="Splits the TLS hello — helps where firewalls reset cloudflareclient.com SNI (Iran)"
-          checked={value.fragment === true}
+          checked={value.fragment !== false}
           onChange={(v) => onChange({ fragment: v })}
         />
         <AetherText
@@ -681,6 +683,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   const [showAetherModal, setShowAetherModal] = useState(false);
   const [editingNode, setEditingNode] = useState<ProxyNode | null>(null);
   const [copiedSocksNodeId, setCopiedSocksNodeId] = useState<string | null>(null);
+  const [groupPing, setGroupPing] = useState(true);
 
   const handleCopySocks = async (nodeId: string, port: number) => {
     try {
@@ -703,6 +706,152 @@ export const NodesView: React.FC<NodesViewProps> = ({
     [nodes, regionFilter],
   );
 
+  // Group by ping band (best first). The order is frozen while a probe
+  // run is in flight or a node is being edited, so rows never jump
+  // under the user's cursor mid-interaction; it re-sorts once, when
+  // the probe finishes.
+  const frozenGroups = useRef<Array<{ band: PingBand; items: ProxyNode[] }> | null>(null);
+  const pingGroups = useMemo(() => {
+    if (!groupPing) return null;
+    if ((isProbing || editingNode) && frozenGroups.current) {
+      const byId = new Map(visibleNodes.map((n) => [n.id, n]));
+      return frozenGroups.current
+        .map((g) => ({
+          band: g.band,
+          items: g.items.map((n) => byId.get(n.id)).filter((n): n is ProxyNode => !!n),
+        }))
+        .filter((g) => g.items.length > 0);
+    }
+    const groups = groupByPing(visibleNodes, (n) => n);
+    frozenGroups.current = groups;
+    return groups;
+  }, [groupPing, visibleNodes, isProbing, editingNode]);
+
+  const bandLabel: Record<PingBand, string> = {
+    excellent: t.profiles.pingExcellent,
+    good: t.profiles.pingGood,
+    fair: t.profiles.pingFair,
+    poor: t.profiles.pingPoor,
+    untested: t.profiles.pingUntested,
+    timeout: t.profiles.pingTimeout,
+  };
+  const bandColor: Record<PingBand, string> = {
+    excellent: 'text-[#A3E635]',
+    good: 'text-[#BEF264]',
+    fair: 'text-[#F59E0B]',
+    poor: 'text-[#F87171]',
+    untested: 'text-[#6C7787]',
+    timeout: 'text-[#F87171]',
+  };
+
+  const renderNodeRow = (node: ProxyNode) => {
+              const selected = node.id === activeNodeId;
+              // A failed probe (timeout / unreachable) reports loss=100 and
+              // latency=0 — show it red as "timeout", never a misleading green
+              // "0 ms". Nodes not probed yet (latency 0, loss 0) show a dash.
+              const ping = normalizePing(node.latencyMs, node.lossPercent);
+              const failed = ping.band === 'timeout';
+              const pingColor = bandColor[ping.band];
+              return (
+                <tr key={node.id} className={selected ? 'bg-[#121A14]' : 'hover:bg-[#141B26]'}>
+                  <td className="px-4 py-3">
+                    <div className="font-display text-sm font-semibold text-[#F1F5F9]">
+                      {node.name}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[10px] text-[#6C7787]">
+                      {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
+                      {node.gamingReady ? ` · ${t.profiles.gamingReady}` : ''}
+                    </div>
+                    {(status.status === 'connected' || status.status === 'connecting') &&
+                      status.nodeSocks?.[node.id] === undefined &&
+                      (status.nodeErrors?.[node.id] ? (
+                        <div className="mt-1.5 text-[10px] leading-relaxed text-[#F87171]">
+                          {t.profiles.nodeFailed}: {status.nodeErrors[node.id]}
+                        </div>
+                      ) : (
+                        <div className="mt-1.5 text-[10px] leading-relaxed text-[#6C7787]">
+                          {t.profiles.nodeNotStarted}
+                        </div>
+                      ))}
+                    {status.nodeSocks?.[node.id] !== undefined && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
+                          {t.profiles.socksEndpoint}
+                        </span>
+                        <span dir="ltr" className="font-mono text-[11px] tnum text-[#A3E635]">
+                          127.0.0.1:{status.nodeSocks[node.id]}
+                        </span>
+                        <button
+                          onClick={() =>
+                            void handleCopySocks(node.id, status.nodeSocks[node.id])
+                          }
+                          aria-label={`${t.profiles.copySocksEndpoint}: 127.0.0.1:${status.nodeSocks[node.id]}`}
+                          title={t.profiles.copySocksEndpoint}
+                          className="inline-flex items-center gap-1 rounded border border-[#242E3F] bg-[#07090D] px-1.5 py-0.5 text-[10px] font-medium text-[#9BA6B6] hover:border-[#A3E635]/60 hover:text-[#A3E635]"
+                        >
+                          {copiedSocksNodeId === node.id ? (
+                            <Check className="h-3 w-3 text-[#A3E635]" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {copiedSocksNodeId === node.id
+                              ? t.profiles.socksCopied
+                              : t.profiles.socksCopy}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1]">
+                    {effectiveCore(node) === 'aether'
+                      ? `WARP · ${node.aether?.protocol ?? 'masque'}${node.aether?.psiphon ? ' · Psiphon' : node.aether?.tor ? ' · Tor' : ''}`
+                      : `${node.protocol} · ${effectiveCore(node)}`}
+                  </td>
+                  <td className="px-4 py-3 font-mono text-[10px] uppercase text-[#8B97AA]">
+                    {node.source || 'preset'}
+                  </td>
+                  <td className={`px-4 py-3 text-end font-display text-sm font-bold tnum ${pingColor}`}>
+                    {formatPing(node.latencyMs, node.lossPercent)}
+                  </td>
+                  <td className={`px-4 py-3 text-end font-mono tnum ${failed ? 'text-[#F87171]' : 'text-[#8B97AA]'}`}>
+                    {node.lossPercent.toFixed(1)}%
+                  </td>
+                  <td className="px-4 py-3 text-end">
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        onClick={() => setEditingNode(node)}
+                        className="p-1 text-[#6C7787] hover:text-[#A3E635]"
+                        aria-label="Edit profile"
+                        title="Edit profile"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      {node.isCustom && (
+                        <button
+                          onClick={() => onDeleteNode(node.id)}
+                          className="p-1 text-[#6C7787] hover:text-[#EF4444]"
+                          aria-label="Remove profile"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        onClick={() => onSelectNode(node.id)}
+                        className={`chamfer-sm px-3 py-1 font-display text-[11px] font-bold uppercase tracking-wide transition-colors ${
+                          selected
+                            ? 'bg-[#A3E635] text-[#07090D]'
+                            : 'border border-[#2F3C50] text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]'
+                        }`}
+                      >
+                        {selected ? t.profiles.selected : t.profiles.select}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -721,6 +870,17 @@ export const NodesView: React.FC<NodesViewProps> = ({
           >
             <Activity className="h-3.5 w-3.5 text-[#A3E635]" />
             <span>{isProbing ? t.profiles.probing : t.profiles.probeLatency}</span>
+          </button>
+          <button
+            onClick={() => setGroupPing((v) => !v)}
+            aria-pressed={groupPing}
+            className={`inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-3 text-xs font-medium ${
+              groupPing
+                ? 'border-[#A3E635]/60 bg-[#121A14] text-[#A3E635]'
+                : 'border-[#242E3F] bg-[#0E131B] text-[#F1F5F9] hover:border-[#334155]'
+            }`}
+          >
+            <span>{t.profiles.groupByPing}</span>
           </button>
           <button
             onClick={() => setShowAetherModal(true)}
@@ -842,121 +1002,18 @@ export const NodesView: React.FC<NodesViewProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1A2230]">
-            {visibleNodes.map((node) => {
-              const selected = node.id === activeNodeId;
-              // A failed probe (timeout / unreachable) reports loss=100 and
-              // latency=0 — show it red as "timeout", never a misleading green
-              // "0 ms". Nodes not probed yet (latency 0, loss 0) show a dash.
-              const failed = node.lossPercent >= 100;
-              const unprobed = !failed && node.latencyMs <= 0;
-              const pingColor = failed
-                ? 'text-[#F87171]'
-                : unprobed
-                  ? 'text-[#6C7787]'
-                  : node.latencyMs <= 45
-                    ? 'text-[#A3E635]'
-                    : node.latencyMs <= 80
-                      ? 'text-[#F59E0B]'
-                      : 'text-[#F87171]';
-              return (
-                <tr key={node.id} className={selected ? 'bg-[#121A14]' : 'hover:bg-[#141B26]'}>
-                  <td className="px-4 py-3">
-                    <div className="font-display text-sm font-semibold text-[#F1F5F9]">
-                      {node.name}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[10px] text-[#6C7787]">
-                      {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
-                      {node.gamingReady ? ` · ${t.profiles.gamingReady}` : ''}
-                    </div>
-                    {(status.status === 'connected' || status.status === 'connecting') &&
-                      status.nodeSocks?.[node.id] === undefined &&
-                      (status.nodeErrors?.[node.id] ? (
-                        <div className="mt-1.5 text-[10px] leading-relaxed text-[#F87171]">
-                          {t.profiles.nodeFailed}: {status.nodeErrors[node.id]}
-                        </div>
-                      ) : (
-                        <div className="mt-1.5 text-[10px] leading-relaxed text-[#6C7787]">
-                          {t.profiles.nodeNotStarted}
-                        </div>
-                      ))}
-                    {status.nodeSocks?.[node.id] !== undefined && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        <span className="text-[10px] font-medium uppercase tracking-wide text-[#6C7787]">
-                          {t.profiles.socksEndpoint}
-                        </span>
-                        <span dir="ltr" className="font-mono text-[11px] tnum text-[#A3E635]">
-                          127.0.0.1:{status.nodeSocks[node.id]}
-                        </span>
-                        <button
-                          onClick={() =>
-                            void handleCopySocks(node.id, status.nodeSocks[node.id])
-                          }
-                          aria-label={`${t.profiles.copySocksEndpoint}: 127.0.0.1:${status.nodeSocks[node.id]}`}
-                          title={t.profiles.copySocksEndpoint}
-                          className="inline-flex items-center gap-1 rounded border border-[#242E3F] bg-[#07090D] px-1.5 py-0.5 text-[10px] font-medium text-[#9BA6B6] hover:border-[#A3E635]/60 hover:text-[#A3E635]"
-                        >
-                          {copiedSocksNodeId === node.id ? (
-                            <Check className="h-3 w-3 text-[#A3E635]" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                          <span>
-                            {copiedSocksNodeId === node.id
-                              ? t.profiles.socksCopied
-                              : t.profiles.socksCopy}
-                          </span>
-                        </button>
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1]">
-                    {effectiveCore(node) === 'aether'
-                      ? `WARP · ${node.aether?.protocol ?? 'masque'}${node.aether?.psiphon ? ' · Psiphon' : node.aether?.tor ? ' · Tor' : ''}`
-                      : `${node.protocol} · ${effectiveCore(node)}`}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-[10px] uppercase text-[#8B97AA]">
-                    {node.source || 'preset'}
-                  </td>
-                  <td className={`px-4 py-3 text-end font-display text-sm font-bold tnum ${pingColor}`}>
-                    {failed ? 'timeout' : unprobed ? '—' : `${node.latencyMs} ms`}
-                  </td>
-                  <td className={`px-4 py-3 text-end font-mono tnum ${failed ? 'text-[#F87171]' : 'text-[#8B97AA]'}`}>
-                    {node.lossPercent.toFixed(1)}%
-                  </td>
-                  <td className="px-4 py-3 text-end">
-                    <div className="inline-flex items-center gap-1.5">
-                      <button
-                        onClick={() => setEditingNode(node)}
-                        className="p-1 text-[#6C7787] hover:text-[#A3E635]"
-                        aria-label="Edit profile"
-                        title="Edit profile"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      {node.isCustom && (
-                        <button
-                          onClick={() => onDeleteNode(node.id)}
-                          className="p-1 text-[#6C7787] hover:text-[#EF4444]"
-                          aria-label="Remove profile"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                      <button
-                        onClick={() => onSelectNode(node.id)}
-                        className={`chamfer-sm px-3 py-1 font-display text-[11px] font-bold uppercase tracking-wide transition-colors ${
-                          selected
-                            ? 'bg-[#A3E635] text-[#07090D]'
-                            : 'border border-[#2F3C50] text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]'
-                        }`}
-                      >
-                        {selected ? t.profiles.selected : t.profiles.select}
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
+            {pingGroups
+              ? pingGroups.map((group) => (
+                  <React.Fragment key={group.band}>
+                    <tr className="bg-[#0A0E14]">
+                      <td colSpan={6} className={`px-4 py-1.5 font-display text-[10px] font-bold uppercase tracking-wider ${bandColor[group.band]}`}>
+                        {bandLabel[group.band]} · {group.items.length}
+                      </td>
+                    </tr>
+                    {group.items.map(renderNodeRow)}
+                  </React.Fragment>
+                ))
+              : visibleNodes.map(renderNodeRow)}
             {visibleNodes.length === 0 && (
               <tr>
                 <td colSpan={6} className="px-4 py-12 text-center">

@@ -949,7 +949,9 @@ pub fn aether_args(
         warnings.push("Psiphon region/mode set but Psiphon is off; ignored".into());
     }
 
-    if a.fragment == Some(true) {
+    // Fragment ON by default: registration to cloudflareclient.com is
+    // SNI-reset in Iran without it; only an explicit false disables.
+    if a.fragment != Some(false) {
         args.push("--fragment".into());
     }
     if let Some(u) = nonempty(&a.upstream) {
@@ -1047,6 +1049,92 @@ pub fn aether_needs_psiphon_bin(a: &AetherOptions) -> bool {
             .is_some_and(|v| v.len() == 2 && v.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
+/// Any identity file for this node (base or protocol-suffixed variants).
+fn aether_identity_exists(identity: &Path) -> bool {
+    if identity.is_file() {
+        return true;
+    }
+    let stem = identity.with_extension("");
+    ["-masque.toml", "-wg.toml", "-gool.toml", "-secondary.toml"]
+        .iter()
+        .any(|s| PathBuf::from(format!("{}{s}", stem.to_string_lossy())).is_file())
+}
+
+/// Pre-register a missing WARP identity through Psiphon (--psiphon-reverse):
+/// in Iran the WARP API itself is TLS-reset, so direct registration never
+/// completes and no identity is ever saved — every start repeats it.
+/// Psiphon's CDN fronting usually reaches the API; once registered the
+/// identity persists and the tunnel itself runs direct. Best-effort.
+async fn aether_preregister(
+    bin: &Path,
+    a: &AetherOptions,
+    identity: &Path,
+    data_dir: &Path,
+) {
+    let protocol = a
+        .protocol
+        .as_deref()
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_else(|| "masque".into());
+    let which = match protocol.as_str() {
+        "wg" | "wireguard" | "warp" => "wg",
+        "gool" | "wiw" => "gool",
+        "mim" | "masque-in-masque" => "mim",
+        _ => "masque",
+    };
+    log::info!(
+        "aether: no WARP identity yet — registering via Psiphon first (direct WARP API is filtered on this network); this can take a few minutes once"
+    );
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--register",
+        which,
+        "--psiphon-reverse",
+        "--fragment",
+        "--psiphon-dir",
+    ])
+    .arg(
+        identity
+            .with_extension("")
+            .to_string_lossy()
+            .to_string()
+            + "-psiphon",
+    )
+    .arg("--config")
+    .arg(identity)
+    .current_dir(cores_dir(data_dir))
+    .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(240), cmd.output()).await {
+        Ok(Ok(out)) => {
+            let text = strip_ansi(&format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+            for line in text.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev() {
+                if !line.trim().is_empty() {
+                    log::info!("core: {}", line.trim());
+                }
+            }
+            if out.status.success() && aether_identity_exists(identity) {
+                log::info!("aether: WARP identity registered and saved — future starts skip registration");
+            } else {
+                log::warn!(
+                    "aether: Psiphon registration did not complete ({}); trying direct start — if it fails, set 'Dial via existing proxy' to a working config's SOCKS or 'Handshake via' to DE",
+                    out.status
+                );
+            }
+        }
+        Ok(Err(e)) => log::warn!("aether: pre-registration could not run: {e}; trying direct start"),
+        Err(_) => log::warn!("aether: Psiphon registration timed out after 240s; trying direct start"),
+    }
+}
+
 /// A free loopback port for Aether's internal WARP bind when Tor or
 /// Psiphon owns the node's assigned port.
 fn free_loopback_port() -> u16 {
@@ -1099,11 +1187,43 @@ pub async fn start_external_node(
             }
         }
         let a = node.aether.clone().unwrap_or_default();
+        // Identity reuse: a recreated/re-imported Aether node gets a new
+        // id and would re-register from scratch (impossible where the
+        // WARP API is filtered). Copy the newest existing identity.
+        if !aether_identity_exists(&identity) {
+            if let Ok(entries) = std::fs::read_dir(&cfg_dir) {
+                let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("aether-") && n.ends_with(".toml"))
+                    })
+                    .filter_map(|p| {
+                        std::fs::metadata(&p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .map(|t| (t, p))
+                    })
+                    .collect();
+                candidates.sort();
+                if let Some((_, src)) = candidates.pop() {
+                    if std::fs::copy(&src, &identity).is_ok() {
+                        log::info!(
+                            "aether: reusing existing WARP identity from {}",
+                            src.display()
+                        );
+                    }
+                }
+            }
+        }
+        let identity_missing = !aether_identity_exists(&identity);
         // --psiphon (and a region --handshake-via, which starts Psiphon
         // there) needs the pt/ companions beside aether.exe. Installs
         // predating that extraction die on spawn with a cryptic error —
         // fetch them once, then fail honestly if still missing.
-        if aether_needs_psiphon_bin(&a) {
+        if aether_needs_psiphon_bin(&a) || identity_missing {
             let pt_bin = cores_dir(data_dir)
                 .join("pt")
                 .join("psiphon-tunnel-core.exe");
@@ -1113,18 +1233,31 @@ pub async fn start_external_node(
                 );
                 install_core(&spec, data_dir).await?;
             }
-            if !pt_bin.is_file() {
+            if !pt_bin.is_file() && aether_needs_psiphon_bin(&a) {
                 bail!("Psiphon needs psiphon-tunnel-core from the Aether archive's pt/ folder, which is missing — reinstall the Aether core from Settings or turn Psiphon / handshake-via off");
             }
+        }
+        // First start ever: register the identity through Psiphon, since
+        // direct WARP API calls are TLS-reset in Iran and would otherwise
+        // retry forever without ever saving an identity. Skipped when the
+        // user already routes via an upstream proxy.
+        if identity_missing
+            && a.upstream.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && cores_dir(data_dir)
+                .join("pt")
+                .join("psiphon-tunnel-core.exe")
+                .is_file()
+        {
+            aether_preregister(&bin, &a, &identity, data_dir).await;
         }
         let internal_port = free_loopback_port();
         let (args, warnings) = aether_args(&a, socks_port, http_port, internal_port, &identity);
         for warning in warnings {
             log::warn!("aether node {}: {warning}", node.name);
         }
-        // 90s: gateway scan + WARP registration + Tor/Psiphon bootstrap
-        // on a filtered network routinely exceeds the old 60s.
-        (identity, args, 90)
+        // 90s normally; 240s when identity still missing (registration
+        // retries on a filtered network) so it is not cut mid-retry.
+        (identity, args, if identity_missing { 240 } else { 90 })
     } else {
         let cfg = config::xray::config(node, settings, socks_port)?;
         let config_path = cfg_dir.join(format!("{}.json", node.id));
@@ -1349,7 +1482,9 @@ pub async fn wait_for_socks_ports(
             let suffix = tail_suffix(tail, 6).await;
             // Name the likely hang when the tail shows it.
             let lower = suffix.to_ascii_lowercase();
-            let hint = if lower.contains("psiphon") && lower.contains("waiting") {
+            let hint = if lower.contains("registration") {
+                " (WARP registration is being filtered — set Aether 'Dial via existing proxy' to a working config's SOCKS, e.g. socks5://127.0.0.1:<port>, or 'Handshake via' to DE, then connect once to save the identity)"
+            } else if lower.contains("psiphon") && lower.contains("waiting") {
                 " (Psiphon is still bootstrapping inside the tunnel)"
             } else if lower.contains("tor is waiting") || lower.contains("tor") && lower.contains("waiting") {
                 " (Tor is still bootstrapping inside the tunnel)"

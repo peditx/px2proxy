@@ -15,14 +15,18 @@
 //! caller in commands.rs, which re-resolves on connect/rule-change and
 //! does not yet expire entries by TTL.
 //!
-//! `ponytail:` single resolver (dns.google), no cache — the caller
-//! re-resolves on connect/rule-change (not per packet). Add a TTL cache +
-//! cloudflare fallback if resolution ever lands on a hot path.
+//! Resolution is cached per (proxy, domain) for the answer TTL and
+//! in-flight requests are de-duplicated: connect + rule-refresh +
+//! pre-warm all ask for the same Blizzard/Discord names within seconds,
+//! and without the cache each ask opened dozens of fresh HTTPS
+//! connections through the tunnel (the dns.google flood in the log).
+//! The endpoint is IP-based (8.8.8.8) so no hostname lookup for the
+//! resolver itself ever rides — or loops through — the tunnel.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -159,78 +163,166 @@ pub async fn resolve_all(proxy: &str, domains: &[String]) -> HashMap<String, Vec
 /// (so callers can match them against their own sets); invalid or
 /// unresolvable domains are absent. Concurrency is bounded so a large
 /// catalog cannot open hundreds of tunnel connections at once.
+/// IP-based DoH endpoints (Google JSON API; the certificate covers the
+/// IP). A hostname endpoint (dns.google) forces a lookup of the
+/// resolver through the very tunnel being warmed — slow, and it floods
+/// the log with CONNECTs. Fallback is the secondary anycast address.
+const DOH_ENDPOINTS: [&str; 2] = ["https://8.8.8.8/resolve", "https://8.8.4.4/resolve"];
+const MAX_CONCURRENT: usize = 4;
+const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+
+struct CacheEntry {
+    at: Instant,
+    ttl: Duration,
+    records: Vec<DohRecord>,
+}
+
+fn cache() -> &'static Mutex<HashMap<(String, String), CacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), CacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Pooled client per proxy URL, so repeat batches reuse the tunnel
+/// connection instead of a fresh CONNECT+TLS per domain per call.
+fn client_for(proxy: &str) -> Option<reqwest::Client> {
+    static CLIENTS: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
+    let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(c) = clients.lock().ok()?.get(proxy) {
+        return Some(c.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(4)
+        .proxy(reqwest::Proxy::all(proxy).ok()?)
+        .build()
+        .ok()?;
+    clients
+        .lock()
+        .ok()?
+        .insert(proxy.to_string(), client.clone());
+    Some(client)
+}
+
+fn cache_ttl(records: &[DohRecord]) -> Duration {
+    if records.is_empty() {
+        return NEGATIVE_TTL;
+    }
+    // Trust CDN answers at least a minute (pre-warm repeats), never
+    // more than an hour.
+    Duration::from_secs(u64::from(min_ttl_secs(records).unwrap_or(300)).clamp(60, 3600))
+}
+
 pub async fn resolve_all_detailed(
     proxy: &str,
     domains: &[String],
 ) -> HashMap<String, Vec<DohRecord>> {
     let mut out = HashMap::new();
-    if domains.is_empty() {
+    // De-duplicate by normalised name first: callers pass overlapping
+    // Blizzard/Discord sets from several services.
+    let mut wanted: Vec<(String, String)> = Vec::new(); // (as-passed, normalised)
+    for domain in domains {
+        if let Some(normalized) = normalize_domain(domain) {
+            if !wanted.iter().any(|(_, n)| *n == normalized) {
+                wanted.push((domain.clone(), normalized));
+            }
+        }
+    }
+    if wanted.is_empty() {
         return out;
     }
-    let Ok(proxy_cfg) = reqwest::Proxy::all(proxy) else {
-        return out;
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .proxy(proxy_cfg)
-        .build()
-    else {
-        return out;
-    };
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
-    let mut set = tokio::task::JoinSet::new();
-    for domain in domains {
-        let Some(normalized) = normalize_domain(domain) else {
-            continue;
+    let mut misses: Vec<(String, String)> = Vec::new();
+    {
+        let mut guard = match cache().lock() {
+            Ok(g) => g,
+            Err(_) => return out,
         };
+        let now = Instant::now();
+        guard.retain(|_, e| now.duration_since(e.at) < e.ttl);
+        for (passed, normalized) in wanted {
+            match guard.get(&(proxy.to_string(), normalized.clone())) {
+                Some(entry) if !entry.records.is_empty() => {
+                    out.insert(passed, entry.records.clone());
+                }
+                Some(_) => {} // negative-cached: recently failed, do not flood
+                None => misses.push((passed, normalized)),
+            }
+        }
+    }
+    if misses.is_empty() {
+        return out;
+    }
+    let Some(client) = client_for(proxy) else {
+        return out;
+    };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
+    let mut set = tokio::task::JoinSet::new();
+    for (passed, normalized) in misses {
         let client = client.clone();
         let semaphore = semaphore.clone();
-        let domain = domain.clone();
         set.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            // A and AAAA concurrently: one slow family must not serialise
-            // behind the other (each has its own 8s client timeout).
-            let (a, aaaa) = tokio::join!(
-                resolve_one(&client, &normalized, 1),
-                resolve_one(&client, &normalized, 28),
-            );
-            let mut records = a;
-            records.extend(aaaa);
-            (domain, records)
+            let mut records = resolve_both(&client, &normalized).await;
+            if records.is_empty() {
+                // One backed-off retry, not a flood: a cold tunnel
+                // often answers the second attempt.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                records = resolve_both(&client, &normalized).await;
+            }
+            (passed, normalized, records)
         });
     }
     while let Some(joined) = set.join_next().await {
-        if let Ok((domain, records)) = joined {
+        if let Ok((passed, normalized, records)) = joined {
+            if let Ok(mut guard) = cache().lock() {
+                guard.insert(
+                    (proxy.to_string(), normalized),
+                    CacheEntry {
+                        at: Instant::now(),
+                        ttl: cache_ttl(&records),
+                        records: records.clone(),
+                    },
+                );
+            }
             if !records.is_empty() {
-                out.insert(domain, records);
+                out.insert(passed, records);
             }
         }
     }
     out
 }
 
-/// One domain + record type via `https://dns.google/resolve`. Returns
-/// empty on any error (a blocked/unreachable resolver must never panic
-/// or stall the caller). `domain` must already be `normalize_domain`d,
-/// so interpolating it into the query string is safe.
+async fn resolve_both(client: &reqwest::Client, domain: &str) -> Vec<DohRecord> {
+    let (a, aaaa) = tokio::join!(
+        resolve_one(client, domain, 1),
+        resolve_one(client, domain, 28),
+    );
+    let mut records = a;
+    records.extend(aaaa);
+    records
+}
+
+/// One domain + record type via the IP-based DoH endpoint. Empty on any
+/// error. `domain` must already be `normalize_domain`d.
 async fn resolve_one(client: &reqwest::Client, domain: &str, rtype: u16) -> Vec<DohRecord> {
     let qtype = if rtype == 28 { "AAAA" } else { "A" };
-    let url = format!("https://dns.google/resolve?name={domain}&type={qtype}");
-    let Ok(resp) = client
-        .get(&url)
-        .header("accept", "application/dns-json")
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    let Ok(resp) = resp.error_for_status() else {
-        return Vec::new();
-    };
-    let Ok(body) = resp.json::<DohBody>().await else {
-        return Vec::new();
-    };
-    parse_records(body, rtype)
+    for endpoint in DOH_ENDPOINTS {
+        let url = format!("{endpoint}?name={domain}&type={qtype}");
+        let Ok(resp) = client
+            .get(&url)
+            .header("accept", "application/dns-json")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        let Ok(resp) = resp.error_for_status() else {
+            continue;
+        };
+        if let Ok(body) = resp.json::<DohBody>().await {
+            return parse_records(body, rtype);
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -298,6 +390,19 @@ mod tests {
         assert_eq!(no_ttl[0].ttl_secs, None);
         assert_eq!(min_ttl_secs(&no_ttl), None);
         assert!(!no_ttl[0].is_expired(Duration::from_secs(86_400)));
+    }
+
+    #[test]
+    fn cache_ttl_clamps_and_negative_caches() {
+        assert_eq!(cache_ttl(&[]), NEGATIVE_TTL);
+        let rec = |ttl| DohRecord {
+            ip: "192.0.2.1".parse().unwrap(),
+            ttl_secs: Some(ttl),
+        };
+        assert_eq!(cache_ttl(&[rec(5)]), Duration::from_secs(60));
+        assert_eq!(cache_ttl(&[rec(300)]), Duration::from_secs(300));
+        assert_eq!(cache_ttl(&[rec(99999)]), Duration::from_secs(3600));
+        assert!(DOH_ENDPOINTS.iter().all(|e| !e.contains("dns.google")));
     }
 
     #[test]

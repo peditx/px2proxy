@@ -14,6 +14,7 @@ import {
 import { save } from '@tauri-apps/plugin-dialog';
 import { api, type DiagnosticsNode, type DiagnosticsReport } from '../api';
 import type { TranslationDict } from '../data/i18n';
+import { formatPing } from '../data/ping';
 
 interface DiagnosticsViewProps {
   t: TranslationDict;
@@ -257,7 +258,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ t }) => {
                       </Row>
                       <Row label={d.country}>{node.country ?? d.unknown}</Row>
                       <Row label={d.latency}>
-                        {node.latencyMs !== null ? `${Math.round(node.latencyMs)} ms` : '—'}
+                        {formatPing(node.latencyMs)}
                       </Row>
                       <Row label={d.socksPort}>
                         {node.socksPort !== null ? (

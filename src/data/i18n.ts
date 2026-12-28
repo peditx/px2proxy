@@ -103,6 +103,13 @@ export interface TranslationDict {
     socksCopied: string;
     nodeFailed: string;
     nodeNotStarted: string;
+    groupByPing: string;
+    pingExcellent: string;
+    pingGood: string;
+    pingFair: string;
+    pingPoor: string;
+    pingUntested: string;
+    pingTimeout: string;
   };
   routes: {
     title: string;
@@ -378,6 +385,13 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       socksCopied: 'Copied',
       nodeFailed: 'Failed to start',
       nodeNotStarted: 'Not started — only the active and app-assigned configs run',
+      groupByPing: 'Group by ping',
+      pingExcellent: 'Excellent · ≤60 ms',
+      pingGood: 'Good · 61–120 ms',
+      pingFair: 'Fair · 121–200 ms',
+      pingPoor: 'Poor · >200 ms',
+      pingUntested: 'Not tested yet',
+      pingTimeout: 'Timeout / unreachable',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -651,6 +665,13 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       socksCopied: 'کپی شد',
       nodeFailed: 'شروع نشد',
       nodeNotStarted: 'شروع نشده — فقط کانفیگ فعال و کانفیگ‌های تخصیص‌یافته به برنامه‌ها اجرا می‌شوند',
+      groupByPing: 'گروه‌بندی بر اساس پینگ',
+      pingExcellent: 'عالی · حداکثر ۶۰ میلی‌ثانیه',
+      pingGood: 'خوب · ۶۱ تا ۱۲۰ میلی‌ثانیه',
+      pingFair: 'متوسط · ۱۲۱ تا ۲۰۰ میلی‌ثانیه',
+      pingPoor: 'ضعیف · بیش از ۲۰۰ میلی‌ثانیه',
+      pingUntested: 'هنوز تست نشده',
+      pingTimeout: 'تایم‌اوت / در دسترس نیست',
     },
     routes: {
       title: 'مسیرهای اسپلیت و خروجی JSON',
@@ -924,6 +945,13 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       socksCopied: 'Copied',
       nodeFailed: 'Failed to start',
       nodeNotStarted: 'Not started — only the active and app-assigned configs run',
+      groupByPing: 'Group by ping',
+      pingExcellent: 'Excellent · ≤60 ms',
+      pingGood: 'Good · 61–120 ms',
+      pingFair: 'Fair · 121–200 ms',
+      pingPoor: 'Poor · >200 ms',
+      pingUntested: 'Not tested yet',
+      pingTimeout: 'Timeout / unreachable',
     },
     routes: {
       title: 'Маршруты и экспорт JSON',
@@ -1197,6 +1225,13 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       socksCopied: 'Copied',
       nodeFailed: 'Failed to start',
       nodeNotStarted: 'Not started — only the active and app-assigned configs run',
+      groupByPing: 'Group by ping',
+      pingExcellent: 'Excellent · ≤60 ms',
+      pingGood: 'Good · 61–120 ms',
+      pingFair: 'Fair · 121–200 ms',
+      pingPoor: 'Poor · >200 ms',
+      pingUntested: 'Not tested yet',
+      pingTimeout: 'Timeout / unreachable',
     },
     routes: {
       title: '分流规则与 JSON 导出',

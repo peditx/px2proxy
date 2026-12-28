@@ -58,7 +58,19 @@ pub fn clear() {
 struct LogFacade;
 
 impl log::Log for LogFacade {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        // reqwest/hyper debug spam ("starting new connection",
+        // "proxy intercepts") flooded the log UI dozens of lines per
+        // second during DoH pre-warm; keep only their warnings/errors.
+        let target = metadata.target();
+        if metadata.level() > log::Level::Info
+            && (target.starts_with("reqwest")
+                || target.starts_with("hyper")
+                || target.starts_with("h2")
+                || target.starts_with("rustls"))
+        {
+            return false;
+        }
         true
     }
     fn log(&self, record: &log::Record) {
