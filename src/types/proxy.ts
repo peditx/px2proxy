@@ -4,7 +4,21 @@ export type ServiceCategory =
   | 'launchers'
   | 'ai'
   | 'music'
-  | 'social';
+  | 'social'
+  | 'consoles'
+  | 'nvidia'
+  | 'daw'
+  | 'video';
+
+export type GameGenre =
+  | 'fps'
+  | 'battle-royale'
+  | 'moba'
+  | 'rpg'
+  | 'racing'
+  | 'sports'
+  | 'survival'
+  | 'other';
 
 export type RoutingAction = 'proxy' | 'direct' | 'block';
 
@@ -49,6 +63,10 @@ export interface ServiceApp {
   steamAppId?: number;
   iconUrl?: string;
   iconSlug?: string;
+  /** Wide artwork/banner URL for the big-card view (falls back to icon). */
+  bannerUrl?: string;
+  /** Game genre key for the genre chips (games only). */
+  genre?: GameGenre;
   udpRecommended?: boolean;
   defaultRoutingMode?: AppRoutingMode;
   regionBlocked?: boolean;

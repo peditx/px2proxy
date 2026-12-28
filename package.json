@@ -3,7 +3,7 @@
   "private": true,
   "license": "LicenseRef-PolyForm-Noncommercial-1.0.0",
   "author": "PeDitX",
-  "version": "0.3.46",
+  "version": "0.4.1",
   "type": "module",
   "scripts": {
     "predev": "node scripts/generate-pwa-icons.mjs",

@@ -5,6 +5,7 @@ import {
   HelpCircle,
   LayoutDashboard,
   Minus,
+  Power,
   RefreshCw,
   Route,
   ScanSearch,
@@ -1171,7 +1172,7 @@ export default function App() {
         </aside>
 
         {/* Scrollable Content Viewport */}
-        <main className="gaming-grid-bg min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#07090D] p-4 sm:p-5">
+        <main className="gaming-grid-bg min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#07090D] p-4 pb-28 sm:p-5 sm:pb-28">
           <div className="mx-auto max-w-6xl">
             {actionError && (
               <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-2.5 text-xs text-[#FCA5A5]">
@@ -1356,6 +1357,29 @@ export default function App() {
             )}
           </div>
         </main>
+      </div>
+
+      {/* Floating connect bar over the bottom menu */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-[calc(env(safe-area-inset-bottom,0px)+72px)] z-40 flex justify-center px-3 md:bottom-5 md:ps-52">
+        <div className="pointer-events-auto flex items-center gap-3 rounded-2xl border border-[#313C4B] bg-[#11151B]/95 py-2 pe-3 ps-2 shadow-2xl backdrop-blur">
+          {isConnected || isConnecting ? (
+            <button onClick={() => void handleToggleConnection()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#E11D48] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#F43F5E]">
+              <Power className="h-3.5 w-3.5" />
+              <span>{t.apps.stopAll} ({t.disconnect})</span>
+            </button>
+          ) : (
+            <button onClick={() => void handleToggleConnection()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#A3E635] px-3.5 py-2 text-xs font-bold text-[#0B0D10] hover:bg-[#BEF264]">
+              <Power className="h-3.5 w-3.5" />
+              <span>{t.connect}</span>
+            </button>
+          )}
+          <span className="flex items-center gap-1.5 text-xs font-medium text-[#F1F5F9]">
+            <span className={`h-2 w-2 rounded-full ${isConnected ? 'bg-[#A3E635]' : 'bg-[#6C7787]'}`} />
+            {t.apps.activeRoutes.replace('{count}', String(routedCount))}
+          </span>
+        </div>
       </div>
 
       {/* Mobile Bottom Nav */}

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { LayoutGrid, List, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
+import { LayoutGrid, List, Plus, RectangleHorizontal, RefreshCw, Search, Star, Trash2, X } from 'lucide-react';
 import type {
   AppRoutingMode,
   AppRuleState,
@@ -8,7 +8,9 @@ import type {
   RoutingAction,
   ServiceApp,
   ServiceCategory,
+  GameGenre,
 } from '../types/proxy';
+import { GAME_GENRES } from '../data/services';
 import type { TranslationDict } from '../data/i18n';
 import { ServiceLogo, guessDomainFromName, resolveAutoIconCandidates } from './ServiceLogo';
 import { useIconCache } from '../iconCache';
@@ -31,8 +33,8 @@ const QUICK_CUSTOM_PRESETS: Array<{
   { name: 'Slack', exe: 'slack.exe', domain: 'slack.com', iconSlug: 'slack', category: 'social' },
   { name: 'Zoom', exe: 'Zoom.exe', domain: 'zoom.us', iconSlug: 'zoom', category: 'social' },
   { name: 'qBittorrent', exe: 'qbittorrent.exe', domain: 'qbittorrent.org', iconSlug: 'qbittorrent', category: 'launchers' },
-  { name: 'NVIDIA App', exe: 'NVIDIA App.exe', domain: 'nvidia.com', iconSlug: 'nvidia', category: 'launchers' },
-  { name: 'GeForce NOW', exe: 'GeForceNOW.exe', domain: 'nvidia.com', iconSlug: 'nvidia', category: 'launchers' },
+  { name: 'NVIDIA App', exe: 'NVIDIA App.exe', domain: 'nvidia.com', iconSlug: 'nvidia', category: 'nvidia' },
+  { name: 'GeForce NOW', exe: 'GeForceNOW.exe', domain: 'nvidia.com', iconSlug: 'nvidia', category: 'nvidia' },
   { name: 'ExitLag', exe: 'ExitLag.exe', domain: 'exitlag.com', category: 'launchers' },
   { name: 'Medal.tv', exe: 'Medal.exe', domain: 'medal.tv', category: 'social' },
 ];
@@ -58,12 +60,54 @@ const CATEGORY_ORDER: Array<'all' | 'favorites' | ServiceCategory> = [
   'all',
   'favorites',
   'games',
-  'discord',
-  'launchers',
   'ai',
+  'launchers',
+  'consoles',
+  'nvidia',
   'music',
+  'daw',
+  'video',
+  'discord',
   'social',
 ];
+
+const GENRE_ORDER: Array<'all' | GameGenre> = [
+  'all', 'fps', 'battle-royale', 'moba', 'rpg', 'racing', 'sports', 'survival', 'other',
+];
+
+/** Big-card artwork: banner URL from the catalog, else Steam header art,
+ *  cached in localStorage once it loads; fixed icon tile as final fallback. */
+const AppBanner: React.FC<{ app: ServiceApp }> = ({ app }) => {
+  const candidates = [
+    app.bannerUrl,
+    app.steamAppId
+      ? `https://cdn.cloudflare.steamstatic.com/steam/apps/${app.steamAppId}/header.jpg`
+      : undefined,
+    app.steamAppId
+      ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/header.jpg`
+      : undefined,
+  ].filter((u): u is string => Boolean(u));
+  const [idx, setIdx] = useState(0);
+  const url = candidates[idx];
+  if (!url) {
+    return (
+      <div
+        className="flex h-32 w-full items-center justify-center sm:h-36"
+        style={{ background: `linear-gradient(135deg, ${app.brandColor}55, #0B0D10 75%)` }}
+      >
+        <ServiceLogo logoKey={app.logoKey} brandColor={app.brandColor} name={app.name}
+          domain={app.domains[0]} iconUrl={app.iconUrl} iconSlug={app.iconSlug}
+          steamAppId={app.steamAppId} cacheKey={app.id} size="lg" />
+      </div>
+    );
+  }
+  return (
+    <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer"
+      onError={() => setIdx((i) => i + 1)}
+      onLoad={() => { try { localStorage.setItem(`px2-banner:${app.id}`, url); } catch { /* cache best-effort */ } }}
+      className="h-32 w-full object-cover sm:h-36" />
+  );
+};
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 MB';
@@ -237,7 +281,9 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState<'all' | 'favorites' | ServiceCategory>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyRouted, setOnlyRouted] = useState(false);
-  const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
+  const [viewMode, setViewMode] = useState<'cards' | 'grid' | 'table'>(() => (localStorage.getItem('px2-apps-view') as 'cards' | 'grid' | 'table') || 'cards');
+  const [selectedGenre, setSelectedGenre] = useState<'all' | GameGenre>('all');
+  const changeView = (v: 'cards' | 'grid' | 'table') => { setViewMode(v); try { localStorage.setItem('px2-apps-view', v); } catch { /* ignore */ } };
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   const [newName, setNewName] = useState('');
@@ -280,6 +326,10 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
       ai: 0,
       music: 0,
       social: 0,
+      consoles: 0,
+      nvidia: 0,
+      daw: 0,
+      video: 0,
     };
     for (const s of services) counts[s.category] += 1;
     return counts;
@@ -293,6 +343,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
       } else if (selectedCategory !== 'all' && app.category !== selectedCategory) {
         return false;
       }
+      if (selectedGenre !== 'all' && (app.genre ?? GAME_GENRES[app.id]) !== selectedGenre) return false;
       if (onlyRouted && appRules[app.id]?.action !== 'proxy') return false;
       if (!q) return true;
       return (
@@ -301,7 +352,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
         app.domains.some((d) => d.toLowerCase().includes(q))
       );
     });
-  }, [services, appRules, favorites, selectedCategory, searchQuery, onlyRouted]);
+  }, [services, appRules, favorites, selectedCategory, selectedGenre, searchQuery, onlyRouted]);
 
   const handleSubmitCustom = (e: React.FormEvent) => {
     e.preventDefault();
@@ -373,27 +424,28 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
         </div>
       )}
 
-      {/* Category Filter Tabs */}
-      <div className="flex items-center gap-1 overflow-x-auto border-b border-[#232B36]">
+      {/* Category chips (PulsePing-style) */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-[#232B36] bg-[#11151B] p-2">
         {CATEGORY_ORDER.map((cat) => {
           const active = selectedCategory === cat;
           return (
-            <button
-              key={cat}
-              onClick={() => setSelectedCategory(cat)}
-              className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
-                active
-                  ? 'border-[#A3E635] text-[#F1F5F9]'
-                  : 'border-transparent text-[#9BA6B6] hover:text-[#F1F5F9]'
-              }`}
-            >
+            <button key={cat} onClick={() => { setSelectedCategory(cat); if (cat !== 'games' && cat !== 'all') setSelectedGenre('all'); }}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${active ? 'bg-[#1F2732] text-[#F1F5F9] ring-1 ring-[#313C4B]' : 'text-[#9BA6B6] hover:text-[#F1F5F9]'}`}>
               <span>{t.categories[cat]}</span>
-              <span className="font-mono text-[10px] tnum text-[#6C7787]">
-                {categoryCounts[cat]}
-              </span>
+              <span className="font-mono text-[10px] tnum text-[#6C7787]">{categoryCounts[cat]}</span>
             </button>
           );
         })}
+        {(selectedCategory === 'games' || selectedCategory === 'all') && (
+          <div className="flex w-full flex-wrap items-center gap-1.5 border-t border-[#232B36]/70 pt-2">
+            {GENRE_ORDER.map((g) => (
+              <button key={g} onClick={() => setSelectedGenre(g)}
+                className={`whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${selectedGenre === g ? 'bg-[#A3E635] text-[#0B0D10]' : 'text-[#9BA6B6] hover:text-[#F1F5F9]'}`}>
+                {t.apps.genres[g]}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Search & Bulk Actions */}
@@ -462,7 +514,14 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
           </button>
           <div className="inline-flex h-8 items-center rounded-md border border-[#232B36] bg-[#11151B] p-0.5">
             <button
-              onClick={() => setViewMode('grid')}
+              onClick={() => changeView('cards')}
+              title={t.apps.cardView}
+              className={`inline-flex h-6.5 w-7 items-center justify-center rounded ${viewMode === 'cards' ? 'bg-[#1F2732] text-[#F1F5F9]' : 'text-[#6C7787]'}`}
+            >
+              <RectangleHorizontal className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => changeView('grid')}
               title={t.apps.gridView}
               className={`inline-flex h-6.5 w-7 items-center justify-center rounded ${
                 viewMode === 'grid' ? 'bg-[#1F2732] text-[#F1F5F9]' : 'text-[#6C7787]'
@@ -471,7 +530,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
               <LayoutGrid className="h-3.5 w-3.5" />
             </button>
             <button
-              onClick={() => setViewMode('table')}
+              onClick={() => changeView('table')}
               title={t.apps.tableView}
               className={`inline-flex h-6.5 w-7 items-center justify-center rounded ${
                 viewMode === 'table' ? 'bg-[#1F2732] text-[#F1F5F9]' : 'text-[#6C7787]'
@@ -502,6 +561,58 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
           >
             {t.apps.resetFilter}
           </button>
+        </div>
+      ) : viewMode === 'cards' ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {filteredServices.map((app) => {
+            const rule = appRules[app.id] ?? { action: 'direct' as RoutingAction, udpBoost: false, bytesDown: 0, bytesUp: 0 };
+            const isProxied = rule.action === 'proxy';
+            return (
+              <div key={app.id} className={`overflow-hidden rounded-2xl border transition-colors ${isProxied ? 'border-[#A3E635]/45 bg-[#141A15]' : 'border-[#232B36] bg-[#11151B] hover:border-[#313C4B]'}`}>
+                <div className="relative">
+                  <AppBanner app={app} />
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 to-transparent px-3 pb-2 pt-8">
+                    <div className="flex items-end justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-bold text-white">{app.name}</div>
+                        <div className="truncate font-mono text-[10px] text-white/70">{app.executables[0] || app.domains[0] || '—'}</div>
+                      </div>
+                      <button onClick={() => onToggleFavorite(app.id)} aria-label="Toggle favorite" className="shrink-0 text-white/70 hover:text-[#FACC15]">
+                        <Star className={`h-4 w-4 ${favorites.includes(app.id) ? 'fill-[#FACC15] text-[#FACC15]' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="space-y-2.5 p-3">
+                  <div className="flex items-center justify-between font-mono text-[10px] tnum text-[#9BA6B6]">
+                    <span>{t.categories[app.category]}</span>
+                    <span>↓ {formatBytes(rule.bytesDown)} · ↑ {formatBytes(rule.bytesUp)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="inline-flex rounded border border-[#232B36] bg-[#0B0D10] p-0.5">
+                      {(['proxy', 'direct', 'block'] as RoutingAction[]).map((action) => (
+                        <button key={action} onClick={() => onSetAction(app.id, action)}
+                          className={`rounded px-2.5 py-1 text-[11px] font-medium ${rule.action === action ? (action === 'proxy' ? 'bg-[#A3E635] text-[#0B0D10]' : action === 'block' ? 'bg-[#EF4444] text-white' : 'bg-[#1F2732] text-[#F1F5F9]') : 'text-[#6C7787] hover:text-[#F1F5F9]'}`}>
+                          {t.apps[action]}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="flex items-center gap-1.5">
+                      {app.isCustom && (
+                        <button onClick={() => onDeleteCustomApp(app.id)} aria-label="Remove custom app" className="text-[#6C7787] hover:text-[#EF4444]"><Trash2 className="h-3.5 w-3.5" /></button>
+                      )}
+                      <button onClick={() => onToggleUdp(app.id)} className={`rounded border px-2 py-1 font-mono text-[10px] font-medium ${rule.udpBoost ? 'border-[#A3E635]/50 bg-[#A3E635]/10 text-[#A3E635]' : 'border-[#232B36] text-[#6C7787] hover:text-[#F1F5F9]'}`}>{t.apps.udp}</button>
+                    </span>
+                  </div>
+                  {(isProxied || rule.udpBoost) && (
+                    <AppRoutingControls t={t} app={app} rule={rule} nodes={nodes} activeNodeId={activeNodeId}
+                      forceFull={app.regionBlocked || app.id === 'overwatch2' || (app.id === 'battlenet' && appRules['overwatch2']?.action === 'proxy' && rule.action === 'proxy')}
+                      onPatch={(patch) => onSetAppRule(app.id, patch)} />
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
       ) : viewMode === 'grid' ? (
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -890,7 +1001,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     onChange={(e) => setNewCategory(e.target.value as ServiceCategory)}
                     className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
                   >
-                    {(['games', 'discord', 'launchers', 'ai', 'music', 'social'] as ServiceCategory[]).map(
+                    {(['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'social'] as ServiceCategory[]).map(
                       (cat) => (
                         <option key={cat} value={cat}>
                           {t.categories[cat]}

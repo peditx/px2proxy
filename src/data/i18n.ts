@@ -1,4 +1,4 @@
-import type { Language, ServiceCategory, ViewTab } from '../types/proxy';
+import type { GameGenre, Language, ServiceCategory, ViewTab } from '../types/proxy';
 
 export interface TranslationDict {
   nav: Record<ViewTab, string>;
@@ -81,6 +81,10 @@ export interface TranslationDict {
     routeDirect: string;
     routeConfig: string;
     regionBlockedHint: string;
+    cardView: string;
+    activeRoutes: string;
+    stopAll: string;
+    genres: Record<'all' | GameGenre, string>;
   };
   profiles: {
     title: string;
@@ -333,6 +337,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       ai: 'AI',
       music: 'Music',
       social: 'Social',
+      consoles: 'Consoles',
+      nvidia: 'NVIDIA',
+      daw: 'Music Production',
+      video: 'Video Editing',
     },
     apps: {
       title: 'Apps, Games & Services',
@@ -380,6 +388,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       routeDirect: 'Direct',
       routeConfig: 'Via config',
       regionBlockedHint: 'Region-blocked both sides: keep Full — shunt/direct UDP will not enter the game.',
+      cardView: 'Cards',
+      activeRoutes: '{count} active routes',
+      stopAll: 'Stop all',
+      genres: { all: 'All games', fps: 'FPS', 'battle-royale': 'Battle Royale', moba: 'MOBA & Strategy', rpg: 'RPG', racing: 'Racing', sports: 'Sports', survival: 'Survival', other: 'Other' },
     },
     profiles: {
       title: 'Profiles & Configs',
@@ -630,6 +642,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       ai: 'هوش مصنوعی',
       music: 'موزیک',
       social: 'اجتماعی',
+      consoles: 'کنسول‌ها',
+      nvidia: 'انویدیا',
+      daw: 'تولید موسیقی (DAW)',
+      video: 'ویرایش ویدیو',
     },
     apps: {
       title: 'بازی‌ها، دیسکورد و سرویس‌ها',
@@ -677,6 +693,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       routeDirect: 'مستقیم',
       routeConfig: 'از کانفیگ',
       regionBlockedHint: 'از هر دو طرف برای منطقه بسته است: روی «کامل» بماند — شانت یا UDP مستقیم وارد بازی نمی‌شود.',
+      cardView: 'کارت بزرگ',
+      activeRoutes: '{count} مسیر فعال همزمان',
+      stopAll: 'توقف همه',
+      genres: { all: 'همه بازی‌ها', fps: 'شوتر اول‌شخص', 'battle-royale': 'بتل‌رویال', moba: 'موبا و استراتژیک', rpg: 'نقش‌آفرینی', racing: 'مسابقه‌ای', sports: 'ورزشی', survival: 'بقا', other: 'سایر' },
     },
     profiles: {
       title: 'پروفایل‌ها و سرورها',
@@ -927,6 +947,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       ai: 'ИИ',
       music: 'Музыка',
       social: 'Соцсети',
+      consoles: 'Консоли',
+      nvidia: 'NVIDIA',
+      daw: 'Музыкальное производство',
+      video: 'Видеомонтаж',
     },
     apps: {
       title: 'Игры, Discord и сервисы',
@@ -974,6 +998,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       routeDirect: 'Direct',
       routeConfig: 'Via config',
       regionBlockedHint: 'Region-blocked both sides: keep Full — shunt/direct UDP will not enter the game.',
+      cardView: 'Карточки',
+      activeRoutes: '{count} активных маршрутов',
+      stopAll: 'Стоп всё',
+      genres: { all: 'Все игры', fps: 'FPS', 'battle-royale': 'Battle Royale', moba: 'MOBA', rpg: 'RPG', racing: 'Гонки', sports: 'Спорт', survival: 'Выживание', other: 'Другие' },
     },
     profiles: {
       title: 'Профили и серверы',
@@ -1224,6 +1252,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       ai: 'AI 服务',
       music: '音乐',
       social: '社交',
+      consoles: '主机',
+      nvidia: 'NVIDIA',
+      daw: '音乐制作',
+      video: '视频剪辑',
     },
     apps: {
       title: '游戏、Discord 与应用',
@@ -1271,6 +1303,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       routeDirect: 'Direct',
       routeConfig: 'Via config',
       regionBlockedHint: 'Region-blocked both sides: keep Full — shunt/direct UDP will not enter the game.',
+      cardView: '大卡片',
+      activeRoutes: '{count} 条活动路由',
+      stopAll: '全部停止',
+      genres: { all: '全部游戏', fps: 'FPS', 'battle-royale': '大逃杀', moba: 'MOBA', rpg: 'RPG', racing: '竞速', sports: '体育', survival: '生存', other: '其他' },
     },
     profiles: {
       title: '节点配置',

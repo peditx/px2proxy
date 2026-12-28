@@ -11,6 +11,10 @@ pub enum ServiceCategory {
     Ai,
     Music,
     Social,
+    Consoles,
+    Nvidia,
+    Daw,
+    Video,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

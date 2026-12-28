@@ -2,15 +2,19 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useIconCache } from '../iconCache';
 import {
   siAnthropic,
+  siAudacity,
   siApplemusic,
   siAudiomack,
   siBandcamp,
+  siBandlab,
+  siBitwig,
   siBattledotnet,
   siBetterdiscord,
   siBluesky,
   siBungie,
   siClaude,
   siCounterstrike,
+  siDavinciresolve,
   siCurseforge,
   siCursor,
   siDeepseek,
@@ -40,13 +44,16 @@ import {
   siMihoyo,
   siMistralai,
   siModrinth,
+  siObsstudio,
   siOllama,
   siPandora,
   siPatreon,
   siPerplexity,
   siPinterest,
   siPlaystation,
+  siProtools,
   siPubg,
+  siReasonstudios,
   siReddit,
   siRiotgames,
   siRoblox,
@@ -55,8 +62,10 @@ import {
   siShazam,
   siSignal,
   siSnapchat,
+  siSony,
   siSoundcloud,
   siSpotify,
+  siSteinberg,
   siSteam,
   siSuno,
   siTeamspeak,
@@ -67,7 +76,9 @@ import {
   siTwitch,
   siUbisoft,
   siValorant,
+  siVegas,
   siWhatsapp,
+  siWondersharefilmora,
   siWindsurf,
   siX,
   siYoutube,
@@ -82,15 +93,19 @@ interface SimpleIconDef {
 
 const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   anthropic: siAnthropic,
+  audacity: siAudacity,
   applemusic: siApplemusic,
   audiomack: siAudiomack,
   bandcamp: siBandcamp,
+  cakewalk: siBandlab,
+  bitwig: siBitwig,
   battlenet: siBattledotnet,
   betterdiscord: siBetterdiscord,
   bluesky: siBluesky,
   bungie: siBungie,
   claude: siClaude,
   counterstrike: siCounterstrike,
+  davinciresolve: siDavinciresolve,
   curseforge: siCurseforge,
   cursor: siCursor,
   deepseek: siDeepseek,
@@ -120,13 +135,16 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   mihoyo: siMihoyo,
   mistral: siMistralai,
   modrinth: siModrinth,
+  obsstudio: siObsstudio,
   ollama: siOllama,
   pandora: siPandora,
   patreon: siPatreon,
   perplexity: siPerplexity,
   pinterest: siPinterest,
   playstation: siPlaystation,
+  protools: siProtools,
   pubg: siPubg,
+  reason: siReasonstudios,
   reddit: siReddit,
   riotgames: siRiotgames,
   roblox: siRoblox,
@@ -135,8 +153,10 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   shazam: siShazam,
   signal: siSignal,
   snapchat: siSnapchat,
+  sonycatalyst: siSony,
   soundcloud: siSoundcloud,
   spotify: siSpotify,
+  cubase: siSteinberg,
   steam: siSteam,
   suno: siSuno,
   teamspeak: siTeamspeak,
@@ -147,7 +167,9 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   twitch: siTwitch,
   ubisoft: siUbisoft,
   valorant: siValorant,
+  vegaspro: siVegas,
   whatsapp: siWhatsapp,
+  filmora: siWondersharefilmora,
   windsurf: siWindsurf,
   x: siX,
   youtube: siYoutube,
@@ -160,7 +182,17 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
  * (muse.ai / antigravity.google). Inline SVG only — no binary assets in
  * git and no network fetch, so these always render, even offline.
  */
-export const FIXED_ICON_KEYS = new Set(['muse', 'antigravity']);
+export const FIXED_ICON_KEYS = new Set([
+  'muse', 'antigravity', 'suno', 'googleflowmusic',
+  // DAW / music-production: favicons are unreliable, always render offline
+  'flstudio', 'ableton', 'cubase', 'studioone', 'protools', 'reaper', 'bitwig', 'reason', 'cakewalk', 'audacity', 'ilok', 'wavescentral', 'nativeaccess', 'uaconnect', 'arturia', 'splice',
+  // Video editing: Adobe/CapCut marks are not in simple-icons, render offline
+  'capcut', 'premierepro', 'aftereffects', 'photoshop', 'illustrator', 'creativecloud', 'davinciresolve', 'vegaspro', 'sonycatalyst', 'filmora', 'camtasia', 'obsstudio',
+]);
+
+const VIDEO_ICON_KEYS = new Set([
+  'capcut', 'premierepro', 'aftereffects', 'photoshop', 'illustrator', 'creativecloud', 'davinciresolve', 'vegaspro', 'sonycatalyst', 'filmora', 'camtasia', 'obsstudio',
+]);
 
 export function hasFixedIcon(logoKey: string): boolean {
   return FIXED_ICON_KEYS.has(logoKey);
@@ -174,6 +206,45 @@ const FixedIcon: React.FC<{ logoKey: string; className: string }> = ({ logoKey, 
         <path d="M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9L12 2z" />
         <circle cx="19" cy="17.5" r="1.8" />
         <circle cx="5" cy="18.5" r="1.3" />
+      </svg>
+    );
+  }
+  if (logoKey === 'suno') {
+    // Bundled Suno mark (simple-icons path) — always renders offline;
+    // the official banner/logo URLs are used for the big-card artwork.
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <path d={siSuno.path} />
+      </svg>
+    );
+  }
+  const dawIcon = SIMPLE_ICON_MAP[logoKey];
+  if (dawIcon) {
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <path d={dawIcon.path} />
+      </svg>
+    );
+  }
+  if (VIDEO_ICON_KEYS.has(logoKey)) {
+    // Video editor without a bundled brand mark: fixed clapper/play glyph
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5V7H3V5.5z" opacity="0.55" />
+        <rect x="3" y="8.5" width="18" height="11" rx="1.5" />
+        <path d="M10.2 11.2v5.6c0 .6.7 1 1.2.7l4.4-2.8c.5-.3.5-1 0-1.3l-4.4-2.8c-.5-.4-1.2 0-1.2.6z" fill="#0B0D10" />
+      </svg>
+    );
+  }
+  if (FIXED_ICON_KEYS.has(logoKey)) {
+    // DAW without a bundled brand mark: fixed equalizer/waveform glyph
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <rect x="3" y="9" width="2.6" height="6" rx="1.3" />
+        <rect x="7.2" y="5" width="2.6" height="14" rx="1.3" />
+        <rect x="11.4" y="8" width="2.6" height="8" rx="1.3" />
+        <rect x="15.6" y="3.5" width="2.6" height="17" rx="1.3" />
+        <rect x="19.8" y="10" width="2.6" height="4" rx="1.3" transform="translate(-1.4 0)" />
       </svg>
     );
   }
@@ -228,6 +299,36 @@ export function guessDomainFromName(name: string): string {
     claude: 'claude.ai',
     muse: 'muse.ai',
     antigravity: 'antigravity.google',
+    'fl studio': 'image-line.com',
+    ableton: 'ableton.com',
+    cubase: 'steinberg.net',
+    'studio one': 'presonus.com',
+    'pro tools': 'avid.com',
+    reaper: 'reaper.fm',
+    bitwig: 'bitwig.com',
+    reason: 'reasonstudios.com',
+    cakewalk: 'bandlab.com',
+    audacity: 'audacityteam.org',
+    ilok: 'ilok.com',
+    waves: 'waves.com',
+    'native access': 'native-instruments.com',
+    'ua connect': 'uaudio.com',
+    arturia: 'arturia.com',
+    splice: 'splice.com',
+    capcut: 'capcut.com',
+    premiere: 'adobe.com',
+    'after effects': 'adobe.com',
+    photoshop: 'adobe.com',
+    illustrator: 'adobe.com',
+    'creative cloud': 'adobe.com',
+    davinci: 'blackmagicdesign.com',
+    vegas: 'magix.com',
+    catalyst: 'sony.com',
+    filmora: 'wondershare.com',
+    camtasia: 'techsmith.com',
+    suno: 'suno.com',
+    'flow music': 'flowmusic.app',
+    'google flow music': 'flowmusic.app',
   };
   for (const [k, v] of Object.entries(known)) {
     if (clean.includes(k)) return v;
