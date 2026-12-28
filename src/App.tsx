@@ -297,16 +297,24 @@ export default function App() {
     document.documentElement.lang = settings.language;
   }, [settings.language]);
 
-  // Installed-PWA (standalone) sizing: index.css keys the full-screen
-  // height off @media (display-mode: standalone), but older iOS
-  // home-screen apps don't match that query — they only expose the
-  // non-standard navigator.standalone. Mirror both onto <html> so the
-  // shell fills the screen instead of letterboxing with black bars.
+  // Installed-PWA (standalone) sizing: index.css pins the shell to the
+  // screen edges (fixed inset:0) under @media (display-mode:
+  // standalone), but older iOS home-screen apps don't match that query
+  // — they only expose the non-standard navigator.standalone. The
+  // inline script in index.html mirrors both onto <html> before first
+  // paint; keep it current here if the display mode changes while the
+  // app is open (installed mid-session, foldable posture change).
   useEffect(() => {
-    const standalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
-    document.documentElement.classList.toggle('standalone', standalone);
+    const query = window.matchMedia('(display-mode: standalone)');
+    const apply = () => {
+      const standalone =
+        query.matches ||
+        (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+      document.documentElement.classList.toggle('standalone', standalone);
+    };
+    apply();
+    query.addEventListener('change', apply);
+    return () => query.removeEventListener('change', apply);
   }, []);
 
   // Session timer counts from the backend-provided start time.

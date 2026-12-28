@@ -241,6 +241,22 @@ export interface TranslationDict {
     adminRunning: string;
     adminNotRunning: string;
     restartAsAdmin: string;
+    coresTitle: string;
+    coreNotInstalled: string;
+    corePinned: string;
+    coreVersionMismatch: string;
+    coreInstall: string;
+    coreReinstall: string;
+    coreDownloading: string;
+    coreImport: string;
+    coreImporting: string;
+    coreImported: string;
+    coreCheckUpdate: string;
+    coreCheckingUpdate: string;
+    coreUpdateTo: string;
+    coreUpdating: string;
+    coreUpToDate: string;
+    coreImportHint: string;
   };
   help: {
     title: string;
@@ -524,6 +540,22 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       adminRunning: 'Running elevated — WinDivert per-app routing is available.',
       adminNotRunning: 'Not elevated — per-app routing (WinDivert) needs Administrator. Restart elevated to enable it.',
       restartAsAdmin: 'Restart as Admin',
+      coresTitle: 'Tunnel Cores',
+      coreNotInstalled: 'not installed',
+      corePinned: 'pinned',
+      coreVersionMismatch: 'differs from pinned',
+      coreInstall: 'Install',
+      coreReinstall: 'Reinstall',
+      coreDownloading: 'Downloading…',
+      coreImport: 'Import from file',
+      coreImporting: 'Importing…',
+      coreImported: 'Imported →',
+      coreCheckUpdate: 'Check update',
+      coreCheckingUpdate: 'Checking…',
+      coreUpdateTo: 'Update to',
+      coreUpdating: 'Updating…',
+      coreUpToDate: 'Up to date',
+      coreImportHint: 'No GitHub access? Download the core release .zip (or the .exe) elsewhere and import it here.',
     },
     help: {
       title: 'Help & About px2proxy',
@@ -805,6 +837,22 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       adminRunning: 'در حال اجرا با دسترسی ادمین — مسیریابی WinDivert فعال است.',
       adminNotRunning: 'بدون دسترسی ادمین — مسیریابی هر-برنامه‌ای (WinDivert) به ادمین نیاز دارد. با دسترسی دوباره اجرا کنید.',
       restartAsAdmin: 'اجرا با دسترسی ادمین',
+      coresTitle: 'هسته‌های تونل',
+      coreNotInstalled: 'نصب نشده',
+      corePinned: 'نسخه‌ی پین‌شده',
+      coreVersionMismatch: 'با نسخه‌ی پین‌شده فرق دارد',
+      coreInstall: 'نصب',
+      coreReinstall: 'نصب دوباره',
+      coreDownloading: 'در حال دانلود…',
+      coreImport: 'ایمپورت از فایل',
+      coreImporting: 'در حال ایمپورت…',
+      coreImported: 'ایمپورت شد ←',
+      coreCheckUpdate: 'بررسی آپدیت',
+      coreCheckingUpdate: 'در حال بررسی…',
+      coreUpdateTo: 'آپدیت به',
+      coreUpdating: 'در حال آپدیت…',
+      coreUpToDate: 'به‌روز است',
+      coreImportHint: 'به گیت‌هاب دسترسی نداری؟ فایل .zip ریلیز هسته (یا .exe آن) را جای دیگری دانلود کن و همین‌جا ایمپورت کن.',
     },
     help: {
       title: 'راهنما و درباره px2proxy',
@@ -1086,6 +1134,22 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       adminRunning: 'Запущено с правами администратора — маршрутизация WinDivert по приложениям доступна.',
       adminNotRunning: 'Без повышения прав — для маршрутизации по приложениям (WinDivert) нужен администратор. Перезапустите от администратора.',
       restartAsAdmin: 'Перезапуск от админа',
+      coresTitle: 'Ядра туннеля',
+      coreNotInstalled: 'не установлено',
+      corePinned: 'закреплённая версия',
+      coreVersionMismatch: 'отличается от закреплённой',
+      coreInstall: 'Установить',
+      coreReinstall: 'Переустановить',
+      coreDownloading: 'Загрузка…',
+      coreImport: 'Импорт из файла',
+      coreImporting: 'Импорт…',
+      coreImported: 'Импортировано →',
+      coreCheckUpdate: 'Проверить обновление',
+      coreCheckingUpdate: 'Проверка…',
+      coreUpdateTo: 'Обновить до',
+      coreUpdating: 'Обновление…',
+      coreUpToDate: 'Актуально',
+      coreImportHint: 'Нет доступа к GitHub? Скачайте .zip релиза ядра (или .exe) в другом месте и импортируйте здесь.',
     },
     help: {
       title: 'Справка о px2proxy',
@@ -1367,6 +1431,22 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       adminRunning: '已提权运行 — WinDivert 按应用路由可用。',
       adminNotRunning: '未提权 — 按应用路由 (WinDivert) 需要管理员。请以管理员身份重新启动。',
       restartAsAdmin: '以管理员重启',
+      coresTitle: '隧道内核',
+      coreNotInstalled: '未安装',
+      corePinned: '锁定版本',
+      coreVersionMismatch: '与锁定版本不同',
+      coreInstall: '安装',
+      coreReinstall: '重新安装',
+      coreDownloading: '下载中…',
+      coreImport: '从文件导入',
+      coreImporting: '导入中…',
+      coreImported: '已导入 →',
+      coreCheckUpdate: '检查更新',
+      coreCheckingUpdate: '检查中…',
+      coreUpdateTo: '更新到',
+      coreUpdating: '更新中…',
+      coreUpToDate: '已是最新',
+      coreImportHint: '无法访问 GitHub？在其他地方下载内核发布的 .zip（或 .exe），然后在此导入。',
     },
     help: {
       title: '帮助与关于 px2proxy',

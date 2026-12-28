@@ -42,6 +42,12 @@ const STR = {
     https: 'HTTPS (local certificate)',
     httpsHint:
       'Recommended: the phone treats the Remote UI as a secure context (installable as an app) and traffic is encrypted. Install the CA below on the phone once; plain HTTP stays on the same port for that download and as a fallback.',
+    httpsOnTitle: 'HTTPS on — what you get',
+    httpsOnBody:
+      'Android/Chrome can install Remote as an app (PWA: home-screen icon, full-screen, no browser bars) — browsers only allow that over HTTPS. Traffic between phone and PC is encrypted. Cost: a one-time CA install on each phone (steps below); without it the browser shows a certificate warning.',
+    httpsOffTitle: 'HTTPS off (plain HTTP) — simpler',
+    httpsOffBody:
+      'Nothing to install: open the address and it works, no certificate warnings. But the browser will not offer “Install app” on Android, and traffic on your LAN is unencrypted. Fine on a trusted home network if you only open it in the browser.',
     caTitle: 'Install the CA on your phone (once)',
     caDesc:
       'Open this plain-HTTP link on the phone, download the CA, install it with the steps below, then open the HTTPS address / QR above. Without the CA the browser shows a certificate warning.',
@@ -85,6 +91,12 @@ const STR = {
     https: 'HTTPS (گواهی محلی)',
     httpsHint:
       'پیشنهاد می‌شود: گوشی رابط ریموت را امن حساب می‌کند (قابل نصب مثل اپ) و ترافیک رمزنگاری می‌شود. CA زیر را یک‌بار روی گوشی نصب کن؛ HTTP ساده روی همان پورت برای دانلود CA و به‌عنوان جایگزین می‌ماند.',
+    httpsOnTitle: 'HTTPS روشن — چه چیزی می‌گیری',
+    httpsOnBody:
+      'اندروید/کروم می‌تواند ریموت را مثل اپ نصب کند (PWA: آیکون روی صفحه‌ی اصلی، تمام‌صفحه، بدون نوار مرورگر)؛ مرورگرها این را فقط روی HTTPS اجازه می‌دهند. ترافیک بین گوشی و کامپیوتر هم رمزنگاری می‌شود. هزینه‌اش: نصب یک‌باره‌ی CA روی هر گوشی (قدم‌های پایین)؛ بدون آن مرورگر هشدار گواهی نشان می‌دهد.',
+    httpsOffTitle: 'HTTPS خاموش (HTTP ساده) — ساده‌تر',
+    httpsOffBody:
+      'هیچ چیزی برای نصب نیست: آدرس را باز می‌کنی و کار می‌کند، بدون هشدار گواهی. اما مرورگر روی اندروید گزینه‌ی «نصب اپ» را نمی‌دهد و ترافیک روی شبکه‌ی داخلی رمزنگاری نمی‌شود. روی شبکه‌ی خانگی مطمئن، اگر فقط در مرورگر بازش می‌کنی، کافی است.',
     caTitle: 'نصب CA روی گوشی (یک‌بار)',
     caDesc:
       'این لینک HTTP ساده را روی گوشی باز کن، CA را دانلود و با قدم‌های زیر نصب کن، بعد آدرس/QR HTTPS بالا را باز کن. بدون CA مرورگر هشدار گواهی نشان می‌دهد.',
@@ -247,6 +259,24 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
               {t.https}
             </div>
             <p className="mt-1 max-w-xl text-[11px] leading-5 text-[#6C7787]">{t.httpsHint}</p>
+            <div className="mt-2 grid max-w-xl gap-2 sm:grid-cols-2">
+              <div
+                className={`rounded-lg border p-2.5 ${
+                  https ? 'border-[#A3E635]/50 bg-[#121A13]' : 'border-[#232B36] bg-[#0B0D10]'
+                }`}
+              >
+                <div className="text-[11px] font-semibold text-[#F1F5F9]">{t.httpsOnTitle}</div>
+                <p className="mt-1 text-[11px] leading-5 text-[#9BA6B6]">{t.httpsOnBody}</p>
+              </div>
+              <div
+                className={`rounded-lg border p-2.5 ${
+                  https ? 'border-[#232B36] bg-[#0B0D10]' : 'border-[#A3E635]/50 bg-[#121A13]'
+                }`}
+              >
+                <div className="text-[11px] font-semibold text-[#F1F5F9]">{t.httpsOffTitle}</div>
+                <p className="mt-1 text-[11px] leading-5 text-[#9BA6B6]">{t.httpsOffBody}</p>
+              </div>
+            </div>
           </div>
           <button
             role="switch"

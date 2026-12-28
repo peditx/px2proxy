@@ -20,18 +20,27 @@
 
 @layer base {
   html {
-    background-color: #07090D;
+    /* Header/bottom-nav colour, not the main-area colour: any strip the
+       OS paints or exposes at the screen edges (status bar, home
+       indicator, a short viewport during rotation) then blends with the
+       header/nav instead of reading as a black letterbox bar. Matches
+       theme-color in index.html and theme/background in the manifest. */
+    background-color: #0B0E14;
     color: #F1F5F9;
+    color-scheme: dark;
     font-family: var(--font-sans);
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
 
   html[dir="rtl"] {
     font-family: "Vazirmatn", "Plus Jakarta Sans", system-ui, sans-serif;
   }
 
-  /* Full-height chain the app shell sizes against. In a standalone PWA
-     100% is the whole screen; in a browser tab the shell uses 100dvh
-     instead (below), so no unit is ever stacked on another. */
+  /* Full-height chain behind the app shell. The shell itself uses
+     100dvh in a browser tab and fixed inset:0 when installed (below),
+     so no unit is ever stacked on another. */
   html, body, #root {
     height: 100%;
     max-width: 100%;
@@ -39,7 +48,8 @@
 
   body {
     margin: 0;
-    background-color: #07090D;
+    /* Same edge colour as html above; the shell/main paint #07090D. */
+    background-color: #0B0E14;
     color: #F1F5F9;
     overflow: hidden;
     overscroll-behavior: none;
@@ -149,23 +159,41 @@
   height: 100dvh;
 }
 
-/* Installed PWA: there is no browser chrome, so 100% of the
-   html/body/#root chain is the true screen height. iOS standalone is
-   known to report a short 100dvh (as if Safari's toolbars were still
-   present), which letterboxed the app with black space top and bottom;
-   sizing from the percentage chain fills the screen exactly.
-   html.standalone is set from App.tsx via navigator.standalone for iOS
-   versions whose home-screen apps don't match display-mode. */
+/* Installed PWA: pin the shell to the screen edges instead of sizing it
+   by height. Both 100dvh and the 100% html/body/#root chain have been
+   seen to report short in standalone mode (iOS as if Safari's toolbars
+   were still present, Android Chrome around the status/navigation
+   bars), letterboxing the app with dead space top and bottom even with
+   viewport-fit=cover. position:fixed + inset:0 anchors the shell's top
+   to the top of the screen and its bottom to the bottom of the screen
+   directly, so no reported height is involved at all; the header and
+   bottom nav then absorb the safe-area insets inside the shell (once
+   each, below), painting their backgrounds under the status bar /
+   home indicator. html.standalone is set before first paint by the
+   inline script in index.html (and kept current by App.tsx) for iOS
+   versions whose home-screen apps don't match display-mode; the media
+   query is the no-JS-class backup. Keep the two blocks in sync. */
 @media (display-mode: standalone) {
-  html, body, #root, .app-shell {
+  html, body, #root {
     height: 100%;
+  }
+  .app-shell {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    height: auto;
   }
 }
 html.standalone,
 html.standalone body,
-html.standalone #root,
-html.standalone .app-shell {
+html.standalone #root {
   height: 100%;
+}
+html.standalone .app-shell {
+  position: fixed;
+  inset: 0;
+  width: auto;
+  height: auto;
 }
 
 /* Header owns the top safe area (once): its background paints under the
@@ -203,4 +231,20 @@ html.standalone .app-shell {
   text-align: center;
   white-space: normal;
   overflow-wrap: break-word;
+}
+
+/* Side safe areas for the scrolling content (landscape notch / rounded
+   corners), applied once here. The header and bottom nav already own
+   the top/bottom insets, so main must not add those again. The max()
+   keeps the existing p-4 / sm:p-5 padding whenever the insets are 0
+   (desktop, portrait), so this only ever widens padding past a notch. */
+.app-shell main {
+  padding-left: max(1rem, env(safe-area-inset-left, 0px));
+  padding-right: max(1rem, env(safe-area-inset-right, 0px));
+}
+@media (min-width: 640px) {
+  .app-shell main {
+    padding-left: max(1.25rem, env(safe-area-inset-left, 0px));
+    padding-right: max(1.25rem, env(safe-area-inset-right, 0px));
+  }
 }

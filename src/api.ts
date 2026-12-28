@@ -261,6 +261,43 @@ export interface UpdateInfo {
   downloadUrl: string | null;
 }
 
+// One tunnel core's state (backend `core_status`). `version` is the
+// installed binary's self-reported version (null when not installed or
+// unreadable); `pinnedTag` is the release px2proxy pins/downloads;
+// `versionOk` is true when the installed binary matches the pin.
+export interface CoreStatusEntry {
+  engine: string;
+  bin: string;
+  installed: boolean;
+  path: string | null;
+  pinnedTag?: string | null;
+  version?: string | null;
+  versionOk?: boolean;
+}
+
+// Result of a per-core update check (backend `check_core_update`).
+// `latestTag` is the newest upstream release tag; `updateAvailable` is
+// true when it differs from the installed version. Fields are optional
+// so an older backend payload still renders.
+export interface CoreUpdateInfo {
+  engine: string;
+  installedVersion?: string | null;
+  pinnedTag?: string | null;
+  latestTag?: string | null;
+  updateAvailable: boolean;
+}
+
+/** Chunked File -> base64 (no data: prefix), safe for multi-MB cores. */
+export async function fileToBase64(file: File): Promise<string> {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < buf.length; i += CHUNK) {
+    binary += String.fromCharCode(...buf.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
 export const api = {
   getState: () => invoke<FullState>('get_state'),
   getLogs: () => invoke<LogEntry[]>('get_logs'),
@@ -335,10 +372,21 @@ export const api = {
   resetDefaults: () => invoke<FullState>('reset_defaults'),
 
   installCore: (engine: string) => invoke<string>('install_core_cmd', { engine }),
-  coreStatus: () =>
-    invoke<Array<{ engine: string; bin: string; installed: boolean; path: string | null }>>(
-      'core_status',
-    ),
+  coreStatus: () => invoke<CoreStatusEntry[]>('core_status'),
+  // Import a core the user already has (release .zip or bare .exe),
+  // e.g. downloaded elsewhere when GitHub is unreachable. Desktop
+  // passes the picked file's path; Remote (browser, no local path)
+  // uploads the bytes base64-encoded. Both resolve to the installed
+  // binary path, like installCore.
+  importCoreFromFile: (engine: string, path: string) =>
+    invoke<string>('import_core_from_file', { engine, path }),
+  importCoreBytes: (engine: string, fileName: string, dataBase64: string) =>
+    invoke<string>('import_core_bytes', { engine, fileName, dataBase64 }),
+  // Check upstream for a newer core release, then download/install it.
+  // updateCore resolves to the installed binary path.
+  checkCoreUpdate: (engine: string) =>
+    invoke<CoreUpdateInfo>('check_core_update', { engine }),
+  updateCore: (engine: string) => invoke<string>('update_core', { engine }),
 
   loadIconCache: () => invoke<Record<string, string>>('load_icon_cache'),
   cacheIcons: (entries: IconCacheEntry[], force: boolean) =>

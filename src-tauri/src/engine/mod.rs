@@ -19,6 +19,11 @@ pub struct CoreSpec {
     pub repo: &'static str,
     /// Substring that identifies the Windows x64 asset in the release.
     pub asset_hint: &'static str,
+    /// Exact release asset file name (direct download URL, no API needed).
+    pub asset_name: &'static str,
+    /// SHA-256 of the pinned release archive; verified after download so
+    /// mirror fallbacks cannot substitute a different archive.
+    pub archive_sha256: &'static str,
     /// Pinned release tag this app's config generation was validated
     /// against (sing-box check / xray run -test matrix, 2026-12-28).
     /// Cores are NEVER fetched as "latest": upstream removes config
@@ -36,6 +41,8 @@ pub const XRAY: CoreSpec = CoreSpec {
     archive_name: "xray.exe",
     repo: "XTLS/Xray-core",
     asset_hint: "windows-64.zip",
+    asset_name: "Xray-windows-64.zip",
+    archive_sha256: "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d",
     pinned_tag: "v26.12.22",
     version_marker: "26.12.22",
 };
@@ -48,6 +55,8 @@ pub const SINGBOX: CoreSpec = CoreSpec {
     archive_name: "sing-box.exe",
     repo: "shtorm-7/sing-box-extended",
     asset_hint: "windows-amd64.zip",
+    asset_name: "sing-box-1.14.10-extended-2.7.6-windows-amd64.zip",
+    archive_sha256: "09177788088dae87eee6bd20b6d4a663c14d3c8ff72f9bc18f28536c6b08bb5e",
     pinned_tag: "v1.14.10-extended-2.7.6",
     version_marker: "1.14.10-extended-2.7.6",
 };
@@ -60,6 +69,8 @@ pub const AETHER: CoreSpec = CoreSpec {
     archive_name: "aether.exe",
     repo: "CluvexStudio/Aether",
     asset_hint: "windows-x86_64.zip",
+    asset_name: "aether-windows-x86_64.zip",
+    archive_sha256: "5e1200abf0c4ad0ed26677d4af8622b08aa4adb8005abd9bd28ed1e03102ed0e",
     pinned_tag: "v2.5.0",
     version_marker: "2.5.0",
 };
@@ -73,6 +84,8 @@ pub const PATTN: CoreSpec = CoreSpec {
     archive_name: "xray.exe",
     repo: "patterniha/Xray-core",
     asset_hint: "windows-64.zip",
+    asset_name: "Xray-windows-64.zip",
+    archive_sha256: "d141fefbebfa3e298067407c23f7685fba2aaf5ddbfbd04b1348d4f637d2b05b",
     pinned_tag: "v26.12.27",
     version_marker: "26.12.27",
 };
@@ -136,17 +149,18 @@ fn install_lock() -> &'static tokio::sync::Mutex<()> {
 
 pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     let _guard = install_lock().lock().await;
-    // Bounded: an offline/slow network must fail with a clear error, not
-    // hang connect forever. 90s covers a slow core download.
+    // Bounded but generous: githubusercontent is heavily throttled on
+    // some networks (a 35 MB core at ~50 KB/s needs ~12 min). Downloads
+    // resume from the .part file, so a timeout is not lost progress.
     match tokio::time::timeout(
-        std::time::Duration::from_secs(90),
+        std::time::Duration::from_secs(20 * 60),
         install_core_inner(spec, data_dir),
     )
     .await
     {
         Ok(result) => result,
         Err(_) => bail!(
-            "downloading the {} core ({}) timed out after 90s — check the connection and retry, or install it from Settings",
+            "downloading the {} core ({}) timed out after 20 min — progress is kept and the next attempt resumes; check the connection and retry, or copy the core manually into the cores folder (Settings shows the path)",
             engine_label(spec.engine),
             spec.pinned_tag
         ),
@@ -184,60 +198,218 @@ async fn install_core_inner(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf>
     let client = reqwest::Client::builder()
         .no_proxy()
         .user_agent("px2proxy")
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(85))
+        .connect_timeout(std::time::Duration::from_secs(20))
+        // No total-request timeout: a throttled 35 MB archive legitimately
+        // takes many minutes. Stall detection is per-chunk instead.
         .build()?;
 
-    // Resolve the pinned release assets via the GitHub API.
-    let api = format!(
-        "https://api.github.com/repos/{}/releases/tags/{}",
-        spec.repo, spec.pinned_tag
+    let bytes = download_core_archive(&client, spec, &dest_dir).await?;
+    extract_exe(&bytes, spec.archive_name, &dest)?;
+    log::info!(
+        "installed core {} {} at {}",
+        spec.bin_name,
+        spec.pinned_tag,
+        dest.display()
     );
-    let release: serde_json::Value = client
-        .get(&api)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let assets = release
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .context("release has no assets")?;
-    let name_of = |a: &serde_json::Value| {
-        a.get("name")
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    };
-    // Exact asset only. A "any windows .zip" fallback grabbed the wrong
-    // architecture/flavour when upstream renamed assets; failing loudly
-    // with the expected suffix is better than installing a broken core.
-    let asset = assets
-        .iter()
-        .find(|a| name_of(a).ends_with(spec.asset_hint))
+    Ok(dest)
+}
+
+/// Candidate URLs for the pinned archive: direct GitHub first, then
+/// public GitHub mirrors (safe: the archive SHA-256 is pinned in the
+/// spec and verified before extraction), then a user mirror prefix from
+/// PX2PROXY_CORE_MIRROR (e.g. "https://mirror.example/").
+fn core_download_urls(spec: &CoreSpec) -> Vec<String> {
+    let direct = format!(
+        "https://github.com/{}/releases/download/{}/{}",
+        spec.repo, spec.pinned_tag, spec.asset_name
+    );
+    let mut urls = vec![direct.clone()];
+    if let Ok(prefix) = std::env::var("PX2PROXY_CORE_MIRROR") {
+        let prefix = prefix.trim();
+        if !prefix.is_empty() {
+            urls.push(format!("{}{}", prefix.trim_end_matches('/'), direct));
+        }
+    }
+    for mirror in ["https://ghfast.top/", "https://gh-proxy.com/"] {
+        urls.push(format!("{mirror}{direct}"));
+    }
+    urls
+}
+
+/// Download the pinned archive with resume + retries + progress.
+/// Progress lives in `{cores}/.downloads/<asset>.part` and survives
+/// failures/timeouts/app restarts; a Range request continues where the
+/// previous attempt stopped. Each source gets several attempts with
+/// exponential backoff; a stalled stream (no chunk for 60s) is aborted
+/// and retried instead of hanging. The final archive must match the
+/// pinned SHA-256 or it is discarded with an exact error.
+async fn download_core_archive(
+    client: &reqwest::Client,
+    spec: &CoreSpec,
+    dest_dir: &Path,
+) -> Result<Vec<u8>> {
+    let dl_dir = dest_dir.join(".downloads");
+    std::fs::create_dir_all(&dl_dir)?;
+    // PattN and Xray share the asset name; keep their partials apart.
+    let part = dl_dir.join(format!(
+        "{}-{}.part",
+        engine_label(spec.engine).replace(' ', "-"),
+        spec.asset_name
+    ));
+    let mut last_err: Option<anyhow::Error> = None;
+    for (src_idx, url) in core_download_urls(spec).iter().enumerate() {
+        for attempt in 1..=4u32 {
+            match download_once(client, spec, url, &part).await {
+                Ok(bytes) => {
+                    let _ = std::fs::remove_file(&part);
+                    return Ok(bytes);
+                }
+                Err(e) => {
+                    let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                    log::warn!(
+                        "core download {} source {} attempt {attempt}/4 failed ({e:#}); {} KiB kept for resume",
+                        spec.asset_name,
+                        src_idx + 1,
+                        have / 1024
+                    );
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        let backoff = std::time::Duration::from_secs(2u64.pow(attempt));
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no download source")))
         .with_context(|| {
             format!(
-                "pinned {} release {} has no asset ending in {:?} — update px2proxy",
+                "downloading {} {} ({}) from GitHub/mirrors failed — githubusercontent may be throttled on this network; retry (progress resumes) or copy {} manually into {}",
                 engine_label(spec.engine),
                 spec.pinned_tag,
-                spec.asset_hint
+                spec.asset_name,
+                spec.bin_name,
+                dest_dir.display()
             )
-        })?;
-    let url = asset
-        .get("browser_download_url")
-        .and_then(|u| u.as_str())
-        .context("asset has no download url")?;
+        })
+}
 
-    let bytes = client
-        .get(url)
+async fn download_once(
+    client: &reqwest::Client,
+    spec: &CoreSpec,
+    url: &str,
+    part: &Path,
+) -> Result<Vec<u8>> {
+    use std::io::{Read as _, Write as _};
+    let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let mut resp = req
         .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    extract_exe(&bytes, spec.archive_name, &dest)?;
-    Ok(dest)
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        // Partial is complete or stale; verify what we have.
+        let bytes = std::fs::read(part)?;
+        return verify_archive(spec, bytes, part);
+    }
+    if !status.is_success() {
+        bail!("GET {url} -> HTTP {status}");
+    }
+    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && have > 0;
+    if !resumed {
+        have = 0;
+    }
+    let total = resp
+        .content_length()
+        .map(|n| if resumed { have + n } else { n });
+    log::info!(
+        "downloading {} {}: {} ({} KiB already present{})",
+        spec.asset_name,
+        spec.pinned_tag,
+        url,
+        have / 1024,
+        total
+            .map(|t| format!(", total {} KiB", t / 1024))
+            .unwrap_or_default()
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(!resumed)
+        .append(resumed)
+        .open(part)?;
+    let mut done = have;
+    let mut last_logged_pct: i64 = -1;
+    loop {
+        // Stall guard: throttled-but-alive is fine, silent is not.
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(60), resp.chunk())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "download stalled: no data for 60s at {} KiB{}",
+                    done / 1024,
+                    total
+                        .map(|t| format!(" of {} KiB", t / 1024))
+                        .unwrap_or_default()
+                )
+            })?
+            .with_context(|| format!("reading {url} at {} KiB", done / 1024))?;
+        let Some(chunk) = chunk else { break };
+        file.write_all(&chunk)?;
+        done += chunk.len() as u64;
+        if let Some(t) = total.filter(|t| *t > 0) {
+            let pct = (done * 100 / t) as i64;
+            if pct >= last_logged_pct + 5 {
+                last_logged_pct = pct;
+                log::info!(
+                    "downloading {}: {pct}% ({} / {} KiB)",
+                    spec.asset_name,
+                    done / 1024,
+                    t / 1024
+                );
+            }
+        }
+    }
+    file.flush()?;
+    drop(file);
+    if let Some(t) = total {
+        if done < t {
+            bail!(
+                "download incomplete: {} of {} KiB received (kept for resume)",
+                done / 1024,
+                t / 1024
+            );
+        }
+    }
+    let mut bytes = Vec::with_capacity(done as usize);
+    std::fs::File::open(part)?.read_to_end(&mut bytes)?;
+    verify_archive(spec, bytes, part)
+}
+
+fn verify_archive(spec: &CoreSpec, bytes: Vec<u8>, part: &Path) -> Result<Vec<u8>> {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(&bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if hex != spec.archive_sha256 {
+        // Corrupt/substituted archive: never extract, never resume onto it.
+        let _ = std::fs::remove_file(part);
+        bail!(
+            "{} SHA-256 mismatch: got {hex}, expected {} ({} bytes) — discarded",
+            spec.asset_name,
+            spec.archive_sha256,
+            bytes.len()
+        );
+    }
+    log::info!(
+        "downloaded {} ({} KiB, SHA-256 verified)",
+        spec.asset_name,
+        bytes.len() / 1024
+    );
+    Ok(bytes)
 }
 
 fn extract_exe(zip_bytes: &[u8], bin_name: &str, dest: &Path) -> Result<()> {
@@ -312,6 +484,78 @@ fn extract_exe(zip_bytes: &[u8], bin_name: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+
+/// Import a core from a user-supplied file (release .zip or bare .exe),
+/// e.g. downloaded elsewhere when GitHub is unreachable. Validates that
+/// the binary reports a version; a version different from the pin is
+/// accepted with a warning (user's explicit choice), garbage is not.
+pub async fn import_core_bytes(spec: &CoreSpec, data_dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let _guard = install_lock().lock().await;
+    let dest_dir = cores_dir(data_dir);
+    std::fs::create_dir_all(&dest_dir)?;
+    let dest = dest_dir.join(spec.bin_name);
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".zip") || bytes.starts_with(b"PK\x03\x04") {
+        extract_exe(bytes, spec.archive_name, &dest)
+            .with_context(|| format!("{} not found in {file_name}", spec.archive_name))?;
+    } else if lower.ends_with(".exe") || bytes.starts_with(b"MZ") {
+        std::fs::write(&dest, bytes)?;
+    } else {
+        bail!("unsupported core file {file_name}: choose the release .zip or the .exe");
+    }
+    match core_version(&dest, spec.engine).await {
+        Some(v) => {
+            if !v.contains(spec.version_marker) {
+                log::warn!("imported {} is '{v}', px2proxy is validated against {}", spec.bin_name, spec.pinned_tag);
+            }
+            log::info!("imported core {} ({v}) from {file_name}", spec.bin_name);
+            Ok(dest)
+        }
+        None => {
+            let _ = std::fs::remove_file(&dest);
+            bail!("{file_name} does not look like a {} core (no version reported) — not installed", engine_label(spec.engine))
+        }
+    }
+}
+
+/// Latest upstream release tag for a core (GitHub API).
+pub async fn latest_core_tag(spec: &CoreSpec) -> Result<String> {
+    let client = reqwest::Client::builder().no_proxy().user_agent("px2proxy")
+        .connect_timeout(std::time::Duration::from_secs(20)).build()?;
+    let url = format!("https://api.github.com/repos/{}/releases/latest", spec.repo);
+    let v: serde_json::Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    v.get("tag_name").and_then(|t| t.as_str()).map(|t| t.to_string())
+        .context("latest release has no tag_name")
+}
+
+/// User-triggered core update: download the newest upstream release
+/// asset (matching the pinned asset hint) and install it. Only ever
+/// runs from the Settings "Update core" button, never automatically,
+/// because config formats change between core releases.
+pub async fn update_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
+    let _guard = install_lock().lock().await;
+    let client = reqwest::Client::builder().no_proxy().user_agent("px2proxy")
+        .connect_timeout(std::time::Duration::from_secs(20)).build()?;
+    let url = format!("https://api.github.com/repos/{}/releases/latest", spec.repo);
+    let v: serde_json::Value = client.get(&url).send().await?.error_for_status()?.json().await?;
+    let tag = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("latest").to_string();
+    let asset = v.get("assets").and_then(|a| a.as_array())
+        .and_then(|assets| assets.iter().find(|a| a.get("name").and_then(|n| n.as_str())
+            .is_some_and(|n| n.to_ascii_lowercase().contains(&spec.asset_hint.to_ascii_lowercase()))))
+        .context("no matching Windows asset in latest release")?;
+    let dl = asset.get("browser_download_url").and_then(|u| u.as_str()).context("asset has no download url")?;
+    log::info!("updating core {} to {tag} from {dl}", spec.bin_name);
+    let bytes = client.get(dl).send().await?.error_for_status()?.bytes().await?;
+    let dest_dir = cores_dir(data_dir);
+    std::fs::create_dir_all(&dest_dir)?;
+    let dest = dest_dir.join(spec.bin_name);
+    extract_exe(&bytes, spec.archive_name, &dest)?;
+    match core_version(&dest, spec.engine).await {
+        Some(ver) => { log::info!("updated core {} to {ver}", spec.bin_name); Ok(dest) }
+        None => bail!("updated {} did not report a version", spec.bin_name),
+    }
+}
+
 pub struct StartedCore {
     pub child: Child,
     pub engine: CoreEngine,
@@ -334,7 +578,28 @@ async fn ensure_core(
 ) -> Result<PathBuf> {
     if let Some(found) = find_core(spec, data_dir, resource_dir) {
         match core_version(&found, spec.engine).await {
-            Some(v) if v.contains(spec.version_marker) => return Ok(found),
+            Some(v) if v.contains(spec.version_marker) => {
+                // Bundled core (Xray/sing-box ship in the installer):
+                // copy into the data cores dir on first use so updates
+                // and manual replacement have one canonical place and
+                // no download is ever needed for the pinned version.
+                let dest = cores_dir(data_dir).join(spec.bin_name);
+                if found != dest {
+                    if let Ok(()) = std::fs::create_dir_all(cores_dir(data_dir)) {
+                        if std::fs::copy(&found, &dest).is_ok() {
+                            if let Some(parent) = found.parent() {
+                                let dll = parent.join("wintun.dll");
+                                if dll.is_file() {
+                                    let _ = std::fs::copy(&dll, cores_dir(data_dir).join("wintun.dll"));
+                                }
+                            }
+                            log::info!("installed bundled core {} {} (no download)", spec.bin_name, spec.pinned_tag);
+                            return Ok(dest);
+                        }
+                    }
+                }
+                return Ok(found);
+            }
             Some(v) => {
                 log::warn!(
                     "{} at {} is '{v}', px2proxy is validated against {} — repairing",
@@ -1692,7 +1957,24 @@ pub fn kill_orphan_cores(data_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::socks5_handshake_ok;
+    use super::{core_download_urls, socks5_handshake_ok, AETHER, PATTN, SINGBOX, XRAY};
+
+    #[test]
+    fn core_download_urls_are_pinned_direct_then_mirrors() {
+        for spec in [XRAY, SINGBOX, AETHER, PATTN] {
+            let urls = core_download_urls(&spec);
+            assert_eq!(
+                urls[0],
+                format!(
+                    "https://github.com/{}/releases/download/{}/{}",
+                    spec.repo, spec.pinned_tag, spec.asset_name
+                )
+            );
+            assert!(urls.len() >= 3, "mirror fallbacks present");
+            assert_eq!(spec.archive_sha256.len(), 64);
+            assert!(spec.archive_sha256.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]

@@ -18,3 +18,7 @@ bun.lock
 # PWA icons are generated at build time from src-tauri/icons/app-icon.png
 # (scripts/generate-pwa-icons.mjs, prebuild hook) — binary, not in git
 public/icons/
+# Bundled cores fetched at build time (build.rs)
+src-tauri/resources/cores/*.exe
+src-tauri/resources/cores/*.dll
+src-tauri/resources/cores/.*.v*

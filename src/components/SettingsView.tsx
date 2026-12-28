@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { Download, RotateCcw } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowUpCircle, Download, FolderOpen, RotateCcw } from 'lucide-react';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import type { CoreEngine, Language, ProxySettings } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
-import { api, isRemote } from '../api';
+import { api, fileToBase64, isRemote, type CoreStatusEntry, type CoreUpdateInfo } from '../api';
 
 // Tunnel cores the user can download (backend `install_core_cmd` ids).
 const CORE_ROWS = [
@@ -71,9 +72,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onResetDefaults,
 }) => {
   const [resetDone, setResetDone] = useState(false);
-  const [cores, setCores] = useState<Array<{ engine: string; bin: string; installed: boolean; path: string | null }>>([]);
-  const [installing, setInstalling] = useState<string | null>(null);
+  const [cores, setCores] = useState<CoreStatusEntry[]>([]);
+  // One core operation at a time: `${engine}:${install|import|check|update}`.
+  const [coreBusy, setCoreBusy] = useState<string | null>(null);
   const [coreMsg, setCoreMsg] = useState('');
+  const [coreUpdates, setCoreUpdates] = useState<Record<string, CoreUpdateInfo>>({});
+  // Remote import goes through a hidden <input type=file> (browser has
+  // no local path to hand the backend); desktop uses the native dialog.
+  const coreFileInput = useRef<HTMLInputElement>(null);
+  const importEngine = useRef<string>('');
   // Text/number settings commit on blur/Enter, not per keystroke: the
   // backend validates them (and reconnects if connected), so intermediate
   // values like "2" while typing "2080" must never be sent.
@@ -96,18 +103,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
   useEffect(refreshCores, []);
 
-  const handleInstallCore = async (engine: string) => {
-    setInstalling(engine);
+  const runCoreOp = async (
+    engine: string,
+    op: 'install' | 'import' | 'check' | 'update',
+    fn: () => Promise<string>,
+  ) => {
+    setCoreBusy(`${engine}:${op}`);
     setCoreMsg('');
     try {
-      const path = await api.installCore(engine);
-      setCoreMsg(`Installed → ${path}`);
+      setCoreMsg(await fn());
     } catch (e) {
       setCoreMsg(String(e));
     } finally {
-      setInstalling(null);
+      setCoreBusy(null);
       refreshCores();
     }
+  };
+
+  const handleInstallCore = (engine: string) =>
+    runCoreOp(engine, 'install', async () => {
+      const path = await api.installCore(engine);
+      return `Installed → ${path}`;
+    });
+
+  const handleImportCore = async (engine: string) => {
+    if (isRemote) {
+      importEngine.current = engine;
+      coreFileInput.current?.click();
+      return;
+    }
+    let picked: string | string[] | null;
+    try {
+      picked = await openDialog({
+        multiple: false,
+        filters: [{ name: 'Core release', extensions: ['zip', 'exe'] }],
+      });
+    } catch (e) {
+      setCoreMsg(String(e));
+      return;
+    }
+    const path = Array.isArray(picked) ? picked[0] : picked;
+    if (!path) return;
+    await runCoreOp(engine, 'import', async () => {
+      const installed = await api.importCoreFromFile(engine, path);
+      return `${t.settings.coreImported} ${installed}`;
+    });
+  };
+
+  const handleCoreFileChosen = async (file: File | undefined) => {
+    const engine = importEngine.current;
+    if (!file || !engine) return;
+    await runCoreOp(engine, 'import', async () => {
+      const installed = await api.importCoreBytes(engine, file.name, await fileToBase64(file));
+      return `${t.settings.coreImported} ${installed}`;
+    });
+  };
+
+  // Two-step: check first, the button then offers the actual update so
+  // a multi-MB download never starts from a "check" click.
+  const handleCoreUpdate = async (engine: string) => {
+    const known = coreUpdates[engine];
+    if (known?.updateAvailable) {
+      await runCoreOp(engine, 'update', async () => {
+        const path = await api.updateCore(engine);
+        setCoreUpdates((prev) => {
+          const next = { ...prev };
+          delete next[engine];
+          return next;
+        });
+        return `Updated → ${path}`;
+      });
+      return;
+    }
+    await runCoreOp(engine, 'check', async () => {
+      const info = await api.checkCoreUpdate(engine);
+      setCoreUpdates((prev) => ({ ...prev, [engine]: info }));
+      return info.updateAvailable
+        ? `${engine}: ${info.installedVersion ?? '?'} → ${info.latestTag ?? '?'}`
+        : `${engine}: ${t.settings.coreUpToDate}`;
+    });
   };
 
   const handleReset = () => {
@@ -268,37 +342,105 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             }
           />
 
-          {/* Tunnel cores: status + one-click download from GitHub releases */}
+          {/* Tunnel cores: installed/pinned version, download from
+              GitHub releases, import a local .zip/.exe, update check */}
           <div className="space-y-2 border-t border-[#232B36]/80 pt-3">
             <div className="text-[11px] font-semibold uppercase tracking-wide text-[#9BA6B6]">
-              Tunnel Cores
+              {t.settings.coresTitle}
             </div>
+            <p className="text-[10px] leading-relaxed text-[#6C7787]">
+              {t.settings.coreImportHint}
+            </p>
+            <input
+              ref={coreFileInput}
+              type="file"
+              accept=".zip,.exe"
+              className="hidden"
+              onChange={(e) => {
+                void handleCoreFileChosen(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
             {CORE_ROWS.map((row) => {
               const st = cores.find((c) => c.engine.toLowerCase() === row.match);
+              const upd = coreUpdates[row.id];
+              const busy = (op: string) => coreBusy === `${row.id}:${op}`;
+              const btn =
+                'chamfer-sm inline-flex h-8 shrink-0 items-center gap-1.5 border border-[#A3E635]/50 bg-[#121A13] px-2.5 font-display text-[10px] font-bold uppercase tracking-wide text-[#A3E635] hover:bg-[#182214] disabled:opacity-50';
+              const btnGhost =
+                'chamfer-sm inline-flex h-8 shrink-0 items-center gap-1.5 border border-[#313C4B] bg-[#0B0D10] px-2.5 font-display text-[10px] font-bold uppercase tracking-wide text-[#9BA6B6] hover:text-[#F1F5F9] disabled:opacity-50';
               return (
-                <div key={row.id} className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-mono text-xs text-[#F1F5F9]">{row.label}</div>
-                    <div className="truncate text-[10px] text-[#6C7787]">
-                      {st?.installed
-                        ? st.path || 'installed'
-                        : `not installed — ${row.needs}`}
+                <div key={row.id} className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-baseline gap-x-2">
+                        <span className="font-mono text-xs text-[#F1F5F9]">{row.label}</span>
+                        {st?.installed && st.version && (
+                          <span dir="ltr" className="font-mono text-[10px] text-[#A3E635]">
+                            {st.version.split('\n')[0].trim()}
+                          </span>
+                        )}
+                        {st?.pinnedTag && (
+                          <span className="text-[10px] text-[#6C7787]">
+                            {t.settings.corePinned}:{' '}
+                            <span dir="ltr" className="font-mono">{st.pinnedTag}</span>
+                          </span>
+                        )}
+                        {st?.installed && st.version && st.versionOk === false && (
+                          <span className="text-[10px] text-[#FCD34D]">
+                            {t.settings.coreVersionMismatch}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[10px] text-[#6C7787]">
+                        {st?.installed
+                          ? st.path || 'installed'
+                          : `${t.settings.coreNotInstalled} — ${row.needs}`}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap gap-1.5">
+                      <button
+                        onClick={() => void handleInstallCore(row.id)}
+                        disabled={coreBusy !== null}
+                        className={btn}
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>
+                          {busy('install')
+                            ? t.settings.coreDownloading
+                            : st?.installed
+                              ? t.settings.coreReinstall
+                              : t.settings.coreInstall}
+                        </span>
+                      </button>
+                      <button
+                        onClick={() => void handleImportCore(row.id)}
+                        disabled={coreBusy !== null}
+                        className={btnGhost}
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                        <span>
+                          {busy('import') ? t.settings.coreImporting : t.settings.coreImport}
+                        </span>
+                      </button>
+                      <button
+                        onClick={() => void handleCoreUpdate(row.id)}
+                        disabled={coreBusy !== null}
+                        className={upd?.updateAvailable ? btn : btnGhost}
+                      >
+                        <ArrowUpCircle className="h-3 w-3" />
+                        <span>
+                          {busy('check')
+                            ? t.settings.coreCheckingUpdate
+                            : busy('update')
+                              ? t.settings.coreUpdating
+                              : upd?.updateAvailable
+                                ? `${t.settings.coreUpdateTo} ${upd.latestTag ?? ''}`.trim()
+                                : t.settings.coreCheckUpdate}
+                        </span>
+                      </button>
                     </div>
                   </div>
-                  <button
-                    onClick={() => void handleInstallCore(row.id)}
-                    disabled={installing !== null}
-                    className="chamfer-sm inline-flex h-8 shrink-0 items-center gap-1.5 border border-[#A3E635]/50 bg-[#121A13] px-3 font-display text-[10px] font-bold uppercase tracking-wide text-[#A3E635] hover:bg-[#182214] disabled:opacity-50"
-                  >
-                    <Download className="h-3 w-3" />
-                    <span>
-                      {installing === row.id
-                        ? 'Downloading…'
-                        : st?.installed
-                          ? 'Reinstall'
-                          : 'Install'}
-                    </span>
-                  </button>
                 </div>
               );
             })}

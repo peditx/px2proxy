@@ -1283,6 +1283,15 @@ async fn dispatch(
             to_value(commands::install_core_cmd(state, arg(args, "engine")?).await?)
         }
         "core_status" => to_value(commands::core_status(state).await?),
+        "import_core_bytes" => to_value(
+            commands::import_core_bytes(state, arg(args, "engine")?, arg(args, "fileName")?, arg(args, "dataBase64")?).await?,
+        ),
+        "check_core_update" => to_value(
+            commands::check_core_update(state, arg(args, "engine")?).await?,
+        ),
+        "update_core" => to_value(
+            commands::update_core(state, arg(args, "engine")?).await?,
+        ),
         "load_icon_cache" => to_value(commands::load_icon_cache(state).await?),
         "cache_icons" => to_value(
             commands::cache_icons(state, arg(args, "entries")?, arg(args, "force")?).await?,

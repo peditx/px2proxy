@@ -1,6 +1,6 @@
 [package]
 name = "px2proxy"
-version = "0.3.44"
+version = "0.3.45"
 description = "px2proxy — Windows split-tunnel proxy client with per-app routing and UDP forwarding"
 authors = ["PeDitX"]
 license = "PolyForm-Noncommercial-1.0.0"
@@ -34,6 +34,8 @@ chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
 log = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Verify pinned core archives (mirror-safe downloads).
+sha2 = "0.11"
 # LAN Remote HTTPS: locally generated CA + server cert (rcgen) served
 # through rustls on the same port as plain HTTP. ring everywhere (no
 # aws-lc-rs C build), matching reqwest's rustls provider already in tree.

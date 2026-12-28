@@ -3793,6 +3793,50 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+
+#[tauri::command]
+pub async fn import_core_from_file(state: State<'_, AppState>, engine: CoreEngine, path: String) -> Result<String, String> {
+    let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone());
+    let dest = engine::import_core_bytes(&spec, &state.data_dir, &name, &bytes).await.map_err(err)?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn import_core_bytes(state: State<'_, AppState>, engine: CoreEngine, file_name: String, data_base64: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64.trim())
+        .map_err(|e| format!("invalid file data: {e}"))?;
+    let dest = engine::import_core_bytes(&spec, &state.data_dir, &file_name, &bytes).await.map_err(err)?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn check_core_update(state: State<'_, AppState>, engine: CoreEngine) -> Result<serde_json::Value, String> {
+    let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
+    let found = engine::find_core(&spec, &state.data_dir, None);
+    let installed = match &found { Some(p) => engine::core_version(p, spec.engine).await, None => None };
+    let latest = engine::latest_core_tag(&spec).await.map_err(err)?;
+    let latest_num = latest.trim_start_matches('v');
+    let update_available = installed.as_deref().is_none_or(|v| !v.contains(latest_num));
+    Ok(serde_json::json!({
+        "engine": format!("{:?}", spec.engine),
+        "installedVersion": installed,
+        "pinnedTag": spec.pinned_tag,
+        "latestTag": latest,
+        "updateAvailable": update_available,
+    }))
+}
+
+#[tauri::command]
+pub async fn update_core(state: State<'_, AppState>, engine: CoreEngine) -> Result<String, String> {
+    let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
+    let dest = engine::update_core(&spec, &state.data_dir).await.map_err(err)?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 pub async fn core_status(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::new();
