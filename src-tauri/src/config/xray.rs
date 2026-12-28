@@ -11,7 +11,10 @@ pub fn config(
     let http_port = socks_port.saturating_add(1);
 
     let root = json!({
-        "log": {"loglevel": "warning"},
+        // info, not warning: outbound dial failures (the reason a tunnel
+        // "accepts" but carries nothing) are logged at info/error and
+        // must reach the UI error, not be filtered by the core itself.
+        "log": {"loglevel": "info"},
         "policy": {
             "levels": {"0": {"handshake": 12, "connIdle": 600, "uplinkOnly": 2, "downlinkOnly": 2}}
         },
@@ -45,8 +48,8 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
         ProtocolType::Vless => {
             let uuid = f.uuid.clone().ok_or_else(|| anyhow::anyhow!("missing uuid"))?;
             let network = network_name(&f);
-            // xray WS must omit flow.
-            let flow = if network == "ws" {
+            // Vision flow is TCP-only; ws/grpc/xhttp/h2 must omit it.
+            let flow = if network != "tcp" {
                 Value::Null
             } else {
                 match &f.flow {
@@ -56,8 +59,14 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             };
             // Xray >= 26.12.22 removed nested settings.vnext[]; flat
             // settings (address/port/id/encryption/flow) is required.
+            // VLESS Encryption (mlkem768x25519plus...) rides in cipher from
+            // the share link's encryption= param; plain nodes stay "none".
+            let encryption = match f.cipher.as_deref() {
+                Some(enc) if !enc.is_empty() && enc != "none" => enc.to_string(),
+                _ => "none".to_string(),
+            };
             let mut settings = json!({
-                "address": server, "port": port, "id": uuid, "encryption": "none"
+                "address": server, "port": port, "id": uuid, "encryption": encryption
             });
             if !flow.is_null() {
                 settings["flow"] = flow;
@@ -91,6 +100,30 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
         ProtocolType::Shadowsocks => {
             let method = f.cipher.clone().ok_or_else(|| anyhow::anyhow!("missing cipher"))?;
             let password = f.password.clone().ok_or_else(|| anyhow::anyhow!("missing password"))?;
+            // 2022-blake3 keys are standard base64; URL-safe links are
+            // rejected by the core as "bad key".
+            let password = if method.starts_with("2022-") {
+                use base64::Engine;
+                let mut normalized: String = password
+                    .chars()
+                    .map(|c| match c {
+                        '-' => '+',
+                        '_' => '/',
+                        other => other,
+                    })
+                    .collect();
+                while normalized.len() % 4 != 0 {
+                    normalized.push('=');
+                }
+                match base64::engine::general_purpose::STANDARD.decode(&normalized) {
+                    Ok(bytes) if bytes.len() == 32 => {
+                        base64::engine::general_purpose::STANDARD.encode(bytes)
+                    }
+                    _ => password,
+                }
+            } else {
+                password
+            };
             Ok(json!({
                 "protocol": "shadowsocks",
                 "settings": {"address": server, "port": port, "method": method, "password": password, "udp": true}
@@ -116,12 +149,26 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         Some(crate::models::TlsKind::Tls) => "tls",
         _ => "none",
     };
+    // Xray 26.x REMOVED the HTTP (h2) transport; its documented migration
+    // is XHTTP stream-one over H2. Emit that instead of a config the core
+    // rejects at startup.
+    let network = if network == "h2" { "xhttp" } else { network };
     let mut ss = json!({"network": network, "security": security});
 
-    if security == "tls" || security == "reality" {
+    if security == "tls" {
         // allowInsecure was removed from Xray (fatal when true in
         // 26.x); never emit it. Certificate verification stays on.
-        let mut tls = json!({"serverName": f.sni.clone().unwrap_or_default(), "fingerprint": f.fingerprint.clone().unwrap_or_default()});
+        // Empty serverName/fingerprint are omitted, not sent as "".
+        let mut tls = json!({});
+        if let Some(sni) = f.sni.as_deref().filter(|s| !s.is_empty()) {
+            tls["serverName"] = json!(sni);
+        }
+        if let Some(fp) = f.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+            tls["fingerprint"] = json!(fp);
+        }
+        if let Some(alpn) = f.alpn.as_deref().filter(|s| !s.is_empty()) {
+            tls["alpn"] = json!(alpn.split(',').map(|a| a.trim()).collect::<Vec<_>>());
+        }
         if f.allow_insecure == Some(true) {
             if let Some(sni) = f.sni.as_deref().filter(|s| !s.is_empty()) {
                 tls["verifyPeerCertByName"] = json!(sni);
@@ -130,15 +177,33 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         ss["tlsSettings"] = tls;
     }
     if security == "reality" {
-        let reality = json!({"serverName": f.sni.clone().unwrap_or_default(), "fingerprint": f.fingerprint.clone().unwrap_or_default(), "publicKey": f.public_key.clone().unwrap_or_default(), "shortId": f.short_id.clone().unwrap_or_default()});
+        let mut reality = json!({
+            "serverName": f.sni.clone().unwrap_or_default(),
+            // Reality needs a uTLS fingerprint; default like sing-box path.
+            "fingerprint": f.fingerprint.as_deref().filter(|s| !s.is_empty()).unwrap_or("chrome"),
+            "publicKey": f.public_key.clone().unwrap_or_default(),
+            "shortId": f.short_id.clone().unwrap_or_default(),
+        });
+        if let Some(spx) = f.spider_x.as_deref().filter(|s| !s.is_empty()) {
+            reality["spiderX"] = json!(spx);
+        }
         ss["realitySettings"] = reality;
     }
     if network == "ws" {
-        let ws = json!({"path": f.obfs_password.clone().unwrap_or_default(), "headers": {"Host": f.obfs.clone().unwrap_or_default()}});
+        // headers.Host is deprecated in Xray 26.x in favour of the
+        // independent "host" field.
+        let mut ws = json!({"path": f.obfs_password.clone().unwrap_or_default()});
+        if let Some(host) = f.obfs.as_deref().filter(|s| !s.is_empty()) {
+            ws["host"] = json!(host);
+        }
         ss["wsSettings"] = ws;
     }
     if network == "grpc" {
-        ss["grpcSettings"] = json!({"serviceName": f.obfs_password.clone().unwrap_or_default()});
+        let mut grpc = json!({"serviceName": f.obfs_password.clone().unwrap_or_default()});
+        if let Some(authority) = f.obfs.as_deref().filter(|s| !s.is_empty()) {
+            grpc["authority"] = json!(authority);
+        }
+        ss["grpcSettings"] = grpc;
     }
     if network == "xhttp" {
         let mut xhttp = json!({
@@ -147,6 +212,8 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         });
         if let Some(mode) = f.xhttp_mode.as_deref().filter(|m| !m.is_empty()) {
             xhttp["mode"] = json!(mode);
+        } else if matches!(f.transport, Some(crate::models::TransportKind::H2)) {
+            xhttp["mode"] = json!("stream-one");
         }
         ss["xhttpSettings"] = xhttp;
     }

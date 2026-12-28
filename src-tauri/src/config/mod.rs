@@ -18,17 +18,37 @@ pub fn engine_for_node(node: &ProxyNode) -> CoreEngine {
         return CoreEngine::Aether;
     }
 
-    // Respect the node's explicit core choice (e.g., from subscription import).
-    // sing-box now supports XHTTP, WS, and Reality, so we don't need to force Xray.
+    let f = node.manual_fields.as_ref();
+    // Reality ALWAYS runs on Xray: the sing-box-extended fork's Reality
+    // client fails authentication against a real Xray Reality server
+    // (proven locally 2026-12-28: extended 1.14.10-extended-2.7.6 auth
+    // rejected, stock sing-box and Xray clients accepted). XHTTP+Reality
+    // included — Xray speaks XHTTP natively. PattN keeps its own core.
+    let reality = matches!(f.and_then(|f| f.tls), Some(crate::models::TlsKind::Reality));
+    if reality && node.core != CoreEngine::PattN {
+        return CoreEngine::Xray;
+    }
     if node.core != CoreEngine::Xray {
         return node.core;
     }
-
-    let f = node.manual_fields.as_ref();
-    // Reality still needs xray's mature handling.
-    let reality = matches!(f.and_then(|f| f.tls), Some(crate::models::TlsKind::Reality));
-    if reality {
-        return CoreEngine::Xray;
+    // Stock Xray 26.x refuses VLESS/Trojan without TLS/encryption to a
+    // public server ("vless without TLS ... is prohibited"); sing-box
+    // runs them fine. PattN exists precisely for unencrypted nodes, so
+    // only the stock core is rerouted. (ws:// vless links were imported
+    // as Xray nodes and died at startup.)
+    let no_tls = !matches!(
+        f.and_then(|f| f.tls),
+        Some(crate::models::TlsKind::Tls) | Some(crate::models::TlsKind::Reality)
+    );
+    let encrypted = f
+        .and_then(|f| f.cipher.as_deref())
+        .is_some_and(|c| !c.is_empty() && c != "none");
+    if node.core == CoreEngine::Xray
+        && no_tls
+        && !encrypted
+        && matches!(node.protocol, ProtocolType::Vless | ProtocolType::Trojan)
+    {
+        return CoreEngine::SingBox;
     }
 
     node.core
@@ -105,11 +125,32 @@ mod tests {
 
     #[test]
     fn node_family_classification() {
-        let mut node = parse_uri("vless://abc@1.2.3.4:443#X").unwrap().unwrap();
+        let mut node = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.com#X",
+        )
+        .unwrap()
+        .unwrap();
         node.core = CoreEngine::SingBox;
         assert!(is_singbox_family(&node));
         node.core = CoreEngine::Xray;
         assert!(is_external(&node));
+        // No-TLS vless on stock Xray is prohibited by Xray 26.x: rerouted
+        // to sing-box even when the node says Xray.
+        let plain = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:80?security=none&type=ws&path=%2Fws#X",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(engine_for_node(&plain), CoreEngine::SingBox);
+        // Reality always Xray (extended fork Reality client is broken),
+        // even xhttp+reality imported as a sing-box node.
+        let reality = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxh&sni=www.microsoft.com&pbk=PUB&sid=abcd#X",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(engine_for_node(&reality), CoreEngine::Xray);
+        assert!(is_external(&reality));
         node.core = CoreEngine::Aether;
         assert!(is_external(&node));
         // SOCKS5/HTTP protocol nodes join the main sing-box process.

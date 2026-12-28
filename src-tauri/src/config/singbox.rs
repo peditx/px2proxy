@@ -854,7 +854,10 @@ fn config_multi_inner(
         }
     }
 
-    outbounds.push(json!({"type": "direct", "tag": "direct"}));
+    // domain_resolver keeps this from being an "empty direct outbound":
+    // stock sing-box 1.14 rejects DNS detour to an empty direct outbound
+    // at startup (the extended fork tolerates it, which hid the drift).
+    outbounds.push(json!({"type": "direct", "tag": "direct", "domain_resolver": "bootstrap"}));
     // No legacy `block` outbound: removed in sing-box 1.13 while the core
     // installer always grabs the latest release, so emitting it could stop
     // the whole process from starting. Blocking is expressed with the
@@ -1739,10 +1742,10 @@ fn remote_dns_tag(outbound: Option<&str>, active_tag: Option<&str>) -> String {
 ///
 /// `reverse_mapping` (TUN) is the ipset analogue: answers to hijacked
 /// queries are remembered IP -> domain, so a later connection to that IP
-/// can match domain route rules even without SNI. `independent_cache`
-/// keeps remote (per assigned node), direct and bootstrap answers from
-/// polluting each other — a direct-geo answer must never be served for a
-/// name that should resolve through a node, or vice versa.
+/// can match domain route rules even without SNI. Per-server DNS cache
+/// (the sing-box 1.14 default; the old independent_cache flag is
+/// deprecated there) keeps remote (per assigned node), direct and
+/// bootstrap answers from polluting each other.
 ///
 /// Per-process limitation: on Windows most name resolution happens in the
 /// DNS Client service (svchost.exe), not in the originating app, so
@@ -2029,9 +2032,10 @@ fn dns_config(
         // otherwise. The frontend config preview uses the same pairing.
         "strategy": if settings.ipv6_protection { "ipv4_only" } else { "prefer_ipv4" },
         "final": final_server,
-        // Remote-per-node / direct / bootstrap answers must not serve
-        // each other's queries from a shared cache.
-        "independent_cache": true,
+        // No independent_cache: deprecated in sing-box 1.14 (per-server
+        // cache is the default there) and removed in 1.16, so emitting it
+        // would break the pinned core's successor. Remote-per-node /
+        // direct / bootstrap answers stay separated by the 1.14 default.
     });
     if tun {
         // Answers to hijacked queries populate the IP -> domain map used
@@ -2196,22 +2200,30 @@ fn wireguard_endpoint(node: &ProxyNode, tag: &str) -> Result<Value> {
         .split(',')
         .filter_map(|part| parse_cidr_pattern(part.trim()))
         .collect();
+    let allowed_ips: Vec<String> = non_empty(&f.allowed_ips)
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| parse_cidr_pattern(part.trim()))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["0.0.0.0/0".to_string(), "::/0".to_string()]);
     let mut peer = json!({
         "address": normalized_host(&node.host).map_err(anyhow::Error::msg)?,
         "port": node.port,
-        "public_key": pk,
-        "allowed_ips": ["0.0.0.0/0", "::/0"],
+        "public_key": std_b64_key(&pk),
+        "allowed_ips": allowed_ips,
         "persistent_keepalive_interval": 25,
     });
     if let Some(psk) = non_empty(&f.preshared_key) {
-        peer["pre_shared_key"] = json!(psk);
+        peer["pre_shared_key"] = json!(std_b64_key(psk));
     }
     Ok(json!({
         "type": "wireguard",
         "tag": tag,
         "mtu": f.mtu.unwrap_or(1280),
         "address": address,
-        "private_key": private_key,
+        "private_key": std_b64_key(&private_key),
         "peers": [peer],
     }))
 }
@@ -2236,9 +2248,52 @@ fn outbound(node: &ProxyNode, tag: &str) -> Result<Value> {
     Ok(base?)
 }
 
+/// Certificate pins arrive as hex (pinSHA256=/pcs=) or base64; sing-box
+/// wants base64 of the 32-byte SHA-256.
+fn pin_to_b64(pin: &str) -> Option<String> {
+    use base64::Engine;
+    let pin = pin.trim();
+    if pin.len() == 64 && pin.chars().all(|c| c.is_ascii_hexdigit()) {
+        let bytes: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&pin[i * 2..i * 2 + 2], 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        return Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
+    decode_b64_flexible(pin)
+        .filter(|b| b.len() == 32)
+        .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+}
+
+/// WireGuard / SS-2022 keys must be standard base64 for the core; share
+/// links sometimes carry the URL-safe alphabet, which sing-box rejects
+/// ("illegal base64 data") even though our validator accepts it.
+fn std_b64_key(raw: &str) -> String {
+    use base64::Engine;
+    match decode_b64_flexible(raw) {
+        Some(bytes) if bytes.len() == 32 => {
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        }
+        _ => raw.to_string(),
+    }
+}
+
 fn tls_block(f: &ManualProtocolFields) -> Value {
     // Split the ClientHello so SNI filters cannot read it in one piece.
-    let mut tls = json!({"enabled": true, "fragment": true, "record_fragment": true});
+    // Reality handshakes are uTLS-shaped already; fragmenting them is not
+    // part of the Reality protocol and can break strict servers.
+    let mut tls = if f.tls == Some(TlsKind::Reality) {
+        json!({"enabled": true})
+    } else {
+        json!({"enabled": true, "fragment": true, "record_fragment": true})
+    };
+    if let Some(alpn) = non_empty(&f.alpn) {
+        tls["alpn"] = json!(alpn.split(',').map(|a| a.trim()).collect::<Vec<_>>());
+    }
+    if let Some(pin) = non_empty(&f.pin_sha256) {
+        if let Some(b64) = pin_to_b64(pin) {
+            tls["certificate_public_key_sha256"] = json!([b64]);
+        }
+    }
     if let Some(sni) = non_empty(&f.sni) {
         tls["server_name"] = json!(sni);
     }
@@ -2303,16 +2358,37 @@ fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
     }
 }
 
+/// UDP over a stream transport (ws/grpc/xhttp/h2) needs XUDP packet
+/// encoding, otherwise game/Discord UDP silently dies on those nodes
+/// while TCP works — the exact "connected but game won't enter" shape.
+fn add_packet_encoding(o: &mut Value, f: &ManualProtocolFields) {
+    use crate::models::TransportKind;
+    if matches!(
+        f.transport,
+        Some(TransportKind::Ws | TransportKind::Grpc | TransportKind::Xhttp | TransportKind::H2)
+    ) {
+        o["packet_encoding"] = json!("xudp");
+    }
+}
+
 fn vless_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> Result<Value> {
     let uuid = f.uuid.clone().context_missing("uuid")?;
     let mut o = json!({
         "type": "vless", "tag": tag, "server": server, "server_port": port, "uuid": uuid,
     });
-    if let Some(flow) = &f.flow {
-        if !flow.is_empty() {
-            o["flow"] = json!(flow);
+    // Vision flow is TCP-only.
+    if matches!(f.transport, None | Some(crate::models::TransportKind::Tcp)) {
+        if let Some(flow) = &f.flow {
+            if !flow.is_empty() {
+                o["flow"] = json!(flow);
+            }
         }
     }
+    // VLESS Encryption (mlkem768x25519plus...) from encryption=.
+    if let Some(enc) = non_empty(&f.cipher).filter(|e| *e != "none") {
+        o["encryption"] = json!(enc);
+    }
+    add_packet_encoding(&mut o, f);
     match f.tls {
         Some(crate::models::TlsKind::Tls) | Some(crate::models::TlsKind::Reality) => {
             o["tls"] = tls_block(f);
@@ -2357,6 +2433,7 @@ fn vmess_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) 
     if let Some(t) = transport_block(f) {
         o["transport"] = t;
     }
+    add_packet_encoding(&mut o, f);
     Ok(o)
 }
 
@@ -2369,6 +2446,8 @@ fn trojan_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str)
     if let Some(t) = transport_block(f) {
         o["transport"] = t;
     }
+    // No packet_encoding: trojan has no such field (UDP is native to the
+    // protocol) and sing-box rejects unknown fields at startup.
     Ok(o)
 }
 
@@ -2379,7 +2458,13 @@ fn ss_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> 
         "method": method,
     });
     if method != "none" {
-        o["password"] = json!(f.password.clone().context_missing("password")?);
+        let password = f.password.clone().context_missing("password")?;
+        // 2022-blake3 keys are base64; normalize URL-safe links.
+        o["password"] = json!(if method.starts_with("2022-") {
+            std_b64_key(&password)
+        } else {
+            password
+        });
     }
     Ok(o)
 }
@@ -2404,6 +2489,11 @@ fn hysteria2_outbound(
     }
     if f.allow_insecure.unwrap_or(false) {
         o["tls"]["insecure"] = json!(true);
+    }
+    if let Some(pin) = non_empty(&f.pin_sha256) {
+        if let Some(b64) = pin_to_b64(pin) {
+            o["tls"]["certificate_public_key_sha256"] = json!([b64]);
+        }
     }
     if let Some(obfs) = non_empty(&f.obfs).filter(|o| *o != "none") {
         {
@@ -3667,7 +3757,7 @@ mod tests {
         let dns = &cfg["dns"];
         assert_eq!(dns["strategy"], "ipv4_only");
         assert_eq!(dns["reverse_mapping"], true);
-        assert_eq!(dns["independent_cache"], true);
+        assert!(dns.get("independent_cache").is_none(), "deprecated in sing-box 1.14");
         let dns_rules = dns["rules"].as_array().unwrap();
         let blocked_dns = dns_rules
             .iter()

@@ -186,6 +186,7 @@ export const api = {
   getLogs: () => invoke<LogEntry[]>('get_logs'),
   getStatus: () => invoke<ConnStatusPayload>('get_status'),
   clearLogs: () => invoke<void>('clear_logs'),
+  openExternal: (url: string) => invoke<void>('open_external_url', { url }),
 
   saveNode: (node: ProxyNode) => invoke<FullState>('save_node', { node }),
   deleteNode: (id: string) => invoke<FullState>('delete_node', { id }),

@@ -1,6 +1,8 @@
 //! Subscription link fetch + parse (base64 list, JSON URI array, sing-box/xray JSON).
 use super::uri::parse_many;
-use crate::models::{CoreEngine, ProxyNode, UserAgentKind};
+use crate::models::{
+    CoreEngine, ManualProtocolFields, ProxyNode, TlsKind, TransportKind, UserAgentKind,
+};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 
@@ -225,6 +227,145 @@ fn parse_json_config(v: &serde_json::Value) -> Option<Vec<ProxyNode>> {
     }
 }
 
+
+fn jstr<'a>(v: &'a serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(String::from)
+        .filter(|s| !s.is_empty())
+}
+
+/// TLS + transport from a sing-box outbound (`tls`/`transport` blocks) or
+/// an Xray outbound (`streamSettings`). The old importer dropped both, so
+/// a JSON subscription's Reality/WS/gRPC nodes imported as plain TCP
+/// no-TLS nodes that could never connect.
+fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolFields) {
+    // sing-box shape
+    if let Some(tls) = ob.get("tls") {
+        if tls.get("enabled").and_then(|e| e.as_bool()) == Some(true) {
+            f.tls = Some(TlsKind::Tls);
+            f.sni = jstr(tls, "server_name");
+            f.allow_insecure = tls.get("insecure").and_then(|i| i.as_bool());
+            if let Some(alpn) = tls.get("alpn").and_then(|a| a.as_array()) {
+                let list: Vec<&str> = alpn.iter().filter_map(|a| a.as_str()).collect();
+                if !list.is_empty() {
+                    f.alpn = Some(list.join(","));
+                }
+            }
+            if let Some(utls) = tls.get("utls") {
+                f.fingerprint = jstr(utls, "fingerprint");
+            }
+            if let Some(reality) = tls.get("reality") {
+                if reality.get("enabled").and_then(|e| e.as_bool()) == Some(true) {
+                    f.tls = Some(TlsKind::Reality);
+                    f.public_key = jstr(reality, "public_key");
+                    f.short_id = jstr(reality, "short_id");
+                }
+            }
+        } else {
+            f.tls = Some(TlsKind::None);
+        }
+    }
+    if let Some(t) = ob.get("transport") {
+        match t.get("type").and_then(|x| x.as_str()) {
+            Some("ws") => {
+                f.transport = Some(TransportKind::Ws);
+                f.obfs_password = jstr(t, "path");
+                f.obfs = t
+                    .get("headers")
+                    .and_then(|h| jstr(h, "Host").or_else(|| jstr(h, "host")));
+            }
+            Some("grpc") => {
+                f.transport = Some(TransportKind::Grpc);
+                f.obfs_password = jstr(t, "service_name");
+            }
+            Some("http") => {
+                f.transport = Some(TransportKind::H2);
+                f.obfs_password = jstr(t, "path");
+                f.obfs = t
+                    .get("host")
+                    .and_then(|h| h.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|h| h.as_str())
+                    .map(String::from)
+                    .or_else(|| jstr(t, "host"));
+            }
+            Some("xhttp") => {
+                f.transport = Some(TransportKind::Xhttp);
+                f.obfs_password = jstr(t, "path");
+                f.obfs = jstr(t, "host");
+                f.xhttp_mode = jstr(t, "mode");
+            }
+            _ => {}
+        }
+    }
+    // Xray shape
+    if let Some(ss) = ob.get("streamSettings") {
+        match ss.get("network").and_then(|n| n.as_str()) {
+            Some("ws") => {
+                f.transport = Some(TransportKind::Ws);
+                if let Some(ws) = ss.get("wsSettings") {
+                    f.obfs_password = jstr(ws, "path");
+                    f.obfs = jstr(ws, "host").or_else(|| {
+                        ws.get("headers")
+                            .and_then(|h| jstr(h, "Host").or_else(|| jstr(h, "host")))
+                    });
+                }
+            }
+            Some("grpc") => {
+                f.transport = Some(TransportKind::Grpc);
+                if let Some(g) = ss.get("grpcSettings") {
+                    f.obfs_password = jstr(g, "serviceName");
+                    f.obfs = jstr(g, "authority");
+                }
+            }
+            Some("h2") | Some("http") => {
+                f.transport = Some(TransportKind::H2);
+                if let Some(h) = ss.get("httpSettings") {
+                    f.obfs_password = jstr(h, "path");
+                    f.obfs = h
+                        .get("host")
+                        .and_then(|x| x.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.as_str())
+                        .map(String::from);
+                }
+            }
+            Some("xhttp") => {
+                f.transport = Some(TransportKind::Xhttp);
+                if let Some(x) = ss.get("xhttpSettings") {
+                    f.obfs_password = jstr(x, "path");
+                    f.obfs = jstr(x, "host");
+                    f.xhttp_mode = jstr(x, "mode");
+                }
+            }
+            Some("tcp") | Some("raw") => f.transport = Some(TransportKind::Tcp),
+            _ => {}
+        }
+        match ss.get("security").and_then(|n| n.as_str()) {
+            Some("tls") => {
+                f.tls = Some(TlsKind::Tls);
+                if let Some(t) = ss.get("tlsSettings") {
+                    f.sni = jstr(t, "serverName");
+                    f.fingerprint = jstr(t, "fingerprint");
+                }
+            }
+            Some("reality") => {
+                f.tls = Some(TlsKind::Reality);
+                if let Some(r) = ss.get("realitySettings") {
+                    f.sni = jstr(r, "serverName");
+                    f.fingerprint = jstr(r, "fingerprint");
+                    f.public_key = jstr(r, "publicKey");
+                    f.short_id = jstr(r, "shortId");
+                    f.spider_x = jstr(r, "spiderX");
+                }
+            }
+            Some("none") => f.tls = Some(TlsKind::None),
+            _ => {}
+        }
+    }
+}
+
 fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
     let protocol = ob.get("protocol").or_else(|| ob.get("type"))?.as_str()?;
     let tag = ob
@@ -233,24 +374,48 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         .unwrap_or("node")
         .to_string();
 
-    // Server/port live at top level for most protocols.
+    // Server/port: sing-box top level, Xray flat settings, or legacy
+    // Xray settings.vnext[0] / settings.servers[0].
+    let settings = ob.get("settings");
+    let legacy = settings
+        .and_then(|st| st.get("vnext").or_else(|| st.get("servers")))
+        .and_then(|a| a.as_array())
+        .and_then(|a| a.first());
     let server = ob
         .get("server")
         .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
+        .map(String::from)
+        .or_else(|| settings.and_then(|st| jstr(st, "address")))
+        .or_else(|| legacy.and_then(|l| jstr(l, "address")))
+        .unwrap_or_default();
     let port = ob
         .get("server_port")
         .and_then(|p| p.as_u64())
+        .or_else(|| settings.and_then(|st| st.get("port")).and_then(|p| p.as_u64()))
+        .or_else(|| legacy.and_then(|l| l.get("port")).and_then(|p| p.as_u64()))
         .unwrap_or(443) as u16;
+    // Credential helpers across shapes.
+    let cred = |key: &str| -> Option<String> {
+        jstr(ob, key)
+            .or_else(|| settings.and_then(|st| jstr(st, key)))
+            .or_else(|| {
+                legacy
+                    .and_then(|l| l.get("users"))
+                    .and_then(|u| u.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|u| jstr(u, key))
+            })
+            .or_else(|| legacy.and_then(|l| jstr(l, key)))
+    };
 
-    let (proto_type, core, fields) = match protocol {
+    let (proto_type, core, mut fields) = match protocol {
         "vless" => (
             crate::models::ProtocolType::Vless,
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                uuid: ob.get("uuid").and_then(|u| u.as_str()).map(String::from),
-                flow: ob.get("flow").and_then(|f| f.as_str()).map(String::from),
+                uuid: cred("uuid").or_else(|| cred("id")),
+                flow: cred("flow"),
+                cipher: cred("encryption"),
                 ..Default::default()
             },
         ),
@@ -258,7 +423,8 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Vmess,
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                uuid: ob.get("uuid").and_then(|u| u.as_str()).map(String::from),
+                uuid: cred("uuid").or_else(|| cred("id")),
+                cipher: cred("security"),
                 alter_id: ob
                     .get("alter_id")
                     .and_then(|a| a.as_u64())
@@ -270,10 +436,7 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Trojan,
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                password: ob
-                    .get("password")
-                    .and_then(|p| p.as_str())
-                    .map(String::from),
+                password: cred("password"),
                 ..Default::default()
             },
         ),
@@ -281,11 +444,8 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Shadowsocks,
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                cipher: ob.get("method").and_then(|m| m.as_str()).map(String::from),
-                password: ob
-                    .get("password")
-                    .and_then(|p| p.as_str())
-                    .map(String::from),
+                cipher: cred("method"),
+                password: cred("password"),
                 ..Default::default()
             },
         ),
@@ -293,10 +453,15 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Hysteria2,
             CoreEngine::Hysteria2,
             crate::models::ManualProtocolFields {
-                password: ob
-                    .get("password")
-                    .and_then(|p| p.as_str())
-                    .map(String::from),
+                password: cred("password"),
+                obfs: ob
+                    .get("obfs")
+                    .and_then(|o| jstr(o, "type")),
+                obfs_password: ob
+                    .get("obfs")
+                    .and_then(|o| jstr(o, "password")),
+                up_mbps: ob.get("up_mbps").and_then(|v| v.as_f64()),
+                down_mbps: ob.get("down_mbps").and_then(|v| v.as_f64()),
                 ..Default::default()
             },
         ),
@@ -304,10 +469,28 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::WireGuard,
             CoreEngine::Wireguard,
             crate::models::ManualProtocolFields {
-                private_key: ob
-                    .get("private_key")
-                    .and_then(|p| p.as_str())
-                    .map(String::from),
+                private_key: jstr(ob, "private_key"),
+                peer_public_key: ob
+                    .get("peers")
+                    .and_then(|p| p.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|p| jstr(p, "public_key")),
+                preshared_key: ob
+                    .get("peers")
+                    .and_then(|p| p.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|p| jstr(p, "pre_shared_key")),
+                local_address: ob
+                    .get("address")
+                    .and_then(|a| a.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|s| !s.is_empty()),
+                mtu: ob.get("mtu").and_then(|m| m.as_u64()).map(|v| v as u16),
                 ..Default::default()
             },
         ),
@@ -333,6 +516,37 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         _ => return None,
     };
 
+    fields_from_tls_transport(ob, &mut fields);
+    // WireGuard endpoint lives in peers[0] when server/port are absent.
+    let (server, port) = if server.is_empty() {
+        let peer = ob
+            .get("peers")
+            .and_then(|p| p.as_array())
+            .and_then(|a| a.first());
+        (
+            peer.and_then(|p| jstr(p, "address")).unwrap_or(server),
+            peer.and_then(|p| p.get("port"))
+                .and_then(|p| p.as_u64())
+                .map(|v| v as u16)
+                .unwrap_or(port),
+        )
+    } else {
+        (server, port)
+    };
+    // Reality/WS nodes run on Xray like share-link imports do.
+    let core = if fields.tls == Some(TlsKind::Reality)
+        || fields.transport == Some(TransportKind::Ws)
+    {
+        if proto_type == crate::models::ProtocolType::Hysteria2
+            || proto_type == crate::models::ProtocolType::WireGuard
+        {
+            core
+        } else {
+            CoreEngine::Xray
+        }
+    } else {
+        core
+    };
     Some(ProxyNode {
         id: format!("n-{}", uuid::Uuid::new_v4()),
         name: tag,

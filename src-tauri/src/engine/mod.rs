@@ -19,6 +19,15 @@ pub struct CoreSpec {
     pub repo: &'static str,
     /// Substring that identifies the Windows x64 asset in the release.
     pub asset_hint: &'static str,
+    /// Pinned release tag this app's config generation was validated
+    /// against (sing-box check / xray run -test matrix, 2026-12-28).
+    /// Cores are NEVER fetched as "latest": upstream removes config
+    /// formats between releases (Xray 26.12.22 dropped settings.vnext,
+    /// sing-box 1.13 dropped the block outbound), and an unpinned core
+    /// silently broke every non-Hysteria node on a real machine.
+    pub pinned_tag: &'static str,
+    /// Substring expected in the binary's version output.
+    pub version_marker: &'static str,
 }
 
 pub const XRAY: CoreSpec = CoreSpec {
@@ -27,6 +36,8 @@ pub const XRAY: CoreSpec = CoreSpec {
     archive_name: "xray.exe",
     repo: "XTLS/Xray-core",
     asset_hint: "windows-64.zip",
+    pinned_tag: "v26.12.22",
+    version_marker: "26.12.22",
 };
 
 pub const SINGBOX: CoreSpec = CoreSpec {
@@ -37,6 +48,8 @@ pub const SINGBOX: CoreSpec = CoreSpec {
     archive_name: "sing-box.exe",
     repo: "shtorm-7/sing-box-extended",
     asset_hint: "windows-amd64.zip",
+    pinned_tag: "v1.14.10-extended-2.7.6",
+    version_marker: "1.14.10-extended-2.7.6",
 };
 
 /// Aether — userspace Cloudflare WARP client (MASQUE over HTTP/3). Serves a
@@ -47,6 +60,8 @@ pub const AETHER: CoreSpec = CoreSpec {
     archive_name: "aether.exe",
     repo: "CluvexStudio/Aether",
     asset_hint: "windows-x86_64.zip",
+    pinned_tag: "v2.5.0",
+    version_marker: "2.5.0",
 };
 
 /// PattN — patterniha's patched Xray-core fork (unencrypted VLESS/Trojan for
@@ -58,6 +73,8 @@ pub const PATTN: CoreSpec = CoreSpec {
     archive_name: "xray.exe",
     repo: "patterniha/Xray-core",
     asset_hint: "windows-64.zip",
+    pinned_tag: "v26.12.27",
+    version_marker: "26.12.27",
 };
 
 pub fn spec_for(engine: CoreEngine) -> Option<CoreSpec> {
@@ -100,7 +117,10 @@ pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) 
     None
 }
 
-/// Download + extract the latest release core binary into `{data_dir}/cores`.
+/// Download + extract the PINNED release core binary into
+/// `{data_dir}/cores`. An existing binary whose version does not match
+/// the pin is replaced — that is how a machine that fetched an unpinned
+/// "latest" core (with a config format this app does not speak) heals.
 pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     let dest_dir = cores_dir(data_dir);
     std::fs::create_dir_all(&dest_dir)?;
@@ -113,17 +133,32 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
             .join("psiphon-tunnel-core.exe")
             .is_file();
     if dest.is_file() && pt_present {
-        return Ok(dest);
+        match core_version(&dest, spec.engine).await {
+            Some(v) if v.contains(spec.version_marker) => return Ok(dest),
+            Some(v) => log::warn!(
+                "{} is '{v}' but px2proxy is validated against {} — reinstalling the pinned core",
+                spec.bin_name,
+                spec.pinned_tag
+            ),
+            None => log::warn!(
+                "{} version could not be read — reinstalling the pinned core {}",
+                spec.bin_name,
+                spec.pinned_tag
+            ),
+        }
     }
 
-    log::info!("installing core {} …", spec.bin_name);
+    log::info!("installing core {} {} …", spec.bin_name, spec.pinned_tag);
     let client = reqwest::Client::builder()
         .user_agent("px2proxy")
         .timeout(std::time::Duration::from_secs(120))
         .build()?;
 
-    // Resolve the latest release assets via the GitHub API.
-    let api = format!("https://api.github.com/repos/{}/releases/latest", spec.repo);
+    // Resolve the pinned release assets via the GitHub API.
+    let api = format!(
+        "https://api.github.com/repos/{}/releases/tags/{}",
+        spec.repo, spec.pinned_tag
+    );
     let release: serde_json::Value = client
         .get(&api)
         .send()
@@ -152,7 +187,7 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
                 .iter()
                 .find(|a| name_of(a).contains("windows") && name_of(a).ends_with(".zip"))
         })
-        .context("no matching Windows asset in latest release")?;
+        .context("no matching Windows asset in pinned release")?;
     let url = asset
         .get("browser_download_url")
         .and_then(|u| u.as_str())
@@ -346,6 +381,15 @@ async fn spawn_core(
 ) -> Result<StartedCore> {
     if let Some(v) = core_version(bin, engine).await {
         log::info!("starting {} — {v}", engine_label(engine));
+        if let Some(spec) = spec_for(engine) {
+            if !v.contains(spec.version_marker) {
+                log::warn!(
+                    "{} version '{v}' differs from the pinned {} this app is validated against — if nodes fail, reinstall the core from Settings",
+                    engine_label(engine),
+                    spec.pinned_tag
+                );
+            }
+        }
     }
     validate_config(bin, engine, &config_path).await?;
     let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));

@@ -20,42 +20,47 @@
 ; The next WinDivertOpen reinstalls the driver service from the fresh
 ; WinDivert64.sys, so deleting the service here is safe.
 
+; NOTE on labels: never use ${__LINE__} for label uniqueness inside a
+; macro - it expands to a different value on the jump lines than on the
+; label definition line, so makensis cannot resolve the label (builder
+; runs #50/#51). Every macro below takes an explicit unique suffix.
+;
 ; Rename $0 aside if it exists and cannot be deleted outright.
 ; Uses $R8/$R9; preserves $0.
-!macro PX2_RENAME_ASIDE
-  IfFileExists "$0" 0 px2_aside_done_${__LINE__}
+!macro PX2_RENAME_ASIDE UNIQ
+  IfFileExists "$0" 0 px2_aside_done_${UNIQ}
   ClearErrors
   Delete "$0"
-  IfFileExists "$0" 0 px2_aside_done_${__LINE__}
+  IfFileExists "$0" 0 px2_aside_done_${UNIQ}
   StrCpy $R9 0
-  px2_aside_loop_${__LINE__}:
+  px2_aside_loop_${UNIQ}:
     IntOp $R9 $R9 + 1
     StrCpy $R8 "$0.px2old$R9"
-    IfFileExists "$R8" px2_aside_loop_${__LINE__} 0
+    IfFileExists "$R8" px2_aside_loop_${UNIQ} 0
     ClearErrors
     Rename "$0" "$R8"
-    IfErrors 0 px2_aside_done_${__LINE__}
+    IfErrors 0 px2_aside_done_${UNIQ}
     ; Rename failed too (should not happen for user-owned files): give up
     ; after a few tries and let NSIS surface its own error.
-    IntCmp $R9 20 px2_aside_done_${__LINE__} px2_aside_loop_${__LINE__} px2_aside_done_${__LINE__}
-  px2_aside_done_${__LINE__}:
+    IntCmp $R9 20 px2_aside_done_${UNIQ} px2_aside_loop_${UNIQ} px2_aside_done_${UNIQ}
+  px2_aside_done_${UNIQ}:
 !macroend
 
 ; Stop one driver service by name in $0; delete it only when the stop
 ; actually worked (exit 0) or it was already stopped (1062), so we never
 ; mark a service another program is actively using for deletion.
-!macro PX2_STOP_SERVICE
+!macro PX2_STOP_SERVICE UNIQ
   ExecWait '"$SYSDIR\sc.exe" stop "$0"' $1
-  IntCmp $1 0 px2_svc_delete_${__LINE__} px2_svc_check_${__LINE__} px2_svc_check_${__LINE__}
-  px2_svc_check_${__LINE__}:
-  IntCmp $1 1062 px2_svc_delete_${__LINE__} px2_svc_done_${__LINE__} px2_svc_done_${__LINE__}
-  px2_svc_delete_${__LINE__}:
+  IntCmp $1 0 px2_svc_delete_${UNIQ} px2_svc_check_${UNIQ} px2_svc_check_${UNIQ}
+  px2_svc_check_${UNIQ}:
+  IntCmp $1 1062 px2_svc_delete_${UNIQ} px2_svc_done_${UNIQ} px2_svc_done_${UNIQ}
+  px2_svc_delete_${UNIQ}:
   ExecWait '"$SYSDIR\sc.exe" delete "$0"' $1
-  px2_svc_done_${__LINE__}:
+  px2_svc_done_${UNIQ}:
 !macroend
 
 ; Close the old app, unload the driver, free every file extraction writes.
-!macro PX2_RELEASE_LOCKS
+!macro PX2_RELEASE_LOCKS PREFIX
   DetailPrint "Stopping running px2proxy and the WinDivert driver..."
   ; Graceful close first (WM_CLOSE), give it a moment to disconnect and
   ; close its WinDivert handles, then force-kill the whole tree (cores
@@ -69,9 +74,9 @@
   ; use "WinDivert64". Try both; failures (not elevated / not present) are
   ; fine because of the rename-aside fallback below.
   StrCpy $0 "WinDivert"
-  !insertmacro PX2_STOP_SERVICE
+  !insertmacro PX2_STOP_SERVICE ${PREFIX}_svc_windivert
   StrCpy $0 "WinDivert64"
-  !insertmacro PX2_STOP_SERVICE
+  !insertmacro PX2_STOP_SERVICE ${PREFIX}_svc_windivert64
   ; Give the kernel a moment to unload the driver and release the .sys.
   Sleep 1500
   ; Clean leftovers from a previous upgrade, then free the targets.
@@ -79,13 +84,13 @@
   Delete /REBOOTOK "$INSTDIR\windivert\*.px2old*"
   Delete /REBOOTOK "$INSTDIR\wintun\*.px2old*"
   StrCpy $0 "$INSTDIR\px2proxy.exe"
-  !insertmacro PX2_RENAME_ASIDE
+  !insertmacro PX2_RENAME_ASIDE ${PREFIX}_aside_exe
   StrCpy $0 "$INSTDIR\windivert\WinDivert.dll"
-  !insertmacro PX2_RENAME_ASIDE
+  !insertmacro PX2_RENAME_ASIDE ${PREFIX}_aside_dll
   StrCpy $0 "$INSTDIR\windivert\WinDivert64.sys"
-  !insertmacro PX2_RENAME_ASIDE
+  !insertmacro PX2_RENAME_ASIDE ${PREFIX}_aside_sys
   StrCpy $0 "$INSTDIR\wintun\wintun.dll"
-  !insertmacro PX2_RENAME_ASIDE
+  !insertmacro PX2_RENAME_ASIDE ${PREFIX}_aside_wintun
 !macroend
 
 !macro PX2_CLEAN_LEFTS
@@ -95,7 +100,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro PX2_RELEASE_LOCKS
+  !insertmacro PX2_RELEASE_LOCKS install
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -103,7 +108,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro PX2_RELEASE_LOCKS
+  !insertmacro PX2_RELEASE_LOCKS uninstall
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

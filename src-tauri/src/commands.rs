@@ -2462,7 +2462,32 @@ async fn core_last_words(state: &State<'_, AppState>) -> String {
             continue;
         }
         let lines = s.log_tail.lock().await;
-        let last: Vec<&str> = lines.iter().rev().take(3).map(|x| x.as_str()).collect();
+        // Prefer the outbound failure over inbound "accepted" noise: the
+        // Helsinki Reality+gRPC failure showed only accepted probe lines
+        // while the real dial error sat earlier in the tail.
+        let is_error = |l: &str| {
+            let l = l.to_ascii_lowercase();
+            ["error", "failed", "dial", "rejected", "timeout", "refused", "invalid", "EOF"]
+                .iter()
+                .any(|k| l.contains(&k.to_ascii_lowercase()))
+        };
+        let mut last: Vec<&str> = lines
+            .iter()
+            .rev()
+            .filter(|l| is_error(l))
+            .take(3)
+            .map(|x| x.as_str())
+            .collect();
+        if last.is_empty() {
+            last = lines
+                .iter()
+                .rev()
+                .filter(|l| !l.contains("accepted"))
+                .take(3)
+                .map(|x| x.as_str())
+                .collect();
+        }
+        last.reverse();
         if !last.is_empty() {
             parts.push(last.join(" | "));
         }
@@ -3359,16 +3384,62 @@ pub async fn install_core_cmd(
     Ok(path.to_string_lossy().to_string())
 }
 
+/// Open an external http(s) URL in the system browser. Tauri webviews do
+/// not navigate target=_blank links, so every hyperlink in the UI was
+/// dead; the frontend intercepts clicks and calls this instead. Only
+/// http/https is accepted, and the URL is passed as a single argv (never
+/// through a shell) except on Windows where `start` needs cmd — there the
+/// URL is validated to contain no shell metacharacters first.
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|e| format!("invalid url: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http(s) urls can be opened".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if url.chars().any(|c| matches!(c, '"' | '&' | '|' | '^' | '<' | '>' | '%')) {
+            return Err("url contains characters that cannot be opened safely".into());
+        }
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    std::process::Command::new("xdg-open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn core_status(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::new();
     for spec in [engine::XRAY, engine::SINGBOX, engine::AETHER, engine::PATTN] {
         let found = engine::find_core(&spec, &state.data_dir, None);
+        let version = match &found {
+            Some(path) => engine::core_version(path, spec.engine).await,
+            None => None,
+        };
         out.push(serde_json::json!({
             "engine": format!("{:?}", spec.engine),
             "bin": spec.bin_name,
             "installed": found.is_some(),
             "path": found.map(|p| p.to_string_lossy().to_string()),
+            "pinnedTag": spec.pinned_tag,
+            "version": version,
+            "versionOk": version
+                .as_deref()
+                .is_some_and(|v| v.contains(spec.version_marker)),
         }));
     }
     Ok(out)

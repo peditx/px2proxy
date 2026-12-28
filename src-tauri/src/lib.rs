@@ -122,6 +122,7 @@ pub fn run() {
             commands::reset_defaults,
             commands::install_core_cmd,
             commands::core_status,
+            commands::open_external_url,
             commands::load_icon_cache,
             commands::cache_icons,
             commands::set_catalog,

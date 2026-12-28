@@ -99,6 +99,12 @@ fn query_of(base: &str) -> String {
         .unwrap_or_default()
 }
 
+fn q_bool(q: &HashMap<String, String>, keys: &[&str]) -> Option<bool> {
+    keys.iter().find_map(|k| q.get(*k)).map(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
 fn region_from_country(country: &str) -> Region {
     let c = country.to_lowercase();
     if matches!(
@@ -235,11 +241,36 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
         public_key: q.get("publicKey").or_else(|| q.get("pbk")).cloned(),
         short_id: q.get("shortId").or_else(|| q.get("sid")).cloned(),
         fingerprint: q.get("fp").or_else(|| q.get("fingerprint")).cloned(),
+        // flow=xtls-rprx-vision is load-bearing for Reality/Vision servers;
+        // dropping it silently downgraded every such node.
+        flow: q.get("flow").cloned().filter(|v| !v.is_empty()),
+        alpn: q.get("alpn").cloned().filter(|v| !v.is_empty()),
+        spider_x: q.get("spx").cloned().filter(|v| !v.is_empty()),
+        pin_sha256: q
+            .get("pcs")
+            .or_else(|| q.get("pinSHA256"))
+            .cloned()
+            .filter(|v| !v.is_empty()),
+        allow_insecure: q_bool(&q, &["allowInsecure", "insecure", "allow_insecure"]),
         ..Default::default()
     };
-    if network.as_deref() == Some("ws") || network.as_deref() == Some("xhttp") {
-        f.obfs = q.get("host").cloned(); // ws/xhttp Host header
-        f.obfs_password = q.get("path").cloned(); // ws/xhttp path
+    match network.as_deref() {
+        Some("ws") | Some("xhttp") | Some("h2") | Some("http") => {
+            f.obfs = q.get("host").cloned(); // Host header / authority
+            f.obfs_password = q.get("path").cloned();
+        }
+        Some("grpc") | Some("gRPC") => {
+            // serviceName is the gRPC service the server routes on; the
+            // generators read it from obfs_password. Dropping it made every
+            // gRPC node dial an empty service.
+            f.obfs_password = q
+                .get("serviceName")
+                .or_else(|| q.get("service_name"))
+                .cloned()
+                .filter(|v| !v.is_empty());
+            f.obfs = q.get("authority").cloned().filter(|v| !v.is_empty());
+        }
+        _ => {}
     }
     if network.as_deref() == Some("xhttp") {
         f.xhttp_mode = q.get("mode").cloned();
@@ -296,11 +327,22 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
         short_id: Some(get("sid")).filter(|s| !s.is_empty()),
         fingerprint: Some(get("fp")).filter(|s| !s.is_empty()),
         cipher: Some(get("scy")).filter(|s| !s.is_empty()),
+        alter_id: get("aid").parse().ok(),
+        alpn: Some(get("alpn")).filter(|s| !s.is_empty()),
+        allow_insecure: {
+            let v = get("allowInsecure");
+            if v.is_empty() { None } else { Some(v == "1" || v.eq_ignore_ascii_case("true")) }
+        },
         ..Default::default()
     };
-    if net == "ws" || net == "xhttp" {
+    if net == "ws" || net == "xhttp" || net == "h2" {
         f.obfs = Some(get("host")).filter(|s| !s.is_empty());
         f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
+    }
+    if net == "grpc" {
+        // VMess JSON carries the gRPC service name in "path".
+        f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
+        f.obfs = Some(get("host")).filter(|s| !s.is_empty());
     }
     if net == "xhttp" {
         f.xhttp_mode = Some(get("mode")).filter(|s| !s.is_empty());
@@ -351,14 +393,24 @@ fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
             .or_else(|| q.get("sni"))
             .cloned(),
         fingerprint: q.get("fp").cloned(),
-        allow_insecure: q
-            .get("allowInsecure")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        allow_insecure: q_bool(&q, &["allowInsecure", "insecure", "allow_insecure"]),
+        alpn: q.get("alpn").cloned().filter(|v| !v.is_empty()),
+        pin_sha256: q.get("pcs").cloned().filter(|v| !v.is_empty()),
         ..Default::default()
     };
-    if network.as_deref() == Some("ws") || network.as_deref() == Some("xhttp") {
-        f.obfs = q.get("host").cloned();
-        f.obfs_password = q.get("path").cloned();
+    match network.as_deref() {
+        Some("ws") | Some("xhttp") | Some("h2") => {
+            f.obfs = q.get("host").cloned();
+            f.obfs_password = q.get("path").cloned();
+        }
+        Some("grpc") => {
+            f.obfs_password = q
+                .get("serviceName")
+                .cloned()
+                .filter(|v| !v.is_empty());
+            f.obfs = q.get("authority").cloned().filter(|v| !v.is_empty());
+        }
+        _ => {}
     }
     if network.as_deref() == Some("xhttp") {
         f.xhttp_mode = q.get("mode").cloned();
@@ -437,6 +489,10 @@ fn parse_hysteria2(base: &str, name: &str) -> Result<ProxyNode> {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         obfs: q.get("obfs").cloned(),
         obfs_password: q.get("obfs-password").cloned(),
+        pin_sha256: q
+            .get("pinSHA256")
+            .cloned()
+            .filter(|v| !v.is_empty()),
         up_mbps: q
             .get("up")
             .or_else(|| q.get("upmbps"))
@@ -535,6 +591,7 @@ fn parse_wireguard_ini(ini: &str, name: &str) -> Result<ProxyNode> {
     let mut endpoint = None;
     let mut allowed_ips = None;
     let mut preshared_key = None;
+    let mut mtu = None;
     let mut section = String::new();
     for line in ini.lines() {
         let line = line.trim();
@@ -551,6 +608,7 @@ fn parse_wireguard_ini(ini: &str, name: &str) -> Result<ProxyNode> {
                 ("peer", "endpoint") => endpoint = Some(v),
                 ("peer", "allowedips") => allowed_ips = Some(v),
                 ("peer", "presharedkey") => preshared_key = Some(v),
+                (_, "mtu") => mtu = v.parse().ok(),
                 _ => {}
             }
         }
@@ -561,10 +619,14 @@ fn parse_wireguard_ini(ini: &str, name: &str) -> Result<ProxyNode> {
         .unwrap_or((endpoint.as_str(), "51820"));
     let f = ManualProtocolFields {
         private_key,
-        public_key,
+        // The sing-box endpoint builder reads peer_public_key; storing the
+        // peer key in public_key (the Reality field) made every imported
+        // WireGuard config fail validation as "missing peer public key".
+        peer_public_key: public_key,
         preshared_key,
         local_address: address,
         allowed_ips,
+        mtu,
         ..Default::default()
     };
     let mut node = make_node(
@@ -667,6 +729,28 @@ mod tests {
         let (nodes, _) = parse_many(&body).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "🇫🇷 France");
+    }
+
+    #[test]
+    fn vless_reality_grpc_keeps_flow_and_service_name() {
+        // Regression: flow= and serviceName= were dropped, so Reality
+        // Vision and gRPC nodes dialed without their load-bearing fields.
+        let uri = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=grpc&serviceName=grpc-svc&authority=auth.example.com&sni=www.microsoft.com&pbk=PUB&sid=abcd&fp=chrome&flow=xtls-rprx-vision&spx=%2Fspider#FI";
+        let node = parse_uri(uri).unwrap().unwrap();
+        let f = node.manual_fields.unwrap();
+        assert_eq!(f.flow.as_deref(), Some("xtls-rprx-vision"));
+        assert_eq!(f.obfs_password.as_deref(), Some("grpc-svc"));
+        assert_eq!(f.obfs.as_deref(), Some("auth.example.com"));
+        assert_eq!(f.spider_x.as_deref(), Some("/spider"));
+    }
+
+    #[test]
+    fn wireguard_ini_peer_key_lands_in_peer_public_key() {
+        let ini = "[Interface]\nPrivateKey = PRIV\nAddress = 10.8.0.2/32\nMTU = 1400\n[Peer]\nPublicKey = PEER\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n";
+        let node = parse_uri(ini).unwrap().unwrap();
+        let f = node.manual_fields.unwrap();
+        assert_eq!(f.peer_public_key.as_deref(), Some("PEER"));
+        assert_eq!(f.mtu, Some(1400));
     }
 
     #[test]

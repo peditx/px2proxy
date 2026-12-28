@@ -190,6 +190,15 @@ pub struct ManualProtocolFields {
     pub ipsec_psk: Option<String>,
     pub allow_insecure: Option<bool>,
     pub udp_associate: Option<bool>,
+    /// TLS ALPN list from the share link (comma-separated, e.g. "h2,http/1.1").
+    #[serde(default)]
+    pub alpn: Option<String>,
+    /// Reality spiderX path (spx= in share links).
+    #[serde(default)]
+    pub spider_x: Option<String>,
+    /// TLS certificate pin (pinSHA256= in hysteria2 links, pcs= in vless).
+    #[serde(default)]
+    pub pin_sha256: Option<String>,
     /// Raw original link/config for re-import & editing.
     pub raw: Option<String>,
 }

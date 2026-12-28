@@ -347,7 +347,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                       : 'border-[#334155] bg-gradient-to-b from-[#1A2230] to-[#0D1219] text-[#F1F5F9] shadow-[inset_0_2px_0_rgba(255,255,255,0.08),0_12px_32px_rgba(0,0,0,0.65)] hover:border-[#A3E635] hover:text-[#A3E635] hover:scale-[1.03]'
                 }`}
               >
-                <Power className={`h-10 w-10 transition-transform duration-150 group-active:scale-95 ${isConnecting ? 'animate-spin' : ''}`} strokeWidth={2.4} />
+                {/* The power logo itself never rotates (explicit user
+                    request): progress is a separate ring around the
+                    button plus a subtle pulse on the static icon. */}
+                {isConnecting && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -inset-2 animate-spin rounded-full border-2 border-transparent border-t-[#F59E0B]"
+                  />
+                )}
+                <Power className={`h-10 w-10 transition-transform duration-150 group-active:scale-95 ${isConnecting ? 'animate-pulse' : ''}`} strokeWidth={2.4} />
                 <span className="font-display text-sm font-bold uppercase tracking-widest">
                   {isConnecting ? t.disconnect : isConnected ? t.disconnect : t.connect}
                 </span>
