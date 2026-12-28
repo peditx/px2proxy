@@ -182,6 +182,7 @@ async fn install_core_inner(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf>
 
     log::info!("installing core {} {} …", spec.bin_name, spec.pinned_tag);
     let client = reqwest::Client::builder()
+        .no_proxy()
         .user_agent("px2proxy")
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(85))
@@ -549,8 +550,8 @@ async fn spawn_core(
     // wait_for_socks_ports). Fail fast (with the core's last log lines) if
     // the child dies instead of hanging. No ports = TUN-only sing-box:
     // just make sure the process survives its first moments.
-    if verify_ports.is_empty() {
-        wait_child_alive(&mut child, std::time::Duration::from_secs(2), &log_tail).await?;
+    let wait_result = if verify_ports.is_empty() {
+        wait_child_alive(&mut child, std::time::Duration::from_secs(2), &log_tail).await
     } else {
         wait_for_socks_ports(
             verify_ports,
@@ -558,7 +559,13 @@ async fn spawn_core(
             &mut child,
             &log_tail,
         )
-        .await?;
+        .await
+    };
+    if let Err(e) = wait_result {
+        // kill_on_drop would end only the core; its children
+        // (psiphon/lyrebird) must not survive holding the SOCKS port.
+        stop_core(child).await;
+        return Err(e);
     }
 
     Ok(StartedCore {
@@ -1109,7 +1116,18 @@ async fn aether_preregister(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(240), cmd.output()).await {
+    cmd.kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("aether: pre-registration could not run: {e}; trying direct start");
+            return;
+        }
+    };
+    let pid = child.id();
+    match tokio::time::timeout(std::time::Duration::from_secs(240), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let text = strip_ansi(&format!(
                 "{}{}",
@@ -1131,7 +1149,13 @@ async fn aether_preregister(
             }
         }
         Ok(Err(e)) => log::warn!("aether: pre-registration could not run: {e}; trying direct start"),
-        Err(_) => log::warn!("aether: Psiphon registration timed out after 240s; trying direct start"),
+        Err(_) => {
+            // wait_with_output was dropped: kill_on_drop ends aether but
+            // NOT its psiphon/lyrebird children, which would keep the
+            // identity/psiphon dirs and ports hostage for the next start.
+            kill_process_tree(pid);
+            log::warn!("aether: Psiphon registration timed out after 240s; trying direct start");
+        }
     }
 }
 
@@ -1153,6 +1177,21 @@ pub async fn start_external_node(
     data_dir: &Path,
     resource_dir: Option<&Path>,
     socks_port: u16,
+) -> Result<StartedCore> {
+    start_external_node_capped(node, settings, data_dir, resource_dir, socks_port, true).await
+}
+
+/// `bootstrap` = this node is the active one: only then may Aether spend
+/// minutes pre-registering identity / waiting for registration. A merely
+/// app-assigned Aether must never hold the whole connect (and the tunnel
+/// lock) hostage for up to 480s while the active config waits behind it.
+pub async fn start_external_node_capped(
+    node: &ProxyNode,
+    settings: &ProxySettings,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+    socks_port: u16,
+    bootstrap: bool,
 ) -> Result<StartedCore> {
     let engine = config::engine_for_node(node);
     let spec = spec_for(engine).context("this protocol needs an external core not yet wired")?;
@@ -1241,7 +1280,8 @@ pub async fn start_external_node(
         // direct WARP API calls are TLS-reset in Iran and would otherwise
         // retry forever without ever saving an identity. Skipped when the
         // user already routes via an upstream proxy.
-        if identity_missing
+        if bootstrap
+            && identity_missing
             && a.upstream.as_deref().map(str::trim).unwrap_or("").is_empty()
             && cores_dir(data_dir)
                 .join("pt")
@@ -1257,7 +1297,7 @@ pub async fn start_external_node(
         }
         // 90s normally; 240s when identity still missing (registration
         // retries on a filtered network) so it is not cut mid-retry.
-        (identity, args, if identity_missing { 240 } else { 90 })
+        (identity, args, if bootstrap && identity_missing { 240 } else if bootstrap { 90 } else { 20 })
     } else {
         let cfg = config::xray::config(node, settings, socks_port)?;
         let config_path = cfg_dir.join(format!("{}.json", node.id));
@@ -1548,18 +1588,24 @@ pub async fn wait_child_alive(
     }
 }
 
+/// Kill a process and its children (Aether spawns psiphon/lyrebird;
+/// killing only the parent leaves them holding ports and state dirs).
+fn kill_process_tree(pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .output();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 /// Terminate a core child (process tree on Windows).
 pub async fn stop_core(mut child: Child) {
-    #[cfg(windows)]
-    {
-        if let Some(pid) = child.id() {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(0x0800_0000)
-                .output()
-                .await;
-        }
-    }
+    kill_process_tree(child.id());
     let _ = child.kill().await;
     let _ = child.wait().await;
 }

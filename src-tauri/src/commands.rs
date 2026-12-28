@@ -1483,6 +1483,7 @@ fn version_gt(a: &str, b: &str) -> bool {
 pub async fn check_updates() -> Result<UpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
+        .no_proxy()
         .user_agent("px2proxy")
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -2095,11 +2096,19 @@ async fn connect_inner(
             let data_dir = state.data_dir.clone();
             let rdir = rdir.clone();
             let semaphore = semaphore.clone();
+            let active_id_task = active_id.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire_owned().await;
-                let r =
-                    engine::start_external_node(&n, &settings, &data_dir, rdir.as_deref(), port)
-                        .await;
+                let is_active = n.id == active_id_task;
+                let r = engine::start_external_node_capped(
+                    &n,
+                    &settings,
+                    &data_dir,
+                    rdir.as_deref(),
+                    port,
+                    is_active,
+                )
+                .await;
                 (n, port, r)
             }));
         }
@@ -3898,6 +3907,7 @@ pub async fn cache_icons(
     let dir = icons_dir(&state);
     std::fs::create_dir_all(&dir).map_err(err)?;
     let client = reqwest::Client::builder()
+        .no_proxy()
         .user_agent("px2proxy")
         .timeout(std::time::Duration::from_secs(20))
         .build()
