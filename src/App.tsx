@@ -167,6 +167,7 @@ export default function App() {
   const favoritesRef = useRef<string[]>([]);
   const connectTokenRef = useRef(0);
   const statusRef = useRef<ConnStatusPayload>(IDLE_STATUS);
+  const mobileNavRef = useRef<HTMLElement | null>(null);
   // Persistent, dismissible action error: dashboard failures must never
   // be a 2.6s header hint the user can miss (or a silent no-op).
   const [actionError, setActionError] = useState<string | null>(null);
@@ -975,6 +976,12 @@ export default function App() {
     { id: 'help', icon: HelpCircle },
   ];
 
+  useEffect(() => {
+    mobileNavRef.current
+      ?.querySelector<HTMLElement>(`[data-nav-id="${activeTab}"]`)
+      ?.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+  }, [activeTab]);
+
   const iconCacheValue = useMemo(
     () => ({ cache: iconCache, loading: iconLoading, refresh: () => refreshIcons(true) }),
     [iconCache, iconLoading, refreshIcons],
@@ -982,7 +989,7 @@ export default function App() {
 
   return (
     <IconCacheContext.Provider value={iconCacheValue}>
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
+    <div className="app-shell flex h-dvh max-h-dvh w-full max-w-full flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
       {/* Windows 11 Gaming Title Bar — kept LTR so the logo and the window
           controls never mirror when the app switches to Persian/RTL. */}
       <header
@@ -1057,7 +1064,7 @@ export default function App() {
       </header>
 
       {/* Main Window Body */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
         {/* Left Navigation Rail */}
         <aside className="hidden md:flex w-52 shrink-0 flex-col justify-between border-e border-[#1C2432] bg-[#0B0E14] p-2.5">
           <nav className="space-y-1">
@@ -1143,7 +1150,7 @@ export default function App() {
         </aside>
 
         {/* Scrollable Content Viewport */}
-        <main className="gaming-grid-bg flex-1 overflow-y-auto bg-[#07090D] p-4 sm:p-5">
+        <main className="gaming-grid-bg min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#07090D] p-4 sm:p-5">
           <div className="mx-auto max-w-6xl">
             {actionError && (
               <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-[#7F1D1D] bg-[#2A0E0E] px-3 py-2.5 text-xs text-[#FCA5A5]">
@@ -1331,14 +1338,16 @@ export default function App() {
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav className="flex md:hidden h-12 shrink-0 items-center gap-1 overflow-x-auto border-t border-[#1C2432] bg-[#0B0E14] px-1">
+      <nav ref={mobileNavRef} dir="ltr" aria-label="Primary" className="mobile-bottom-nav flex md:hidden shrink-0 items-stretch gap-1 overflow-x-auto overflow-y-hidden border-t border-[#1C2432] bg-[#0B0E14] px-1">
         {navItems.map(({ id, icon: Icon }) => {
           const active = activeTab === id;
           return (
             <button
               key={id}
+              data-nav-id={id}
+              aria-current={active ? 'page' : undefined}
               onClick={() => setActiveTab(id)}
-              className={`flex shrink-0 flex-col items-center justify-center gap-0.5 px-2 py-1 text-[10px] ${
+              className={`flex min-w-[54px] shrink-0 snap-center flex-col items-center justify-center gap-0.5 px-2 py-1 text-[10px] ${
                 active ? 'text-[#A3E635]' : 'text-[#6C7787]'
               }`}
             >

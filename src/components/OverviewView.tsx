@@ -185,13 +185,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     [services, appRules],
   );
 
-  const streamDeckApps = useMemo(
-    () =>
-      STREAM_DECK_IDS.map((id) => services.find((s) => s.id === id)).filter(
-        (s): s is ServiceApp => Boolean(s),
-      ),
-    [services],
-  );
+  const streamDeckApps = useMemo(() => {
+    const favoriteIds = new Set(favorites);
+    return STREAM_DECK_IDS.filter((id) => !favoriteIds.has(id))
+      .map((id) => services.find((s) => s.id === id))
+      .filter((s): s is ServiceApp => Boolean(s));
+  }, [services, favorites]);
 
   const favoriteApps = useMemo(() => {
     const seen = new Set<string>();
@@ -570,8 +569,50 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </div>
 
+        {favoriteApps.length > 0 && (
+          <section className="chamfer-card panel-ridge min-w-0 overflow-hidden border border-[#242E3F] bg-[#0E131B] p-4">
+            <div className="mb-1.5 flex items-center gap-1.5 font-display text-[10px] font-semibold uppercase tracking-wider text-[#FACC15]">
+              <Star className="h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
+              <span>{t.home.favorites}</span>
+            </div>
+            <div className="grid max-h-56 min-w-0 grid-cols-4 gap-2 overflow-y-auto overscroll-contain pe-1 pb-1 min-[480px]:grid-cols-6 lg:grid-cols-8">
+              {favoriteApps.map((app) => {
+                const active = appRules[app.id]?.action === 'proxy';
+                return (
+                  <button
+                    key={`fav-${app.id}`}
+                    onClick={() => onToggleAppQuick(app.id)}
+                    className={`group relative flex min-w-0 w-full flex-col items-center gap-1.5 rounded-lg border p-2.5 transition-all duration-150 ${
+                      active
+                        ? 'border-[#A3E635]/65 bg-[#131C14] shadow-[inset_0_1px_0_rgba(163,230,53,0.25)]'
+                        : 'border-[#1E2736] bg-[#07090D] opacity-60 hover:opacity-100 hover:border-[#334155]'
+                    }`}
+                    title={`${app.name} — ${active ? 'Routed via proxy' : 'Direct'}`}
+                  >
+                    <Star className="absolute right-1 top-1 h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
+                    <ServiceLogo
+                      logoKey={app.logoKey}
+                      brandColor={app.brandColor}
+                      name={app.name}
+                      domain={app.domains[0]}
+                      iconUrl={app.iconUrl}
+                      iconSlug={app.iconSlug}
+                      steamAppId={app.steamAppId}
+                      cacheKey={app.id}
+                      size="lg"
+                    />
+                    <span className="w-full truncate text-center text-[10px] font-medium text-[#E2E8F0]">
+                      {app.name.split(' ')[0]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
       {/* STREAM-DECK STYLE QUICK GAME & SERVICE LOGO DOCK */}
-      <section className="chamfer-card panel-ridge border border-[#242E3F] bg-[#0E131B] p-4">
+      <section className="chamfer-card panel-ridge min-w-0 overflow-hidden border border-[#242E3F] bg-[#0E131B] p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-display text-sm font-bold uppercase tracking-wider text-[#F1F5F9]">
@@ -608,56 +649,14 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </button>
         </div>
 
-        {favoriteApps.length > 0 && (
-          <div className="mb-3">
-            <div className="mb-1.5 flex items-center gap-1.5 font-display text-[10px] font-semibold uppercase tracking-wider text-[#FACC15]">
-              <Star className="h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
-              <span>{t.home.favorites}</span>
-            </div>
-            <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pe-1 sm:grid-cols-8">
-              {favoriteApps.map((app) => {
-                const active = appRules[app.id]?.action === 'proxy';
-                return (
-                  <button
-                    key={`fav-${app.id}`}
-                    onClick={() => onToggleAppQuick(app.id)}
-                    className={`group relative flex flex-col items-center gap-1.5 rounded-lg border p-2.5 transition-all duration-150 ${
-                      active
-                        ? 'border-[#A3E635]/65 bg-[#131C14] shadow-[inset_0_1px_0_rgba(163,230,53,0.25)]'
-                        : 'border-[#1E2736] bg-[#07090D] opacity-60 hover:opacity-100 hover:border-[#334155]'
-                    }`}
-                    title={`${app.name} — ${active ? 'Routed via proxy' : 'Direct'}`}
-                  >
-                    <Star className="absolute right-1 top-1 h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
-                    <ServiceLogo
-                      logoKey={app.logoKey}
-                      brandColor={app.brandColor}
-                      name={app.name}
-                      domain={app.domains[0]}
-                      iconUrl={app.iconUrl}
-                      iconSlug={app.iconSlug}
-                      steamAppId={app.steamAppId}
-                      cacheKey={app.id}
-                      size="lg"
-                    />
-                    <span className="w-full truncate text-center text-[10px] font-medium text-[#E2E8F0]">
-                      {app.name.split(' ')[0]}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+        <div className="grid min-w-0 grid-cols-4 gap-2 min-[480px]:grid-cols-6 lg:grid-cols-8">
           {streamDeckApps.map((app) => {
             const active = appRules[app.id]?.action === 'proxy';
             return (
               <button
                 key={app.id}
                 onClick={() => onToggleAppQuick(app.id)}
-                className={`group flex flex-col items-center gap-1.5 rounded-lg border p-2.5 transition-all duration-150 ${
+                className={`group flex min-w-0 w-full flex-col items-center gap-1.5 rounded-lg border p-2.5 transition-all duration-150 ${
                   active
                     ? 'border-[#A3E635]/65 bg-[#131C14] shadow-[inset_0_1px_0_rgba(163,230,53,0.25)]'
                     : 'border-[#1E2736] bg-[#07090D] opacity-60 hover:opacity-100 hover:border-[#334155]'
