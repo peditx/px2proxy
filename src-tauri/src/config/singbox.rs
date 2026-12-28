@@ -941,19 +941,23 @@ fn config_multi_inner(
         // WireGuard is an endpoint in modern sing-box, not an outbound. The
         // tag stays the same, so route rules do not care which kind it is.
         let built = if node.protocol == ProtocolType::WireGuard {
-            wireguard_endpoint(node, &tag).map(|ep| {
+            wireguard_endpoint(
+                node,
+                &tag,
+                settings.ipv6_protection,
+                if tun { "bootstrap" } else { "local" },
+            )
+            .map(|ep| {
                 endpoints.push(ep);
             })
         } else {
-            outbound(node, &tag, settings.ipv6_protection).map(|mut ob| {
-                if tun {
-                    // The proxy server's own domain is resolved by the
-                    // bootstrap resolver only (see dns_config): it must
-                    // not depend on the tunnel it is about to create, and
-                    // general DNS must not fall back to it. Outside TUN
-                    // the local resolver is not a loop, so keep it.
-                    ob["domain_resolver"] = json!("bootstrap");
-                }
+            outbound(
+                node,
+                &tag,
+                settings.ipv6_protection,
+                if tun { "bootstrap" } else { "local" },
+            )
+            .map(|ob| {
                 outbounds.push(ob);
             })
         };
@@ -1013,7 +1017,11 @@ fn config_multi_inner(
     // domain_resolver keeps this from being an "empty direct outbound":
     // stock sing-box 1.14 rejects DNS detour to an empty direct outbound
     // at startup (the extended fork tolerates it, which hid the drift).
-    outbounds.push(json!({"type": "direct", "tag": "direct", "domain_resolver": "bootstrap"}));
+    outbounds.push(json!({
+        "type": "direct",
+        "tag": "direct",
+        "domain_resolver": domain_resolver("bootstrap", settings.ipv6_protection),
+    }));
     // No legacy `block` outbound: removed in sing-box 1.13 while the core
     // installer always grabs the latest release, so emitting it could stop
     // the whole process from starting. Blocking is expressed with the
@@ -1064,7 +1072,10 @@ fn config_multi_inner(
         // DNS query into the TUN, so "local" resolves through the tunnel it is
         // supposed to bootstrap. The pure-IP bootstrap server has no such
         // dependency (v2rayN's proven pattern).
-        "default_domain_resolver": if tun { "bootstrap" } else { "local" },
+        "default_domain_resolver": domain_resolver(
+            if tun { "bootstrap" } else { "local" },
+            settings.ipv6_protection,
+        ),
     });
 
     // No active node => remote DNS detours via the dead `block` sink (see
@@ -2111,7 +2122,7 @@ fn dns_config(
             "server": doh_host,
             "path": doh_path,
             "detour": detour,
-            "domain_resolver": "bootstrap",
+            "domain_resolver": domain_resolver("bootstrap", settings.ipv6_protection),
         });
         if let Some(port) = doh_port {
             server["server_port"] = json!(port);
@@ -2162,7 +2173,7 @@ fn dns_config(
         if direct_host.parse::<std::net::IpAddr>().is_err() {
             // A hostname direct resolver needs resolving first; bootstrap
             // DoH does it without depending on the tunnel or on itself.
-            direct_dns["domain_resolver"] = json!("bootstrap");
+            direct_dns["domain_resolver"] = domain_resolver("bootstrap", settings.ipv6_protection);
         }
         servers.push(direct_dns);
     }
@@ -2354,7 +2365,12 @@ fn parse_direct_dns(value: &str) -> (String, Option<u16>) {
     }
 }
 
-fn wireguard_endpoint(node: &ProxyNode, tag: &str) -> Result<Value> {
+fn wireguard_endpoint(
+    node: &ProxyNode,
+    tag: &str,
+    ipv6_protection: bool,
+    resolver: &str,
+) -> Result<Value> {
     let f = node.manual_fields.clone().unwrap_or_default();
     let pk = non_empty(&f.peer_public_key)
         .context_missing("peer public key")?
@@ -2393,10 +2409,25 @@ fn wireguard_endpoint(node: &ProxyNode, tag: &str) -> Result<Value> {
         "address": address,
         "private_key": std_b64_key(&private_key),
         "peers": [peer],
+        // Peer hostname resolution, same rule as proxy outbounds.
+        "domain_resolver": domain_resolver(resolver, ipv6_protection),
     }))
 }
 
-fn outbound(node: &ProxyNode, tag: &str, ipv6_protection: bool) -> Result<Value> {
+/// Modern replacement for the legacy dial `domain_strategy` field
+/// (deprecated in sing-box 1.12, removed in 1.14 — emitting it makes
+/// `sing-box check` reject the whole config unless
+/// ENABLE_DEPRECATED_LEGACY_DOMAIN_STRATEGY_OPTIONS is set): the
+/// strategy now rides on `domain_resolver` next to the DNS server tag
+/// that resolves the dialed hostname.
+fn domain_resolver(server: &str, ipv6_protection: bool) -> Value {
+    json!({
+        "server": server,
+        "strategy": if ipv6_protection { "ipv4_only" } else { "prefer_ipv4" },
+    })
+}
+
+fn outbound(node: &ProxyNode, tag: &str, ipv6_protection: bool, resolver: &str) -> Result<Value> {
     let f = node.manual_fields.clone().unwrap_or_default();
     let server = normalized_host(&node.host).map_err(anyhow::Error::msg)?;
     let server = server.as_str();
@@ -2419,11 +2450,11 @@ fn outbound(node: &ProxyNode, tag: &str, ipv6_protection: bool) -> Result<Value>
     // ipv4_only: with IPv6 protection on, a server hostname resolving
     // to AAAA first must not waste the dial on a v6 timeout.
     base["connect_timeout"] = json!("10s");
-    base["domain_strategy"] = json!(if ipv6_protection {
-        "ipv4_only"
-    } else {
-        "prefer_ipv4"
-    });
+    // Server hostname resolution: bootstrap DoH in TUN mode (never the
+    // tunnel it creates), the system resolver outside TUN (no loop
+    // there). Strategy keeps a v6-first answer from wasting the dial
+    // when IPv6 protection rejects global v6 at the route level.
+    base["domain_resolver"] = domain_resolver(resolver, ipv6_protection);
     Ok(base)
 }
 
@@ -3098,8 +3129,14 @@ mod tests {
             .parse::<std::net::IpAddr>()
             .is_ok());
         assert_eq!(bootstrap["detour"], "direct"); // never via the tunnel it bootstraps
-        assert_eq!(dns["servers"][1]["domain_resolver"], "bootstrap");
-        assert_eq!(cfg["route"]["default_domain_resolver"], "bootstrap");
+        assert_eq!(
+            dns["servers"][1]["domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+        );
+        assert_eq!(
+            cfg["route"]["default_domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+        );
         // Split mode default: DNS final must not be the looping "local" server.
         // Split final is the explicit direct resolver, never bootstrap:
         // bootstrap exists only for proxy-server resolution.
@@ -3783,7 +3820,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg["outbounds"][0]["method"], "2022-blake3-aes-128-gcm");
-        assert_eq!(cfg["outbounds"][0]["domain_resolver"], "bootstrap");
+        assert_eq!(
+            cfg["outbounds"][0]["domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+        );
         // HTTP outbound carries no socks `version` field.
         let http = parse_uri("http://1.2.3.4:8080#X").unwrap().unwrap();
         let cfg = config(
@@ -4460,7 +4500,14 @@ mod tests {
         assert_eq!(ob["tls"]["alpn"], json!(["http/1.1"]));
         assert!(ob["tls"].get("fragment").is_none());
         assert_eq!(ob["connect_timeout"], "10s");
-        assert_eq!(ob["domain_strategy"], "ipv4_only");
+        // No legacy domain_strategy anywhere (sing-box 1.14 rejects
+        // the config); strategy rides on domain_resolver instead.
+        assert!(ob.get("domain_strategy").is_none());
+        assert_eq!(
+            ob["domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+        );
+        assert!(!multi.value.to_string().contains("domain_strategy"));
         // Hostname server defaults server_name to the hostname.
         let cfg = cfg_of(
             "vless://11111111-2222-3333-4444-555555555555@node.example.com:9443?security=tls#X",
