@@ -69,21 +69,26 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn authority_host_port(rest: &str) -> Result<(String, u16, Option<String>, Option<String>)> {
-    // rest = [user:pass@]host:port[/path][?query]
-    let (authpart, hostport) = match rest.split_once('@') {
+    // rest = [user:pass@]host:port[/path][?query]. The authority ends at
+    // the first '/' or '?'; userinfo is split at the LAST '@' inside it
+    // (passwords may contain a literal '@'), and user/pass are
+    // percent-decoded — share links encode '@', ':' etc. in credentials,
+    // and sending the encoded form is a silent auth failure.
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let (authpart, hostport) = match authority.rsplit_once('@') {
         Some((a, h)) => (Some(a.to_string()), h),
-        None => (None, rest),
+        None => (None, authority),
     };
     let userinfo = authpart.as_ref().map(|a| {
         let (u, p) = a.split_once(':').unwrap_or((a.as_str(), ""));
-        (u.to_string(), p.to_string())
+        (percent_decode(u), percent_decode(p))
     });
-    let hostport = hostport.split(['/', '?']).next().unwrap_or(hostport);
     let (host, port) = hostport.rsplit_once(':').unwrap_or((hostport, "443"));
     let port: u16 = port.parse().unwrap_or(443);
     let host = host
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_string();
     Ok((
         host,
@@ -93,6 +98,60 @@ fn authority_host_port(rest: &str) -> Result<(String, u16, Option<String>, Optio
     ))
 }
 
+/// Whole userinfo (before the last '@' of the authority), percent-decoded.
+/// Trojan/Hysteria2 passwords and VLESS uuids are the entire userinfo —
+/// splitting on ':' would truncate a password that contains one.
+fn userinfo_of(rest: &str) -> String {
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    match authority.rsplit_once('@') {
+        Some((a, _)) => percent_decode(a),
+        None => String::new(),
+    }
+}
+
+/// Transport name from a share link -> TransportKind. `splithttp` is the
+/// old name of XHTTP; `http` is H2. kcp/quic (and anything unknown that
+/// is not plain tcp/raw) is an error: silently mapping it to TCP imports
+/// a node that can never connect, with no explanation.
+fn transport_from_name(network: Option<&str>) -> Result<TransportKind> {
+    match network.map(|n| n.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("tcp") | Some("raw") | Some("none") => Ok(TransportKind::Tcp),
+        Some("ws") | Some("websocket") => Ok(TransportKind::Ws),
+        Some("grpc") => Ok(TransportKind::Grpc),
+        Some("h2") | Some("http") => Ok(TransportKind::H2),
+        Some("xhttp") | Some("splithttp") | Some("split-http") => Ok(TransportKind::Xhttp),
+        Some("udp") => Ok(TransportKind::Udp),
+        Some(other) => {
+            log::warn!("import: skipping node with unsupported transport {other:?} (kcp/quic cannot run on sing-box/Xray here)");
+            anyhow::bail!("unsupported transport {other:?}")
+        }
+    }
+}
+
+/// security= / tls= value -> TlsKind. Unknown/empty = `default`.
+fn tls_from_name(security: Option<&str>, default: TlsKind) -> TlsKind {
+    match security.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("tls") => TlsKind::Tls,
+        Some("reality") => TlsKind::Reality,
+        Some("none") | Some("") => TlsKind::None,
+        _ => default,
+    }
+}
+
+/// Normalise a uTLS fingerprint: lowercase, no trailing dot. Validity is
+/// the config builder's call (an invalid fp is dropped there, not fatal).
+fn norm_fp(fp: Option<String>) -> Option<String> {
+    fp.map(|v| v.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// SNI / Host header: trim whitespace and the FQDN trailing dot, which
+/// some panels emit and strict TLS stacks reject as a server name.
+fn norm_name(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().trim_end_matches('.').to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn query_of(base: &str) -> String {
     base.split_once('?')
         .map(|(_, q)| q.split('#').next().unwrap_or(q).to_string())
@@ -100,9 +159,9 @@ fn query_of(base: &str) -> String {
 }
 
 fn q_bool(q: &HashMap<String, String>, keys: &[&str]) -> Option<bool> {
-    keys.iter().find_map(|k| q.get(*k)).map(|v| {
-        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-    })
+    keys.iter()
+        .find_map(|k| q.get(*k))
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
 }
 
 fn region_from_country(country: &str) -> Region {
@@ -217,30 +276,20 @@ fn make_node(
 
 fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
     let rest = base.strip_prefix("vless://").unwrap_or("");
-    let (uuid, rest) = rest.split_once('@').unwrap_or((rest, ""));
+    let uuid = userinfo_of(rest);
     let (host, port, _, _) = authority_host_port(rest)?;
     let q = parse_query(&query_of(base));
     let network = q.get("type").or_else(|| q.get("network")).cloned();
-    let security = q.get("security").cloned().unwrap_or_else(|| "none".into());
+    let transport = transport_from_name(network.as_deref())?;
+    let tls = tls_from_name(q.get("security").map(|v| v.as_str()), TlsKind::None);
     let mut f = ManualProtocolFields {
-        uuid: Some(uuid.to_string()),
-        transport: match network.as_deref() {
-            Some("ws") | Some("websocket") => Some(TransportKind::Ws),
-            Some("grpc") | Some("gRPC") => Some(TransportKind::Grpc),
-            Some("h2") | Some("http") => Some(TransportKind::H2),
-            Some("udp") => Some(TransportKind::Udp),
-            Some("xhttp") => Some(TransportKind::Xhttp),
-            _ => Some(TransportKind::Tcp),
-        },
-        tls: match security.as_str() {
-            "tls" => Some(TlsKind::Tls),
-            "reality" => Some(TlsKind::Reality),
-            _ => Some(TlsKind::None),
-        },
-        sni: q.get("sni").or_else(|| q.get("serverName")).cloned(),
+        uuid: Some(uuid),
+        transport: Some(transport),
+        tls: Some(tls),
+        sni: norm_name(q.get("sni").or_else(|| q.get("serverName")).cloned()),
         public_key: q.get("publicKey").or_else(|| q.get("pbk")).cloned(),
         short_id: q.get("shortId").or_else(|| q.get("sid")).cloned(),
-        fingerprint: q.get("fp").or_else(|| q.get("fingerprint")).cloned(),
+        fingerprint: norm_fp(q.get("fp").or_else(|| q.get("fingerprint")).cloned()),
         // flow=xtls-rprx-vision is load-bearing for Reality/Vision servers;
         // dropping it silently downgraded every such node.
         flow: q.get("flow").cloned().filter(|v| !v.is_empty()),
@@ -254,12 +303,12 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
         allow_insecure: q_bool(&q, &["allowInsecure", "insecure", "allow_insecure"]),
         ..Default::default()
     };
-    match network.as_deref() {
-        Some("ws") | Some("xhttp") | Some("h2") | Some("http") => {
-            f.obfs = q.get("host").cloned(); // Host header / authority
+    match transport {
+        TransportKind::Ws | TransportKind::Xhttp | TransportKind::H2 => {
+            f.obfs = norm_name(q.get("host").cloned()); // Host header / authority
             f.obfs_password = q.get("path").cloned();
         }
-        Some("grpc") | Some("gRPC") => {
+        TransportKind::Grpc => {
             // serviceName is the gRPC service the server routes on; the
             // generators read it from obfs_password. Dropping it made every
             // gRPC node dial an empty service.
@@ -268,20 +317,22 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
                 .or_else(|| q.get("service_name"))
                 .cloned()
                 .filter(|v| !v.is_empty());
-            f.obfs = q.get("authority").cloned().filter(|v| !v.is_empty());
+            f.obfs = norm_name(q.get("authority").cloned());
         }
         _ => {}
     }
-    if network.as_deref() == Some("xhttp") {
-        f.xhttp_mode = q.get("mode").cloned();
+    if transport == TransportKind::Xhttp {
+        f.xhttp_mode = q
+            .get("mode")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m != "stat");
     }
     if let Some(enc) = q.get("encryption") {
-        f.cipher = Some(enc.clone());
+        f.cipher = Some(enc.trim().to_string());
     }
-    // XHTTP runs on sing-box (extended build), with or without reality.
-    let core = if network.as_deref() != Some("xhttp")
-        && (network.as_deref() == Some("ws") || security == "reality")
-    {
+    // Reality always runs on Xray (engine_for_node forces it anyway);
+    // ws historically too. XHTTP+TLS stays on sing-box (extended build).
+    let core = if transport == TransportKind::Ws || tls == TlsKind::Reality {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -303,49 +354,73 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
     let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_else(|_| {
         serde_json::from_str::<serde_json::Value>(rest).unwrap_or(serde_json::json!({}))
     });
-    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-    let host = get("add");
+    // Panels emit port/aid as JSON numbers as often as strings; reading
+    // only strings silently turned those nodes into port 443 / aid unset.
+    let get = |k: &str| match v.get(k) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    };
+    let host = get("add").trim().trim_end_matches('.').to_string();
     let port: u16 = get("port").parse().unwrap_or(443);
     let net = get("net");
-    let tls = get("tls");
+    let transport = transport_from_name(Some(net.as_str()))?;
+    // Security lives in "tls" on most panels, "security" on others; both
+    // may carry tls/reality/none and must be honoured, not assumed.
+    let tls_raw = {
+        let t = get("tls");
+        if t.is_empty() {
+            get("security")
+        } else {
+            t
+        }
+    };
+    let tls = tls_from_name(Some(tls_raw.as_str()), TlsKind::None);
+    // VMess AEAD only: auto/none/zero (legacy non-AEAD spellings panels
+    // still emit) map to aes-128-gcm, the security sing-box actually
+    // negotiates; alter_id > 0 is the pre-AEAD scheme and is dropped.
+    let cipher = match get("scy").trim().to_ascii_lowercase().as_str() {
+        "chacha20-poly1305" => "chacha20-poly1305".to_string(),
+        _ => "aes-128-gcm".to_string(),
+    };
     let mut f = ManualProtocolFields {
         uuid: Some(get("id")),
-        transport: match net.as_str() {
-            "ws" => Some(TransportKind::Ws),
-            "grpc" => Some(TransportKind::Grpc),
-            "h2" => Some(TransportKind::H2),
-            "xhttp" => Some(TransportKind::Xhttp),
-            "tcp" | "" => Some(TransportKind::Tcp),
-            _ => None,
-        },
-        tls: match tls.as_str() {
-            "tls" => Some(TlsKind::Tls),
-            _ => Some(TlsKind::None),
-        },
-        sni: Some(get("sni")).filter(|s| !s.is_empty()),
+        transport: Some(transport),
+        tls: Some(tls),
+        sni: norm_name(Some(get("sni"))),
         public_key: Some(get("pbk")).filter(|s| !s.is_empty()),
         short_id: Some(get("sid")).filter(|s| !s.is_empty()),
-        fingerprint: Some(get("fp")).filter(|s| !s.is_empty()),
-        cipher: Some(get("scy")).filter(|s| !s.is_empty()),
-        alter_id: get("aid").parse().ok(),
+        fingerprint: norm_fp(Some(get("fp"))),
+        cipher: Some(cipher),
+        alter_id: Some(0),
         alpn: Some(get("alpn")).filter(|s| !s.is_empty()),
+        spider_x: Some(get("spx")).filter(|s| !s.is_empty()),
         allow_insecure: {
             let v = get("allowInsecure");
-            if v.is_empty() { None } else { Some(v == "1" || v.eq_ignore_ascii_case("true")) }
+            if v.is_empty() {
+                None
+            } else {
+                Some(v == "1" || v.eq_ignore_ascii_case("true"))
+            }
         },
         ..Default::default()
     };
-    if net == "ws" || net == "xhttp" || net == "h2" {
-        f.obfs = Some(get("host")).filter(|s| !s.is_empty());
-        f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
+    match transport {
+        TransportKind::Ws | TransportKind::Xhttp | TransportKind::H2 => {
+            f.obfs = norm_name(Some(get("host")));
+            f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
+        }
+        TransportKind::Grpc => {
+            // VMess JSON carries the gRPC service name in "path".
+            f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
+            f.obfs = norm_name(Some(get("host")));
+        }
+        _ => {}
     }
-    if net == "grpc" {
-        // VMess JSON carries the gRPC service name in "path".
-        f.obfs_password = Some(get("path")).filter(|s| !s.is_empty());
-        f.obfs = Some(get("host")).filter(|s| !s.is_empty());
-    }
-    if net == "xhttp" {
-        f.xhttp_mode = Some(get("mode")).filter(|s| !s.is_empty());
+    if transport == TransportKind::Xhttp {
+        f.xhttp_mode =
+            Some(get("mode").trim().to_ascii_lowercase()).filter(|m| !m.is_empty() && m != "stat");
     }
     let ps = get("ps");
     let display = if !name.is_empty() {
@@ -355,7 +430,7 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
     } else {
         format!("{host}:{port}")
     };
-    let core = if net != "xhttp" && (net == "ws" || tls == "reality") {
+    let core = if transport == TransportKind::Ws || tls == TlsKind::Reality {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -373,52 +448,68 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
 
 fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
     let rest = base.strip_prefix("trojan://").unwrap_or("");
-    let (pass, rest) = rest.split_once('@').unwrap_or((rest, ""));
+    let pass = userinfo_of(rest);
     let (host, port, _, _) = authority_host_port(rest)?;
     let q = parse_query(&query_of(base));
     let network = q.get("type").or_else(|| q.get("network")).cloned();
+    let transport = transport_from_name(network.as_deref())?;
+    // Trojan implies TLS, but security=none / security=reality in the link
+    // are real configurations (plain trojan, trojan+Reality) — respect
+    // them instead of forcing TLS and silently failing the handshake.
+    let tls = tls_from_name(q.get("security").map(|v| v.as_str()), TlsKind::Tls);
     let mut f = ManualProtocolFields {
-        password: Some(pass.to_string()),
-        transport: match network.as_deref() {
-            Some("ws") => Some(TransportKind::Ws),
-            Some("grpc") => Some(TransportKind::Grpc),
-            Some("h2") => Some(TransportKind::H2),
-            Some("xhttp") => Some(TransportKind::Xhttp),
-            _ => Some(TransportKind::Tcp),
-        },
-        tls: Some(TlsKind::Tls),
-        sni: q
-            .get("sni")
-            .or_else(|| q.get("peer"))
-            .or_else(|| q.get("sni"))
-            .cloned(),
-        fingerprint: q.get("fp").cloned(),
+        password: Some(pass),
+        transport: Some(transport),
+        tls: Some(tls),
+        sni: norm_name(
+            q.get("sni")
+                .or_else(|| q.get("peer"))
+                .or_else(|| q.get("serverName"))
+                .cloned(),
+        ),
+        public_key: q.get("publicKey").or_else(|| q.get("pbk")).cloned(),
+        short_id: q.get("shortId").or_else(|| q.get("sid")).cloned(),
+        fingerprint: norm_fp(q.get("fp").or_else(|| q.get("fingerprint")).cloned()),
+        spider_x: q.get("spx").cloned().filter(|v| !v.is_empty()),
         allow_insecure: q_bool(&q, &["allowInsecure", "insecure", "allow_insecure"]),
         alpn: q.get("alpn").cloned().filter(|v| !v.is_empty()),
-        pin_sha256: q.get("pcs").cloned().filter(|v| !v.is_empty()),
+        pin_sha256: q
+            .get("pcs")
+            .or_else(|| q.get("pinSHA256"))
+            .cloned()
+            .filter(|v| !v.is_empty()),
         ..Default::default()
     };
-    match network.as_deref() {
-        Some("ws") | Some("xhttp") | Some("h2") => {
-            f.obfs = q.get("host").cloned();
+    match transport {
+        TransportKind::Ws | TransportKind::Xhttp | TransportKind::H2 => {
+            f.obfs = norm_name(q.get("host").cloned());
             f.obfs_password = q.get("path").cloned();
         }
-        Some("grpc") => {
+        TransportKind::Grpc => {
             f.obfs_password = q
                 .get("serviceName")
+                .or_else(|| q.get("service_name"))
                 .cloned()
                 .filter(|v| !v.is_empty());
-            f.obfs = q.get("authority").cloned().filter(|v| !v.is_empty());
+            f.obfs = norm_name(q.get("authority").cloned());
         }
         _ => {}
     }
-    if network.as_deref() == Some("xhttp") {
-        f.xhttp_mode = q.get("mode").cloned();
+    if transport == TransportKind::Xhttp {
+        f.xhttp_mode = q
+            .get("mode")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m != "stat");
     }
+    let core = if tls == TlsKind::Reality {
+        CoreEngine::Xray
+    } else {
+        CoreEngine::SingBox
+    };
     Ok(make_node(
         name.to_string(),
         ProtocolType::Trojan,
-        CoreEngine::SingBox,
+        core,
         host,
         port,
         f,
@@ -428,38 +519,64 @@ fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
 
 fn parse_ss(base: &str, name: &str) -> Result<ProxyNode> {
     let rest = base.strip_prefix("ss://").unwrap_or("");
-    // SIP002: ss://base64(method:password)@host:port#name
+    let q = parse_query(&query_of(base));
+    // SIP002: ss://base64(method:password)@host:port/?plugin=...#name
+    //        ss://method:percent-encoded-password@host:port (plain form)
     // legacy: ss://base64(method:password@host:port)#name
-    let (method, password, host, port) = if let Some((b64part, hostport)) = rest.split_once('@') {
-        let decoded = b64_decode(b64part).unwrap_or_else(|| b64part.to_string());
-        let (m, p) = decoded.split_once(':').unwrap_or((decoded.as_str(), ""));
-        let (h, pt) = hostport
-            .split(['/', '?'])
-            .next()
-            .unwrap_or(hostport)
-            .rsplit_once(':')
-            .unwrap_or((hostport, "8388"));
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let (method, password, host, port) = if let Some((cred, hostport)) = authority.rsplit_once('@')
+    {
+        let (m, p) = if cred.contains(':') {
+            // Plain (non-base64) userinfo: percent-decode both halves.
+            let (m, p) = cred.split_once(':').unwrap();
+            (percent_decode(m), percent_decode(p))
+        } else {
+            let decoded = b64_decode(cred).unwrap_or_else(|| cred.to_string());
+            let (m, p) = decoded.split_once(':').unwrap_or((decoded.as_str(), ""));
+            (m.to_string(), p.to_string())
+        };
+        let (h, pt) = hostport.rsplit_once(':').unwrap_or((hostport, "8388"));
         (
-            m.to_string(),
-            p.to_string(),
-            h.trim_start_matches('[').trim_end_matches(']').to_string(),
+            m,
+            p,
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_string(),
             pt.parse().unwrap_or(8388),
         )
     } else {
-        let decoded = b64_decode(rest).unwrap_or_default();
+        let decoded = b64_decode(authority).unwrap_or_default();
         let (cred, hp) = decoded.rsplit_once('@').unwrap_or((decoded.as_str(), ""));
         let (m, p) = cred.split_once(':').unwrap_or((cred, ""));
         let (h, pt) = hp.rsplit_once(':').unwrap_or((hp, "8388"));
         (
             m.to_string(),
             p.to_string(),
-            h.trim_start_matches('[').trim_end_matches(']').to_string(),
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_string(),
             pt.parse().unwrap_or(8388),
         )
     };
+    // SIP003 plugin: ?plugin=obfs-local;obfs=http;obfs-host=example.com
+    // (the whole value, options included, is one query parameter).
+    let (plugin, plugin_opts) = match q.get("plugin").filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let (name, opts) = raw.split_once(';').unwrap_or((raw.as_str(), ""));
+            (
+                Some(normalize_ss_plugin(name)),
+                Some(opts.to_string()).filter(|o| !o.is_empty()),
+            )
+        }
+        None => (None, None),
+    };
     let f = ManualProtocolFields {
-        cipher: Some(method),
+        cipher: Some(method.trim().to_ascii_lowercase()),
         password: Some(password),
+        plugin,
+        plugin_opts,
         ..Default::default()
     };
     Ok(make_node(
@@ -473,26 +590,75 @@ fn parse_ss(base: &str, name: &str) -> Result<ProxyNode> {
     ))
 }
 
+/// sing-box only knows the SIP003 names `obfs-local` and `v2ray-plugin`;
+/// panels also write `obfs` / `simple-obfs` for the same thing.
+pub(crate) fn normalize_ss_plugin(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "obfs" | "simple-obfs" | "obfs-local" => "obfs-local".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn parse_hysteria2(base: &str, name: &str) -> Result<ProxyNode> {
     let rest = base
         .strip_prefix("hysteria2://")
         .or_else(|| base.strip_prefix("hy2://"))
         .unwrap_or("");
-    let (auth, rest) = rest.split_once('@').unwrap_or((rest, ""));
-    let (host, port, _, _) = authority_host_port(rest)?;
+    let auth = userinfo_of(rest);
+    let (host, mut port, _, _) = authority_host_port(rest)?;
     let q = parse_query(&query_of(base));
+    // Port hopping: ?mport=443,5000-6000 — or, on some panels, the range
+    // list sits in the authority itself (host:443,5000-6000).
+    let mut server_ports = q
+        .get("mport")
+        .or_else(|| q.get("ports"))
+        .or_else(|| q.get("server_ports"))
+        .cloned()
+        .filter(|v| !v.trim().is_empty());
+    if server_ports.is_none() {
+        let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+        let hostport = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        if let Some((_, plist)) = hostport.rsplit_once(':') {
+            if plist.contains(',') || plist.contains('-') {
+                server_ports = Some(plist.to_string());
+                if let Some(first) = plist.split([',', '-']).next() {
+                    port = first.trim().parse().unwrap_or(port);
+                }
+            }
+        }
+    }
     let f = ManualProtocolFields {
-        password: Some(auth.to_string()).filter(|s| !s.is_empty()),
-        sni: q.get("sni").cloned(),
-        allow_insecure: q
-            .get("insecure")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-        obfs: q.get("obfs").cloned(),
-        obfs_password: q.get("obfs-password").cloned(),
-        pin_sha256: q
-            .get("pinSHA256")
+        password: Some(auth).filter(|s| !s.is_empty()),
+        sni: norm_name(q.get("sni").or_else(|| q.get("peer")).cloned()),
+        allow_insecure: q_bool(&q, &["insecure", "allowInsecure", "allow_insecure"]),
+        // salamander and gecko are both real obfs types; keep whichever
+        // the link names, with its password (obfs-password spelling varies).
+        obfs: q
+            .get("obfs")
+            .map(|o| o.trim().to_ascii_lowercase())
+            .filter(|o| !o.is_empty()),
+        obfs_password: q
+            .get("obfs-password")
+            .or_else(|| q.get("obfs_password"))
+            .or_else(|| q.get("obfsPassword"))
             .cloned()
             .filter(|v| !v.is_empty()),
+        pin_sha256: q
+            .get("pinSHA256")
+            .or_else(|| q.get("pcs"))
+            .cloned()
+            .filter(|v| !v.is_empty()),
+        alpn: q.get("alpn").cloned().filter(|v| !v.is_empty()),
+        server_ports,
+        hop_interval: q
+            .get("hopInterval")
+            .or_else(|| q.get("hop_interval"))
+            .or_else(|| q.get("hop-interval"))
+            .cloned()
+            .filter(|v| !v.trim().is_empty()),
         up_mbps: q
             .get("up")
             .or_else(|| q.get("upmbps"))
@@ -522,9 +688,12 @@ fn parse_hysteria1(base: &str, name: &str) -> Result<ProxyNode> {
     let q = parse_query(qs);
     let f = ManualProtocolFields {
         password: q.get("auth").cloned(),
-        sni: q.get("peer").cloned(),
+        sni: norm_name(q.get("peer").or_else(|| q.get("sni")).cloned()),
         obfs: q.get("obfs").cloned(),
-        obfs_password: q.get("obfs-password").cloned(),
+        obfs_password: q
+            .get("obfs-password")
+            .or_else(|| q.get("obfs_password"))
+            .cloned(),
         up_mbps: q
             .get("up_mbps")
             .or_else(|| q.get("up"))
@@ -541,6 +710,7 @@ fn parse_hysteria1(base: &str, name: &str) -> Result<ProxyNode> {
         CoreEngine::Hysteria2,
         host.trim_start_matches('[')
             .trim_end_matches(']')
+            .trim_end_matches('.')
             .to_string(),
         port.parse().unwrap_or(443),
         f,
@@ -554,6 +724,7 @@ fn parse_socks(
     protocol: ProtocolType,
     core: CoreEngine,
 ) -> Result<ProxyNode> {
+    let https = base.to_ascii_lowercase().starts_with("https://");
     let rest = base
         .strip_prefix("socks5://")
         .or_else(|| base.strip_prefix("socks://"))
@@ -561,9 +732,24 @@ fn parse_socks(
         .or_else(|| base.strip_prefix("https://"))
         .unwrap_or("");
     let (host, port, user, pass) = authority_host_port(rest)?;
+    let q = parse_query(&query_of(base));
+    // An https:// proxy link (or security=tls) is an HTTP proxy behind
+    // TLS; dropping that made it dial plaintext to a TLS port.
+    let tls = if https
+        || q.get("security")
+            .is_some_and(|v| v.eq_ignore_ascii_case("tls"))
+    {
+        Some(TlsKind::Tls)
+    } else {
+        None
+    };
     let f = ManualProtocolFields {
-        username: user,
-        password: pass,
+        username: user.filter(|u| !u.is_empty()),
+        password: pass.filter(|p| !p.is_empty()),
+        tls,
+        sni: norm_name(q.get("sni").or_else(|| q.get("peer")).cloned()),
+        allow_insecure: q_bool(&q, &["allowInsecure", "insecure", "allow_insecure"]),
+        alpn: q.get("alpn").cloned().filter(|v| !v.is_empty()),
         ..Default::default()
     };
     Ok(make_node(
@@ -764,6 +950,119 @@ mod tests {
         assert_eq!(f.xhttp_mode.as_deref(), Some("packet-up"));
         assert_eq!(f.obfs.as_deref(), Some("cdn.example.com"));
         assert_eq!(f.obfs_password.as_deref(), Some("/xhttp"));
-        assert_eq!(node.core, CoreEngine::SingBox);
+        assert_eq!(node.core, CoreEngine::Xray); // Reality is always Xray
+    }
+    #[test]
+    fn percent_encoded_credentials_decode() {
+        // p%40ss%3Aw%2Frd = p@ss:w/rd — the encoded form must not be sent.
+        let n = parse_uri("trojan://p%40ss%3Aw%2Frd@1.2.3.4:443?security=tls#X")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            n.manual_fields.unwrap().password.as_deref(),
+            Some("p@ss:w/rd")
+        );
+        let n = parse_uri("socks5://us%40er:p%3Ass@1.2.3.4:1080#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.username.as_deref(), Some("us@er"));
+        assert_eq!(f.password.as_deref(), Some("p:ss"));
+        let n = parse_uri("hysteria2://p%40ss@1.2.3.4:443?sni=example.com#X")
+            .unwrap()
+            .unwrap();
+        assert_eq!(n.manual_fields.unwrap().password.as_deref(), Some("p@ss"));
+    }
+
+    #[test]
+    fn trojan_security_and_http_transport_parse() {
+        let n = parse_uri(
+            "trojan://pass@1.2.3.4:443?security=none&type=http&host=cdn.example.com&path=%2Fh2#X",
+        )
+        .unwrap()
+        .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.tls, Some(TlsKind::None));
+        assert_eq!(f.transport, Some(TransportKind::H2));
+        assert_eq!(f.obfs.as_deref(), Some("cdn.example.com"));
+        assert_eq!(f.obfs_password.as_deref(), Some("/h2"));
+        let n = parse_uri("trojan://pass@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=PUB&sid=abcd&fp=Chrome.#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.tls, Some(TlsKind::Reality));
+        assert_eq!(f.public_key.as_deref(), Some("PUB"));
+        assert_eq!(f.fingerprint.as_deref(), Some("chrome"));
+        assert_eq!(n.core, CoreEngine::Xray);
+    }
+
+    #[test]
+    fn splithttp_maps_to_xhttp_and_kcp_quic_reject() {
+        let n = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=splithttp&path=%2Fx&mode=stat#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.transport, Some(TransportKind::Xhttp));
+        assert_eq!(f.xhttp_mode, None); // stat is not a sing-box mode
+        for t in ["kcp", "quic", "mkcp"] {
+            let uri =
+                format!("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type={t}#X");
+            assert!(parse_uri(&uri).is_err(), "{t} must not import as tcp");
+        }
+    }
+
+    #[test]
+    fn vmess_numeric_port_aid_and_security_normalise() {
+        // Numeric port/aid, scy=auto, tls=reality in the JSON.
+        let json = r#"{"v":"2","ps":"VM","add":"1.2.3.4","port":8443,"id":"11111111-2222-3333-4444-555555555555","aid":2,"scy":"zero","net":"ws","host":"cdn.example.com","path":"/ws?ed=2048","tls":"reality","sni":"www.microsoft.com.","pbk":"PUB","sid":"abcd","fp":"Chrome"}"#;
+        let uri = format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(json)
+        );
+        let n = parse_uri(&uri).unwrap().unwrap();
+        assert_eq!(n.port, 8443);
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.alter_id, Some(0));
+        assert_eq!(f.cipher.as_deref(), Some("aes-128-gcm"));
+        assert_eq!(f.tls, Some(TlsKind::Reality));
+        assert_eq!(f.sni.as_deref(), Some("www.microsoft.com"));
+        assert_eq!(f.fingerprint.as_deref(), Some("chrome"));
+    }
+
+    #[test]
+    fn ss_plugin_and_plain_userinfo_parse() {
+        let n = parse_uri("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.com#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.plugin.as_deref(), Some("obfs-local"));
+        assert_eq!(
+            f.plugin_opts.as_deref(),
+            Some("obfs=http;obfs-host=example.com")
+        );
+        // Plain userinfo with percent-encoded password.
+        let n = parse_uri("ss://aes-256-gcm:p%40ss@1.2.3.4:8388#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.cipher.as_deref(), Some("aes-256-gcm"));
+        assert_eq!(f.password.as_deref(), Some("p@ss"));
+    }
+
+    #[test]
+    fn hy2_mport_gecko_and_https_proxy_parse() {
+        let n = parse_uri("hysteria2://pass@1.2.3.4:443?sni=example.com&mport=443,5000-6000&obfs=gecko&obfs-password=gp#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.server_ports.as_deref(), Some("443,5000-6000"));
+        assert_eq!(f.obfs.as_deref(), Some("gecko"));
+        assert_eq!(f.obfs_password.as_deref(), Some("gp"));
+        let n = parse_uri("https://user:pass@1.2.3.4:8443?sni=proxy.example.com#X")
+            .unwrap()
+            .unwrap();
+        let f = n.manual_fields.unwrap();
+        assert_eq!(f.tls, Some(TlsKind::Tls));
+        assert_eq!(f.sni.as_deref(), Some("proxy.example.com"));
     }
 }

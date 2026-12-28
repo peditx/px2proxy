@@ -239,6 +239,7 @@ export const api = {
     invoke<DetectedApp[]>('scan_folder', { path, catalog }),
 
   toggleFavorite: (id: string) => invoke<FullState>('toggle_favorite', { id }),
+  addFavorites: (ids: string[]) => invoke<FullState>('add_favorites', { ids }),
 
   addRule: (rule: CustomRule) => invoke<FullState>('add_rule', { rule }),
   deleteRule: (id: string) => invoke<FullState>('delete_rule', { id }),

@@ -104,7 +104,8 @@ fn normalized_host(raw: &str) -> Result<String, String> {
     let bare = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+        .unwrap_or(host)
+        .trim_end_matches('.');
     if host.starts_with('[') && bare == host {
         return Err(format!("invalid server host {host:?}"));
     }
@@ -180,6 +181,11 @@ fn valid_short_id(raw: &str) -> bool {
 
 const UTLS_FINGERPRINTS: &[&str] = &[
     "chrome",
+    "chrome_psk",
+    "chrome_psk_shuffle",
+    "chrome_padding_psk_shuffle",
+    "chrome_pq",
+    "chrome_pq_psk",
     "firefox",
     "safari",
     "ios",
@@ -190,6 +196,67 @@ const UTLS_FINGERPRINTS: &[&str] = &[
     "random",
     "randomized",
 ];
+
+/// Normalised uTLS fingerprint, or None when absent/invalid. An invalid
+/// fingerprint is dropped (plain TLS still works), never a reason to skip
+/// the whole node — panels invent values like "chrome120" / "safari_ios"
+/// that sing-box rejects at startup, killing every node in the config.
+fn valid_fingerprint(f: &ManualProtocolFields) -> Option<String> {
+    let fp = non_empty(&f.fingerprint)?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    UTLS_FINGERPRINTS.contains(&fp.as_str()).then_some(fp)
+}
+
+/// SNI as emitted: trimmed, FQDN trailing dot removed.
+fn normalized_sni(f: &ManualProtocolFields) -> Option<String> {
+    non_empty(&f.sni).map(|s| s.trim_end_matches('.').to_string())
+}
+
+/// ALPN list for this transport. The link's alpn is sanitised per
+/// transport: WebSocket needs http/1.1 (an h2 offer makes CDNs pick h2
+/// and the upgrade never happens), gRPC/H2 need h2. Other transports keep
+/// the link's list, filtered to tokens TLS stacks actually negotiate.
+fn sanitized_alpn(f: &ManualProtocolFields) -> Option<Vec<String>> {
+    match f.transport {
+        Some(TransportKind::Ws) => Some(vec!["http/1.1".to_string()]),
+        Some(TransportKind::Grpc) | Some(TransportKind::H2) => Some(vec!["h2".to_string()]),
+        _ => {
+            let raw = non_empty(&f.alpn)?;
+            let mut out: Vec<String> = Vec::new();
+            for token in raw.split(',') {
+                let token = token.trim().to_ascii_lowercase();
+                if ["h2", "http/1.1", "h3"].contains(&token.as_str()) && !out.contains(&token) {
+                    out.push(token);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+    }
+}
+
+/// Shape check for VLESS Encryption (mlkem768x25519plus.<mode>.<rtt>.<key>…),
+/// matching what the extended core's parser accepts: mode native/xorpub/
+/// random, rtt 0rtt/1rtt, each key base64url of 32 (X25519) or 1184
+/// (ML-KEM-768) bytes. Garbage must skip the node here — handed to
+/// sing-box it is a fatal config error that takes every node down.
+fn valid_vless_encryption(enc: &str) -> bool {
+    let mut parts = enc.trim().split('.');
+    if parts.next() != Some("mlkem768x25519plus") {
+        return false;
+    }
+    if !matches!(parts.next(), Some("native" | "xorpub" | "random")) {
+        return false;
+    }
+    if !matches!(parts.next(), Some("0rtt" | "1rtt")) {
+        return false;
+    }
+    let keys: Vec<&str> = parts.collect();
+    !keys.is_empty()
+        && keys
+            .iter()
+            .all(|k| decode_b64_flexible(k).is_some_and(|b| b.len() == 32 || b.len() == 1184))
+}
 
 /// Transport/TLS/flow combinations the outbound builders below would either
 /// emit in a form sing-box rejects at startup, or silently drop (downgrading
@@ -202,30 +269,37 @@ fn validate_transport_tls(node: &ProxyNode, f: &ManualProtocolFields) -> Result<
         return Ok(());
     }
     let transport = f.transport;
-    // Trojan always emits TLS; VLESS/VMess only when configured.
-    let tls_emitted = node.protocol == ProtocolType::Trojan
-        || matches!(f.tls, Some(TlsKind::Tls) | Some(TlsKind::Reality));
+    // Trojan implies TLS unless the link said security=none; VLESS/VMess
+    // only when configured. Reality always emits.
+    let tls_emitted = match node.protocol {
+        ProtocolType::Trojan => f.tls != Some(TlsKind::None),
+        _ => matches!(f.tls, Some(TlsKind::Tls) | Some(TlsKind::Reality)),
+    };
     if transport == Some(TransportKind::Udp) {
         return Err("UDP transport is not supported by this config builder".to_string());
     }
     if transport == Some(TransportKind::Xhttp) {
         if let Some(mode) = non_empty(&f.xhttp_mode) {
-            if !["auto", "packet-up", "stream-up", "stream-one", "stat"].contains(&mode) {
+            // "stat" is an Xray-only mode the extended core rejects at
+            // startup; it is dropped (auto) in transport_block. Anything
+            // else unknown skips the node instead of killing the config.
+            let mode = mode.to_ascii_lowercase();
+            if !["auto", "packet-up", "stream-up", "stream-one", "stat"].contains(&mode.as_str()) {
                 return Err(format!("invalid xhttp mode {mode:?}"));
             }
         }
     }
-    if tls_emitted {
-        if let Some(fp) = non_empty(&f.fingerprint) {
-            if !UTLS_FINGERPRINTS.contains(&fp) {
-                return Err(format!("invalid uTLS fingerprint {fp:?}"));
-            }
-        }
+    if tls_emitted && non_empty(&f.fingerprint).is_some() && valid_fingerprint(f).is_none() {
+        log_warn(format!(
+            "sing-box: node {} has unknown uTLS fingerprint {:?}; dropping it (plain TLS)",
+            truncated(&node.name),
+            truncated(f.fingerprint.as_deref().unwrap_or_default())
+        ));
     }
     if tls_emitted {
-        if let Some(sni) = non_empty(&f.sni) {
+        if let Some(sni) = normalized_sni(f) {
             if sni.contains('*')
-                || !(sni.parse::<std::net::IpAddr>().is_ok() || valid_domain_name(sni))
+                || !(sni.parse::<std::net::IpAddr>().is_ok() || valid_domain_name(&sni))
             {
                 return Err(format!("invalid TLS server name {sni:?}"));
             }
@@ -296,6 +370,29 @@ const SS_METHODS: &[&str] = &[
     "xchacha20",
 ];
 
+/// Hysteria2 `mport` list ("443,5000-6000" / "443:8443") -> sing-box
+/// `server_ports` ranges ("443:443", "5000:6000"). None = invalid.
+fn parse_server_ports(raw: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let (lo, hi) = match part.split_once(['-', ':']) {
+            Some((lo, hi)) => (lo.trim(), hi.trim()),
+            None => (part, part),
+        };
+        let lo: u32 = lo.parse().ok()?;
+        let hi: u32 = hi.parse().ok()?;
+        if lo == 0 || hi == 0 || lo > 65535 || hi > 65535 || lo > hi {
+            return None;
+        }
+        out.push(format!("{lo}:{hi}"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Validate a node before it becomes an outbound/endpoint. `Err(reason)`
 /// means: skip this node, log the reason, keep every other node.
 fn validate_node(node: &ProxyNode) -> Result<(), String> {
@@ -311,14 +408,15 @@ fn validate_node(node: &ProxyNode) -> Result<(), String> {
             if !valid_uuid(uuid) {
                 return Err("uuid is not a valid UUID".to_string());
             }
-            // Xray's post-quantum VLESS encryption would be silently
-            // dropped here, changing the wire protocol. (A Shadowsocks
-            // cipher in this field is manual-UI leftover and ignored.)
+            // VLESS Encryption (mlkem768x25519plus…) is supported by the
+            // extended core and emitted as-is when well-formed. Garbage
+            // skips this node only. (A Shadowsocks cipher in this field
+            // is manual-UI leftover and ignored.)
             if let Some(enc) = non_empty(&f.cipher) {
-                if enc.contains("mlkem") || enc.starts_with("vlessenc") {
-                    return Err(
-                        "VLESS post-quantum encryption is not supported by sing-box".to_string()
-                    );
+                if enc != "none" && !SS_METHODS.contains(&enc) && !valid_vless_encryption(enc) {
+                    return Err(format!(
+                        "invalid VLESS encryption {enc:?} (expected mlkem768x25519plus.<mode>.<rtt>.<key>)"
+                    ));
                 }
             }
         }
@@ -344,6 +442,14 @@ fn validate_node(node: &ProxyNode) -> Result<(), String> {
             let method = non_empty(&f.cipher).ok_or_else(|| "missing cipher".to_string())?;
             if !SS_METHODS.contains(&method) {
                 return Err(format!("unsupported Shadowsocks cipher {method:?}"));
+            }
+            if let Some(plugin) = non_empty(&f.plugin) {
+                let plugin = crate::import::uri::normalize_ss_plugin(plugin);
+                if !["obfs-local", "v2ray-plugin"].contains(&plugin.as_str()) {
+                    return Err(format!(
+                        "unsupported Shadowsocks plugin {plugin:?} (sing-box knows obfs-local / v2ray-plugin)"
+                    ));
+                }
             }
             let password = f.password.as_deref().unwrap_or_default();
             if method == "none" {
@@ -373,11 +479,19 @@ fn validate_node(node: &ProxyNode) -> Result<(), String> {
                 }
             }
             if let Some(obfs) = non_empty(&f.obfs).filter(|o| *o != "none") {
-                if obfs != "salamander" {
+                let obfs = obfs.to_ascii_lowercase();
+                if !["salamander", "gecko"].contains(&obfs.as_str()) {
                     return Err(format!("unsupported Hysteria2 obfs {obfs:?}"));
                 }
                 if non_empty(&f.obfs_password).is_none() {
                     return Err("Hysteria2 obfs is missing its password".to_string());
+                }
+            }
+            if let Some(ports) = non_empty(&f.server_ports) {
+                if parse_server_ports(ports).is_none() {
+                    return Err(format!(
+                        "invalid Hysteria2 port-hopping range {ports:?} (expected e.g. 443,5000-6000)"
+                    ));
                 }
             }
             for (name, value) in [("up_mbps", f.up_mbps), ("down_mbps", f.down_mbps)] {
@@ -421,6 +535,13 @@ fn validate_node(node: &ProxyNode) -> Result<(), String> {
                 && non_empty(&f.username).is_none()
             {
                 return Err("password set without a username".to_string());
+            }
+            if let Some(sni) = normalized_sni(&f) {
+                if sni.contains('*')
+                    || !(sni.parse::<std::net::IpAddr>().is_ok() || valid_domain_name(&sni))
+                {
+                    return Err(format!("invalid TLS server name {sni:?}"));
+                }
             }
         }
     }
@@ -603,7 +724,9 @@ pub struct MultiConfig {
 /// exactly that config, TCP and UDP alike.
 ///
 /// `external` lists Xray/PattN/Aether nodes that already run as their own
-/// process on the given SOCKS port. In TUN mode they also get a `socks`
+/// process on the given SOCKS port (id, port, server host — the host is
+/// excluded from TUN capture so the external core's own dial to its
+/// server can never loop through the TUN). In TUN mode they also get a `socks`
 /// outbound here, so TUN per-app rules can route a game to them; the port
 /// exposed to the user stays the external core's own (no double chain).
 /// Outside TUN mode they are not referenced at all.
@@ -630,7 +753,7 @@ pub struct MultiConfig {
 /// Requires sing-box >= 1.12.
 pub fn config_multi(
     nodes: &[(ProxyNode, u16)],
-    external: &[(String, u16)],
+    external: &[(String, u16, String)],
     active_id: &str,
     settings: &ProxySettings,
     tun: bool,
@@ -670,7 +793,7 @@ pub fn config(
 
 fn config_multi_inner(
     nodes: &[(ProxyNode, u16)],
-    external: &[(String, u16)],
+    external: &[(String, u16, String)],
     active_id: &str,
     settings: &ProxySettings,
     tun: bool,
@@ -694,7 +817,10 @@ fn config_multi_inner(
             .filter(|s| !s.is_empty())
             .filter(|s| match parse_cidr_pattern(s) {
                 // A bare IP is not a TUN address; sing-box wants a prefix.
-                Some(cidr) if s.contains('/') && cidr == *s => true,
+                // Host bits are the interface address (172.19.0.1/30) and
+                // must be kept as written — comparing against the masked
+                // network address rejected every normal TUN address.
+                Some(_) if s.contains('/') => true,
                 _ => {
                     log_warn(format!(
                         "sing-box: ignoring invalid TUN address {:?}",
@@ -713,7 +839,33 @@ fn config_multi_inner(
             addr.push("fdfe:dcba:9876::1/126".to_string());
         }
         tun_addrs = addr.clone();
-        inbounds.push(json!({
+        // Exclude every node server IP from TUN auto-routing: the core's
+        // own outbound dial to its server (e.g. 65.109.187.80:9443) must
+        // go via the physical interface, never be captured by the TUN it
+        // feeds — that loop presents as a dial wsarecv timeout. Hostname
+        // servers cannot be excluded by address; for those the
+        // process_name direct rule + auto_detect_interface + bootstrap
+        // domain_resolver are the loop prevention.
+        let mut route_exclude: Vec<String> = Vec::new();
+        let mut exclude_host = |host: &str| {
+            if let Ok(ip) = host.trim().trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                let cidr = if ip.is_ipv4() {
+                    format!("{ip}/32")
+                } else {
+                    format!("{ip}/128")
+                };
+                if !route_exclude.contains(&cidr) {
+                    route_exclude.push(cidr);
+                }
+            }
+        };
+        for (node, _) in nodes {
+            exclude_host(&node.host);
+        }
+        for (_, _, host) in external {
+            exclude_host(host);
+        }
+        let mut tun_inbound = json!({
             "type": "tun",
             "tag": "tun-in",
             "interface_name": "px2proxy-tun",
@@ -727,7 +879,11 @@ fn config_multi_inner(
             // gVisor's endpoint-dependent NAT breaks Discord voice and
             // Overwatch match entry (server replies land on the wrong port).
             "stack": "system",
-        }));
+        });
+        if !route_exclude.is_empty() {
+            tun_inbound["route_exclude_address"] = json!(route_exclude);
+        }
+        inbounds.push(tun_inbound);
     }
 
     let mut outbounds = Vec::new();
@@ -789,7 +945,7 @@ fn config_multi_inner(
                 endpoints.push(ep);
             })
         } else {
-            outbound(node, &tag).map(|mut ob| {
+            outbound(node, &tag, settings.ipv6_protection).map(|mut ob| {
                 if tun {
                     // The proxy server's own domain is resolved by the
                     // bootstrap resolver only (see dns_config): it must
@@ -823,7 +979,7 @@ fn config_multi_inner(
 
     // External cores (Xray/PattN/Aether) as socks outbounds for TUN routing.
     if tun {
-        for (node_id, port) in external {
+        for (node_id, port, _host) in external {
             if tag_map.contains_key(node_id) {
                 continue;
             }
@@ -901,6 +1057,9 @@ fn config_multi_inner(
             "direct".to_string()
         },
         "auto_detect_interface": true,
+        // process_name rules need the process lookup; without this the
+        // per-app TUN rules silently never match on some builds.
+        "find_process": tun,
         // In TUN mode the system resolver is a loop: strict_route funnels every
         // DNS query into the TUN, so "local" resolves through the tunnel it is
         // supposed to bootstrap. The pure-IP bootstrap server has no such
@@ -912,7 +1071,7 @@ fn config_multi_inner(
     // dns_config), never via `direct`: a connected client must not leak
     // the names it meant to resolve through the tunnel.
     let mut root = json!({
-        "log": {"disabled": false, "level": "info", "timestamp": true},
+        "log": {"disabled": false, "level": "warn", "timestamp": true},
         "dns": dns_config(settings, store, catalog, active_tag.as_deref(), &tag_map, &domain_groups, tun, split),
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -1274,13 +1433,7 @@ fn tun_rules(
 ) -> TunRules {
     // Domain rules are emitted in both modes (see below); `split` only
     // gates the global hardcoded-DoH rule at the end.
-    let mut rules: Vec<Value> = vec![
-        // Explicit domain/protocol sniffers (all sniffers are on by
-        // default; naming them makes the requirement testable and stops
-        // unrelated sniffing): dns for the hijack + blocked-domain match,
-        // tls/http/quic for SNI/Host domain rules and DoH-domain rules.
-        json!({"action": "sniff", "sniffer": ["dns", "tls", "http", "quic"]}),
-    ];
+    let mut rules: Vec<Value> = Vec::new();
 
     // Per-node SOCKS inbound rules were emitted before these TUN rules (see
     // config_multi_inner), so they win over the self-process rule below:
@@ -1294,6 +1447,7 @@ fn tun_rules(
     // is bootstrapping (or rejected by a stray block pattern).
     let mut self_names = [
         "sing-box-extended.exe",
+        // (stock name kept for a manually installed core)
         "sing-box.exe",
         "xray.exe",
         "xray-pattn.exe",
@@ -1309,7 +1463,18 @@ fn tun_rules(
             self_names.push(name);
         }
     }
+    // Core/own-process direct FIRST, before sniffing: a core dialing its
+    // node server must never be sniffed, hijacked or routed into the
+    // tunnel it feeds (the dial-timeout loop). find_process (route
+    // level) makes process_name match at all.
     rules.push(json!({"process_name": self_names, "outbound": "direct"}));
+    // Explicit domain/protocol sniffers (all sniffers are on by
+    // default; naming them makes the requirement testable and stops
+    // unrelated sniffing): dns for the hijack + blocked-domain match,
+    // tls/http/quic for SNI/Host domain rules and DoH-domain rules.
+    rules.push(
+        json!({"action": "sniff", "sniffer": ["dns", "tls", "http", "quic"], "timeout": "100ms"}),
+    );
 
     // Strongest first using the shared ranking
     // (`AppRuleState::shared_exe_rank`): block > TCP-via-config proxy >
@@ -1960,6 +2125,9 @@ fn dns_config(
                 "tag": "bootstrap",
                 "server": bare_host,
                 "path": bare_path,
+                // Explicit: bootstrap resolution (node server hostnames)
+                // must never detour through the tunnel it bootstraps.
+                "detour": "direct",
             });
             if let Some(port) = bare_port {
                 bootstrap["server_port"] = json!(port);
@@ -2228,7 +2396,7 @@ fn wireguard_endpoint(node: &ProxyNode, tag: &str) -> Result<Value> {
     }))
 }
 
-fn outbound(node: &ProxyNode, tag: &str) -> Result<Value> {
+fn outbound(node: &ProxyNode, tag: &str, ipv6_protection: bool) -> Result<Value> {
     let f = node.manual_fields.clone().unwrap_or_default();
     let server = normalized_host(&node.host).map_err(anyhow::Error::msg)?;
     let server = server.as_str();
@@ -2245,7 +2413,18 @@ fn outbound(node: &ProxyNode, tag: &str) -> Result<Value> {
         ProtocolType::Socks5 => socks_outbound(&f, server, port, tag, false),
         ProtocolType::Http => socks_outbound(&f, server, port, tag, true),
     };
-    Ok(base?)
+    let mut base = base?;
+    // Bounded dial: a filtered/dead server (the 9443 wsarecv timeout
+    // shape) must surface as an error in seconds, not hang the gate.
+    // ipv4_only: with IPv6 protection on, a server hostname resolving
+    // to AAAA first must not waste the dial on a v6 timeout.
+    base["connect_timeout"] = json!("10s");
+    base["domain_strategy"] = json!(if ipv6_protection {
+        "ipv4_only"
+    } else {
+        "prefer_ipv4"
+    });
+    Ok(base)
 }
 
 /// Certificate pins arrive as hex (pinSHA256=/pcs=) or base64; sing-box
@@ -2270,37 +2449,45 @@ fn pin_to_b64(pin: &str) -> Option<String> {
 fn std_b64_key(raw: &str) -> String {
     use base64::Engine;
     match decode_b64_flexible(raw) {
-        Some(bytes) if bytes.len() == 32 => {
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        }
+        Some(bytes) if bytes.len() == 32 => base64::engine::general_purpose::STANDARD.encode(bytes),
         _ => raw.to_string(),
     }
 }
 
-fn tls_block(f: &ManualProtocolFields) -> Value {
-    // Split the ClientHello so SNI filters cannot read it in one piece.
-    // Reality handshakes are uTLS-shaped already; fragmenting them is not
-    // part of the Reality protocol and can break strict servers.
+fn tls_block(f: &ManualProtocolFields, server: &str) -> Value {
+    // record_fragment only: full TLS `fragment` costs ~500ms per
+    // connection (measured) and breaks some CDNs; record-level splitting
+    // keeps the SNI-obscuring benefit without the delay. Reality
+    // handshakes are uTLS-shaped already; fragmenting them is not part
+    // of the Reality protocol and can break strict servers.
     let mut tls = if f.tls == Some(TlsKind::Reality) {
         json!({"enabled": true})
     } else {
-        json!({"enabled": true, "fragment": true, "record_fragment": true})
+        json!({"enabled": true, "record_fragment": true})
     };
-    if let Some(alpn) = non_empty(&f.alpn) {
-        tls["alpn"] = json!(alpn.split(',').map(|a| a.trim()).collect::<Vec<_>>());
+    if let Some(alpn) = sanitized_alpn(f) {
+        tls["alpn"] = json!(alpn);
     }
     if let Some(pin) = non_empty(&f.pin_sha256) {
         if let Some(b64) = pin_to_b64(pin) {
             tls["certificate_public_key_sha256"] = json!([b64]);
         }
     }
-    if let Some(sni) = non_empty(&f.sni) {
-        tls["server_name"] = json!(sni);
+    match normalized_sni(f) {
+        Some(sni) => tls["server_name"] = json!(sni),
+        // No SNI in the link: default to the server hostname so cert
+        // verification has a name. For an IP server there is no name to
+        // invent — sing-box/Go then verifies against the IP SAN, and a
+        // panel cert for a domain needs sni= in the link (or insecure).
+        None if server.parse::<std::net::IpAddr>().is_err() => {
+            tls["server_name"] = json!(server.trim_end_matches('.'));
+        }
+        None => {}
     }
-    if f.allow_insecure.unwrap_or(false) {
+    if f.allow_insecure.unwrap_or(false) && f.tls != Some(TlsKind::Reality) {
         tls["insecure"] = json!(true);
     }
-    if let Some(fp) = non_empty(&f.fingerprint) {
+    if let Some(fp) = valid_fingerprint(f) {
         tls["utls"] = json!({"enabled": true, "fingerprint": fp});
     }
     if f.tls == Some(TlsKind::Reality) {
@@ -2310,8 +2497,9 @@ fn tls_block(f: &ManualProtocolFields) -> Value {
                 reality["short_id"] = json!(sid);
             }
             tls["reality"] = reality;
-            // sing-box refuses to start a reality client without uTLS.
-            if f.fingerprint.as_deref().unwrap_or("").is_empty() {
+            // sing-box refuses to start a reality client without uTLS;
+            // an absent OR invalid fingerprint defaults to chrome.
+            if valid_fingerprint(f).is_none() {
                 tls["utls"] = json!({"enabled": true, "fingerprint": "chrome"});
             }
         }
@@ -2319,26 +2507,77 @@ fn tls_block(f: &ManualProtocolFields) -> Value {
     tls
 }
 
+/// WebSocket path with Xray's `?ed=<bytes>` early-data marker split out:
+/// sing-box wants max_early_data + early_data_header_name and a clean
+/// path; leaving `?ed=` in the path makes the server 404 the upgrade.
+fn ws_path_early_data(raw: &str) -> (String, Option<u32>) {
+    let Some((path, query)) = raw.split_once('?') else {
+        return (raw.to_string(), None);
+    };
+    let mut early = None;
+    let mut kept: Vec<&str> = Vec::new();
+    for part in query.split('&') {
+        match part.split_once('=') {
+            Some(("ed", value)) => {
+                early = value.trim().parse::<u32>().ok().filter(|v| *v > 0);
+            }
+            _ => kept.push(part),
+        }
+    }
+    let path = if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    };
+    (path, early)
+}
+
 fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
     match f.transport {
         Some(crate::models::TransportKind::Ws) => {
             let mut t = json!({"type": "ws"});
             if let Some(path) = non_empty(&f.obfs_password) {
+                let (path, early) = ws_path_early_data(path);
                 t["path"] = json!(path);
+                if let Some(early) = early {
+                    t["max_early_data"] = json!(early);
+                    t["early_data_header_name"] = json!("Sec-WebSocket-Protocol");
+                }
             }
             if let Some(host) = non_empty(&f.obfs) {
-                t["headers"] = json!({"Host": host});
+                t["headers"] = json!({"Host": host.trim_end_matches('.')});
             }
             Some(t)
         }
         Some(crate::models::TransportKind::Grpc) => {
             let mut t = json!({"type": "grpc"});
             if let Some(svc) = non_empty(&f.obfs_password) {
-                t["service_name"] = json!(svc);
+                // Panels write serviceName with a leading slash; the
+                // gRPC service name itself has none.
+                t["service_name"] = json!(svc.trim_start_matches('/'));
             }
             Some(t)
         }
-        Some(crate::models::TransportKind::H2) => Some(json!({"type": "http"})),
+        Some(crate::models::TransportKind::H2) => {
+            // sing-box "http" transport: host is a list, path is the
+            // request path. Emitting a bare {"type":"http"} dialed the
+            // server with no authority/path and silently failed.
+            let mut t = json!({"type": "http"});
+            if let Some(host) = non_empty(&f.obfs) {
+                let hosts: Vec<String> = host
+                    .split(',')
+                    .map(|h| h.trim().trim_end_matches('.').to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                if !hosts.is_empty() {
+                    t["host"] = json!(hosts);
+                }
+            }
+            if let Some(path) = non_empty(&f.obfs_password) {
+                t["path"] = json!(path);
+            }
+            Some(t)
+        }
         Some(crate::models::TransportKind::Xhttp) => {
             // XHTTP needs sing-box-extended, which rejects an unset padding
             // range. 100-1000 is Xray's default.
@@ -2347,10 +2586,15 @@ fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
                 t["path"] = json!(path);
             }
             if let Some(host) = non_empty(&f.obfs) {
-                t["host"] = json!(host);
+                t["host"] = json!(host.trim_end_matches('.'));
             }
-            if let Some(mode) = f.xhttp_mode.as_deref().filter(|m| !m.is_empty()) {
-                t["mode"] = json!(mode);
+            if let Some(mode) = non_empty(&f.xhttp_mode) {
+                let mode = mode.to_ascii_lowercase();
+                // "stat" is Xray-only and fatal on the extended core;
+                // dropping it falls back to auto negotiation.
+                if mode != "stat" {
+                    t["mode"] = json!(mode);
+                }
             }
             Some(t)
         }
@@ -2384,14 +2628,16 @@ fn vless_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) 
             }
         }
     }
-    // VLESS Encryption (mlkem768x25519plus...) from encryption=.
-    if let Some(enc) = non_empty(&f.cipher).filter(|e| *e != "none") {
+    // VLESS Encryption (mlkem768x25519plus...) from encryption= — only
+    // when well-formed (validate_node already skipped garbage nodes;
+    // this keeps a manual-UI cipher leftover out of the config).
+    if let Some(enc) = non_empty(&f.cipher).filter(|e| valid_vless_encryption(e)) {
         o["encryption"] = json!(enc);
     }
     add_packet_encoding(&mut o, f);
     match f.tls {
         Some(crate::models::TlsKind::Tls) | Some(crate::models::TlsKind::Reality) => {
-            o["tls"] = tls_block(f);
+            o["tls"] = tls_block(f, server);
         }
         _ => {
             o["tls"] = json!({"enabled": false});
@@ -2407,24 +2653,22 @@ fn vmess_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) 
     let uuid = f.uuid.clone().context_missing("uuid")?;
     let mut o = json!({
         "type": "vmess", "tag": tag, "server": server, "server_port": port, "uuid": uuid,
-        // A Shadowsocks cipher here is manual-UI leftover; fall back to
-        // auto instead of emitting a security sing-box rejects.
-        "security": match non_empty(&f.cipher) {
-            Some(security)
-                if ["auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"]
-                    .contains(&security) =>
-            {
-                security
-            }
-            _ => "auto",
+        // VMess AEAD only. auto/none/zero are legacy spellings panels
+        // emit; sing-box accepts them in `check` but then fails to
+        // connect silently. aes-128-gcm is what AEAD servers negotiate.
+        "security": match non_empty(&f.cipher)
+            .map(|c| c.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("chacha20-poly1305") => "chacha20-poly1305",
+            _ => "aes-128-gcm",
         },
+        // alter_id > 0 is the pre-AEAD scheme; never emit it.
+        "alter_id": 0,
     });
-    if let Some(aid) = f.alter_id {
-        o["alter_id"] = json!(aid);
-    }
     match f.tls {
         Some(TlsKind::Tls) | Some(TlsKind::Reality) => {
-            o["tls"] = tls_block(f);
+            o["tls"] = tls_block(f, server);
         }
         _ => {
             o["tls"] = json!({"enabled": false});
@@ -2439,9 +2683,16 @@ fn vmess_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) 
 
 fn trojan_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> Result<Value> {
     let password = f.password.clone().context_missing("password")?;
+    // Trojan implies TLS, but security=none / security=reality links are
+    // real: respect f.tls instead of always wrapping in TLS.
+    let tls = if f.tls == Some(TlsKind::None) {
+        json!({"enabled": false})
+    } else {
+        tls_block(f, server)
+    };
     let mut o = json!({
         "type": "trojan", "tag": tag, "server": server, "server_port": port, "password": password,
-        "tls": tls_block(f),
+        "tls": tls,
     });
     if let Some(t) = transport_block(f) {
         o["transport"] = t;
@@ -2453,6 +2704,7 @@ fn trojan_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str)
 
 fn ss_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> Result<Value> {
     let method = non_empty(&f.cipher).context_missing("cipher")?;
+    let method = method.to_ascii_lowercase();
     let mut o = json!({
         "type": "shadowsocks", "tag": tag, "server": server, "server_port": port,
         "method": method,
@@ -2465,6 +2717,12 @@ fn ss_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> 
         } else {
             password
         });
+    }
+    if let Some(plugin) = non_empty(&f.plugin) {
+        o["plugin"] = json!(crate::import::uri::normalize_ss_plugin(plugin));
+        if let Some(opts) = non_empty(&f.plugin_opts) {
+            o["plugin_opts"] = json!(opts);
+        }
     }
     Ok(o)
 }
@@ -2479,16 +2737,36 @@ fn hysteria2_outbound(
         "type": "hysteria2", "tag": tag, "server": server, "server_port": port,
         "tls": {"enabled": true},
     });
+    // Port hopping (mport): server_ports ranges replace the single port
+    // as the dial target set; hop_interval is a duration string.
+    if let Some(ports) = non_empty(&f.server_ports).and_then(parse_server_ports) {
+        o["server_ports"] = json!(ports);
+        if let Some(hop) = non_empty(&f.hop_interval) {
+            let hop = hop.trim();
+            o["hop_interval"] = json!(if hop.chars().all(|c| c.is_ascii_digit()) {
+                format!("{hop}s")
+            } else {
+                hop.to_string()
+            });
+        }
+    }
     if let Some(pw) = &f.password {
         if !pw.is_empty() {
             o["password"] = json!(pw);
         }
     }
-    if let Some(sni) = non_empty(&f.sni) {
-        o["tls"]["server_name"] = json!(sni);
+    match normalized_sni(f) {
+        Some(sni) => o["tls"]["server_name"] = json!(sni),
+        None if server.parse::<std::net::IpAddr>().is_err() => {
+            o["tls"]["server_name"] = json!(server.trim_end_matches('.'));
+        }
+        None => {}
     }
     if f.allow_insecure.unwrap_or(false) {
         o["tls"]["insecure"] = json!(true);
+    }
+    if let Some(alpn) = sanitized_alpn(f) {
+        o["tls"]["alpn"] = json!(alpn);
     }
     if let Some(pin) = non_empty(&f.pin_sha256) {
         if let Some(b64) = pin_to_b64(pin) {
@@ -2496,10 +2774,10 @@ fn hysteria2_outbound(
         }
     }
     if let Some(obfs) = non_empty(&f.obfs).filter(|o| *o != "none") {
-        {
-            o["obfs"] =
-                json!({"type": obfs, "password": f.obfs_password.clone().unwrap_or_default()});
-        }
+        o["obfs"] = json!({
+            "type": obfs.to_ascii_lowercase(),
+            "password": f.obfs_password.clone().unwrap_or_default()
+        });
     }
     if let Some(up) = f.up_mbps {
         o["up_mbps"] = json!(up);
@@ -2531,6 +2809,22 @@ fn socks_outbound(
     }
     if let Some(p) = f.password.as_deref().filter(|p| !p.is_empty()) {
         o["password"] = json!(p);
+    }
+    // https:// proxy links: HTTP CONNECT over TLS.
+    if http && f.tls == Some(TlsKind::Tls) {
+        let mut tls = json!({"enabled": true, "record_fragment": true});
+        match normalized_sni(f) {
+            Some(sni) => tls["server_name"] = json!(sni),
+            None if server.parse::<std::net::IpAddr>().is_err() => {
+                tls["server_name"] = json!(server.trim_end_matches('.'));
+            }
+            None => {}
+        }
+        if f.allow_insecure.unwrap_or(false) {
+            tls["insecure"] = json!(true);
+        }
+        tls["alpn"] = json!(sanitized_alpn(f).unwrap_or_else(|| vec!["http/1.1".into()]));
+        o["tls"] = tls;
     }
     Ok(o)
 }
@@ -2753,7 +3047,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_outbounds_are_fragmented() {
+    fn tls_outbounds_use_record_fragment_only() {
         for uri in [
             "vless://11111111-2222-3333-4444-555555555555@a.com:443?security=tls#X",
             "trojan://pass@a.com:443#X",
@@ -2768,8 +3062,13 @@ mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(cfg["outbounds"][0]["tls"]["fragment"], true, "{uri}");
+            // Full fragment cost ~500ms/conn; record_fragment stays.
+            assert!(
+                cfg["outbounds"][0]["tls"].get("fragment").is_none(),
+                "{uri}"
+            );
             assert_eq!(cfg["outbounds"][0]["tls"]["record_fragment"], true, "{uri}");
+            assert_eq!(cfg["log"]["level"], "warn", "{uri}");
         }
     }
 
@@ -2798,7 +3097,7 @@ mod tests {
             .unwrap()
             .parse::<std::net::IpAddr>()
             .is_ok());
-        assert!(bootstrap.get("detour").is_none());
+        assert_eq!(bootstrap["detour"], "direct"); // never via the tunnel it bootstraps
         assert_eq!(dns["servers"][1]["domain_resolver"], "bootstrap");
         assert_eq!(cfg["route"]["default_domain_resolver"], "bootstrap");
         // Split mode default: DNS final must not be the looping "local" server.
@@ -2865,7 +3164,7 @@ mod tests {
 
         let multi = config_multi(
             &[(a, 2280), (b, 2282), (broken, 2284)],
-            &[("node-xray".to_string(), 2286)],
+            &[("node-xray".to_string(), 2286, "9.9.9.9".to_string())],
             "node-de",
             &ProxySettings::default(),
             true,
@@ -3757,7 +4056,10 @@ mod tests {
         let dns = &cfg["dns"];
         assert_eq!(dns["strategy"], "ipv4_only");
         assert_eq!(dns["reverse_mapping"], true);
-        assert!(dns.get("independent_cache").is_none(), "deprecated in sing-box 1.14");
+        assert!(
+            dns.get("independent_cache").is_none(),
+            "deprecated in sing-box 1.14"
+        );
         let dns_rules = dns["rules"].as_array().unwrap();
         let blocked_dns = dns_rules
             .iter()
@@ -3941,5 +4243,231 @@ mod tests {
         assert!(crate::logs::snapshot().iter().any(|entry| {
             entry.message.contains("hardcoded DoH/DoT") && entry.message.contains("DownGame.exe")
         }));
+    }
+    fn cfg_of(uri: &str) -> Value {
+        let node = parse_uri(uri).unwrap().unwrap();
+        config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            false,
+            &Store::default(),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn vmess_security_and_alter_id_normalise() {
+        for scy in ["auto", "none", "zero"] {
+            let mut node = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443#X")
+                .unwrap()
+                .unwrap();
+            node.protocol = ProtocolType::Vmess;
+            let f = node.manual_fields.as_mut().unwrap();
+            f.cipher = Some(scy.into());
+            f.alter_id = Some(2);
+            let cfg = config(
+                &node,
+                &ProxySettings::default(),
+                2080,
+                false,
+                &Store::default(),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(cfg["outbounds"][0]["security"], "aes-128-gcm", "{scy}");
+            assert_eq!(cfg["outbounds"][0]["alter_id"], 0, "{scy}");
+        }
+    }
+
+    #[test]
+    fn alpn_sanitised_per_transport_and_ws_early_data() {
+        let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.com&sni=example.com&alpn=h2,http/1.1#X");
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["tls"]["alpn"], json!(["http/1.1"]));
+        assert_eq!(ob["transport"]["path"], "/ws");
+        assert_eq!(ob["transport"]["max_early_data"], 2048);
+        assert_eq!(
+            ob["transport"]["early_data_header_name"],
+            "Sec-WebSocket-Protocol"
+        );
+        let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=grpc&serviceName=svc&sni=example.com&alpn=http/1.1#X");
+        assert_eq!(cfg["outbounds"][0]["tls"]["alpn"], json!(["h2"]));
+        let cfg = cfg_of("trojan://pass@1.2.3.4:443?security=tls&type=http&host=cdn.example.com&path=%2Fh2&sni=example.com#X");
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["tls"]["alpn"], json!(["h2"]));
+        assert_eq!(ob["transport"]["type"], "http");
+        assert_eq!(ob["transport"]["host"], json!(["cdn.example.com"]));
+        assert_eq!(ob["transport"]["path"], "/h2");
+    }
+
+    #[test]
+    fn vless_encryption_valid_emitted_garbage_skips_node() {
+        // 32-byte key component, base64url.
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        let cfg = cfg_of(&format!(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.com&encryption=mlkem768x25519plus.native.0rtt.{key}#X"
+        ));
+        assert!(cfg["outbounds"][0]["encryption"]
+            .as_str()
+            .unwrap()
+            .starts_with("mlkem768x25519plus.native.0rtt."));
+        // Garbage encryption: node skipped, config still generated for others.
+        let bad = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?encryption=garbage!!#B",
+        )
+        .unwrap()
+        .unwrap();
+        let good = parse_uri("trojan://pass@5.6.7.8:443#G").unwrap().unwrap();
+        let multi = config_multi(
+            &[(bad.clone(), 2280), (good.clone(), 2282)],
+            &[],
+            &good.id,
+            &ProxySettings::default(),
+            false,
+            &Store::default(),
+            &[],
+        );
+        assert_eq!(multi.included, vec![good.id.clone()]);
+        assert_eq!(multi.skipped.len(), 1);
+        assert_eq!(multi.skipped[0].0, bad.id);
+    }
+
+    #[test]
+    fn xhttp_stat_dropped_unknown_mode_skips_and_bad_fp_dropped() {
+        let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&path=%2Fx&mode=stat&sni=example.com&fp=chrome120#X");
+        let ob = &cfg["outbounds"][0];
+        assert!(ob["transport"].get("mode").is_none());
+        assert!(
+            ob["tls"].get("utls").is_none(),
+            "invalid fp dropped, node kept"
+        );
+        let bad = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&mode=bogus#X")
+            .unwrap()
+            .unwrap();
+        assert!(validate_node(&bad).is_err());
+        // Extended fingerprint list + case/dot normalisation.
+        let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.com.&fp=Chrome_PQ_PSK#X");
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["tls"]["utls"]["fingerprint"], "chrome_pq_psk");
+        assert_eq!(ob["tls"]["server_name"], "example.com");
+    }
+
+    #[test]
+    fn trojan_none_and_ss_plugin_hy2_mport_https_tls() {
+        let cfg = cfg_of("trojan://pass@1.2.3.4:80?security=none#X");
+        assert_eq!(cfg["outbounds"][0]["tls"]["enabled"], false);
+        let cfg = cfg_of(
+            "ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388/?plugin=simple-obfs%3Bobfs%3Dhttp#X",
+        );
+        assert_eq!(cfg["outbounds"][0]["plugin"], "obfs-local");
+        assert_eq!(cfg["outbounds"][0]["plugin_opts"], "obfs=http");
+        let cfg = cfg_of("hysteria2://pass@1.2.3.4:443?sni=example.com&mport=443,5000-6000&obfs=gecko&obfs-password=gp#X");
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["server_ports"], json!(["443:443", "5000:6000"]));
+        assert_eq!(ob["obfs"]["type"], "gecko");
+        let cfg = cfg_of("https://user:pass@1.2.3.4:8443?sni=proxy.example.com#X");
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["type"], "http");
+        assert_eq!(ob["tls"]["enabled"], true);
+        assert_eq!(ob["tls"]["server_name"], "proxy.example.com");
+    }
+
+    #[test]
+    fn tun_host_cidr_sniff_timeout_find_process() {
+        let node = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443#X")
+            .unwrap()
+            .unwrap();
+        let mut settings = ProxySettings::default();
+        settings.tun_address = "10.9.0.5/24".into();
+        let multi = config_multi(
+            &[(node.clone(), 2280)],
+            &[],
+            &node.id,
+            &settings,
+            true,
+            &Store::default(),
+            &[],
+        );
+        let tun = multi.value["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun["address"][0], "10.9.0.5/24");
+        assert_eq!(multi.value["route"]["find_process"], true);
+        let sniff = multi.value["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["action"] == "sniff")
+            .unwrap();
+        assert_eq!(sniff["timeout"], "100ms");
+    }
+    #[test]
+    fn tun_excludes_node_server_ips_and_core_direct_first() {
+        // The 65.109.187.80:9443 dial-timeout shape: the core's own
+        // outbound to its server must bypass TUN capture.
+        let node = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@65.109.187.80:9443?security=tls&type=ws&path=%2Fws&host=cdn.example.com#X",
+        )
+        .unwrap()
+        .unwrap();
+        let multi = config_multi(
+            &[(node.clone(), 2280)],
+            &[("ext1".to_string(), 2282, "5.6.7.8".to_string())],
+            &node.id,
+            &ProxySettings::default(),
+            true,
+            &Store::default(),
+            &[],
+        );
+        let tun = multi.value["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(
+            tun["route_exclude_address"],
+            json!(["65.109.187.80/32", "5.6.7.8/32"])
+        );
+        // Core process direct is the first TUN rule (after the mixed
+        // inbound pin), before sniff/hijack.
+        let rules = multi.value["route"]["rules"].as_array().unwrap();
+        let self_pos = rules
+            .iter()
+            .position(|r| {
+                r["process_name"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|n| n == "sing-box-extended.exe"))
+            })
+            .unwrap();
+        let sniff_pos = rules.iter().position(|r| r["action"] == "sniff").unwrap();
+        assert!(self_pos < sniff_pos, "core direct must precede sniff");
+        assert_eq!(rules[self_pos]["outbound"], "direct");
+        // TLS: no SNI in link + IP server = no invented server_name;
+        // bounded dial on the outbound.
+        let ob = multi.value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["type"] == "vless")
+            .unwrap();
+        assert!(ob["tls"].get("server_name").is_none());
+        assert_eq!(ob["tls"]["alpn"], json!(["http/1.1"]));
+        assert!(ob["tls"].get("fragment").is_none());
+        assert_eq!(ob["connect_timeout"], "10s");
+        assert_eq!(ob["domain_strategy"], "ipv4_only");
+        // Hostname server defaults server_name to the hostname.
+        let cfg = cfg_of(
+            "vless://11111111-2222-3333-4444-555555555555@node.example.com:9443?security=tls#X",
+        );
+        assert_eq!(
+            cfg["outbounds"][0]["tls"]["server_name"],
+            "node.example.com"
+        );
     }
 }

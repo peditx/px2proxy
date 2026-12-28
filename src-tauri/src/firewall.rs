@@ -126,9 +126,10 @@ pub fn rule_specs(programs: &[String]) -> Vec<RuleSpec> {
 /// machine or the tunnel offline).
 const NEVER_BLOCK: &[&str] = &[
     "px2proxy.exe",
+    "sing-box-extended.exe",
     "sing-box.exe",
     "xray.exe",
-    "pattn.exe",
+    "xray-pattn.exe",
     "aether.exe",
     "svchost.exe",
     "explorer.exe",

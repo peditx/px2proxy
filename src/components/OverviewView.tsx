@@ -13,8 +13,9 @@ import {
   Star,
   Zap,
 } from 'lucide-react';
-import type {
-  AppRuleState,
+import {
+  effectiveCore,
+  type AppRuleState,
   ProxyNode,
   ProxySettings,
   RoutingMode,
@@ -192,13 +193,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     [services],
   );
 
-  const favoriteApps = useMemo(
-    () =>
-      favorites
-        .map((id) => services.find((s) => s.id === id))
-        .filter((s): s is ServiceApp => Boolean(s)),
-    [favorites, services],
-  );
+  const favoriteApps = useMemo(() => {
+    const seen = new Set<string>();
+    return favorites
+      .filter((id) => id && !seen.has(id) && seen.add(id))
+      .map((id) => services.find((s) => s.id === id))
+      .filter((s): s is ServiceApp => Boolean(s));
+  }, [favorites, services]);
 
   const latest = throughputHistory[throughputHistory.length - 1] ?? { down: 0, up: 0 };
 
@@ -446,10 +447,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#8B97AA]">
                   <span className="whitespace-nowrap text-[#CBD5E1]">
-                    {activeNode.core === 'aether' ? 'WARP' : activeNode.protocol}
+                    {effectiveCore(activeNode) === 'aether' ? 'WARP' : activeNode.protocol}
                   </span>
                   <span aria-hidden="true">/</span>
-                  <span className="whitespace-nowrap">{activeNode.core}</span>
+                  <span className="whitespace-nowrap">{effectiveCore(activeNode)}</span>
                   <span aria-hidden="true">/</span>
                   <span className="whitespace-nowrap">{settings.tunMode}</span>
                   <span aria-hidden="true">/</span>
@@ -613,7 +614,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               <Star className="h-3 w-3 fill-[#FACC15] text-[#FACC15]" />
               <span>{t.home.favorites}</span>
             </div>
-            <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
+            <div className="grid max-h-56 grid-cols-4 gap-2 overflow-y-auto pe-1 sm:grid-cols-8">
               {favoriteApps.map((app) => {
                 const active = appRules[app.id]?.action === 'proxy';
                 return (

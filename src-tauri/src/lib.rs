@@ -121,6 +121,7 @@ pub fn run() {
             commands::detect_apps,
             commands::scan_folder,
             commands::toggle_favorite,
+            commands::add_favorites,
             commands::add_rule,
             commands::delete_rule,
             commands::update_settings,

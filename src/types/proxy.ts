@@ -101,6 +101,15 @@ export interface ManualProtocolFields {
   mtu?: number;
   allowInsecure?: boolean;
   udpAssociate?: boolean;
+  alpn?: string;
+  spiderX?: string;
+  pinSha256?: string;
+  /** Shadowsocks SIP003 plugin (obfs-local / v2ray-plugin) + options. */
+  plugin?: string;
+  pluginOpts?: string;
+  /** Hysteria2 port-hopping ranges (mport=443,5000-6000). */
+  serverPorts?: string;
+  hopInterval?: string;
 }
 
 /** Aether tunnel knobs — each maps 1:1 to a verified Aether CLI flag.
@@ -132,6 +141,12 @@ export interface AetherOptions {
   tor?: boolean;
   /** Carry Psiphon inside the tunnel */
   psiphon?: boolean;
+  /** Psiphon exit country (ISO code) */
+  psiphonRegion?: string;
+  /** Psiphon mode: auto | cdn | direct */
+  psiphonMode?: 'auto' | 'cdn' | 'direct';
+  /** Tor: use bridges immediately */
+  torBridges?: boolean;
   /** Fragment the TLS ClientHello (helps against SNI-based resets) */
   fragment?: boolean;
   /** Dial via an existing local proxy (socks5://host:port) — for networks
@@ -162,6 +177,23 @@ export interface ProxyNode {
   manualFields?: ManualProtocolFields;
   isCustom?: boolean;
   aether?: AetherOptions;
+}
+
+/** The core a node will actually run on — mirrors backend
+ *  `config::engine_for_node`: Aether wins, Reality (non-PattN) is forced
+ *  to Xray because sing-box-extended Reality is broken, and no-TLS
+ *  VLESS/Trojan on stock Xray reroutes to sing-box. */
+export function effectiveCore(node: ProxyNode): CoreEngine {
+  if (node.core === 'aether') return 'aether';
+  const f = node.manualFields;
+  if (f?.tls === 'reality' && node.core !== 'pattn') return 'xray';
+  if (node.core !== 'xray') return node.core;
+  const noTls = f?.tls !== 'tls' && f?.tls !== 'reality';
+  const encrypted = Boolean(f?.cipher && f.cipher !== 'none');
+  if (noTls && !encrypted && (node.protocol === 'VLESS' || node.protocol === 'Trojan')) {
+    return 'sing-box';
+  }
+  return node.core;
 }
 
 export interface SubscriptionSource {

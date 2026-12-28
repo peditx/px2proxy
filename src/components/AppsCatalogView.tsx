@@ -263,7 +263,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
   const categoryCounts = useMemo(() => {
     const counts: Record<'all' | 'favorites' | ServiceCategory, number> = {
       all: services.length,
-      favorites: favorites.length,
+      favorites: new Set(favorites.filter((id) => services.some((s) => s.id === id))).size,
       games: 0,
       discord: 0,
       launchers: 0,

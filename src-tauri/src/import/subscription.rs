@@ -227,7 +227,6 @@ fn parse_json_config(v: &serde_json::Value) -> Option<Vec<ProxyNode>> {
     }
 }
 
-
 fn jstr<'a>(v: &'a serde_json::Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -239,7 +238,7 @@ fn jstr<'a>(v: &'a serde_json::Value, key: &str) -> Option<String> {
 /// an Xray outbound (`streamSettings`). The old importer dropped both, so
 /// a JSON subscription's Reality/WS/gRPC nodes imported as plain TCP
 /// no-TLS nodes that could never connect.
-fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolFields) {
+fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolFields) -> bool {
     // sing-box shape
     if let Some(tls) = ob.get("tls") {
         if tls.get("enabled").and_then(|e| e.as_bool()) == Some(true) {
@@ -270,7 +269,18 @@ fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolField
         match t.get("type").and_then(|x| x.as_str()) {
             Some("ws") => {
                 f.transport = Some(TransportKind::Ws);
-                f.obfs_password = jstr(t, "path");
+                // Preserve early data through the model as ?ed= (the
+                // sing-box builder splits it back out).
+                if let Some(ed) = t.get("max_early_data").and_then(|v| v.as_u64()) {
+                    if ed > 0 {
+                        let path = jstr(t, "path").unwrap_or_else(|| "/".into());
+                        let sep = if path.contains('?') { "&" } else { "?" };
+                        f.obfs_password = Some(format!("{path}{sep}ed={ed}"));
+                    }
+                }
+                if f.obfs_password.is_none() {
+                    f.obfs_password = jstr(t, "path");
+                }
                 f.obfs = t
                     .get("headers")
                     .and_then(|h| jstr(h, "Host").or_else(|| jstr(h, "host")));
@@ -290,13 +300,20 @@ fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolField
                     .map(String::from)
                     .or_else(|| jstr(t, "host"));
             }
-            Some("xhttp") => {
+            Some("xhttp") | Some("splithttp") => {
                 f.transport = Some(TransportKind::Xhttp);
                 f.obfs_password = jstr(t, "path");
                 f.obfs = jstr(t, "host");
-                f.xhttp_mode = jstr(t, "mode");
+                f.xhttp_mode = jstr(t, "mode")
+                    .map(|m| m.to_ascii_lowercase())
+                    .filter(|m| m != "stat");
             }
-            _ => {}
+            Some("tcp") | Some("raw") | None => {}
+            // kcp/quic/unknown: skip the node, never import as TCP.
+            Some(other) => {
+                log::warn!("subscription: skipping node with unsupported transport {other:?}");
+                return false;
+            }
         }
     }
     // Xray shape
@@ -305,7 +322,20 @@ fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolField
             Some("ws") => {
                 f.transport = Some(TransportKind::Ws);
                 if let Some(ws) = ss.get("wsSettings") {
-                    f.obfs_password = jstr(ws, "path");
+                    if let Some(ed) = ws
+                        .get("maxEarlyData")
+                        .and_then(|v| v.as_u64())
+                        .filter(|v| *v > 0)
+                    {
+                        let path = jstr(ws, "path").unwrap_or_else(|| "/".into());
+                        if !path.contains("ed=") {
+                            let sep = if path.contains('?') { "&" } else { "?" };
+                            f.obfs_password = Some(format!("{path}{sep}ed={ed}"));
+                        }
+                    }
+                    if f.obfs_password.is_none() {
+                        f.obfs_password = jstr(ws, "path");
+                    }
                     f.obfs = jstr(ws, "host").or_else(|| {
                         ws.get("headers")
                             .and_then(|h| jstr(h, "Host").or_else(|| jstr(h, "host")))
@@ -331,16 +361,24 @@ fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolField
                         .map(String::from);
                 }
             }
-            Some("xhttp") => {
+            Some("xhttp") | Some("splithttp") => {
                 f.transport = Some(TransportKind::Xhttp);
-                if let Some(x) = ss.get("xhttpSettings") {
+                if let Some(x) = ss
+                    .get("xhttpSettings")
+                    .or_else(|| ss.get("splithttpSettings"))
+                {
                     f.obfs_password = jstr(x, "path");
                     f.obfs = jstr(x, "host");
-                    f.xhttp_mode = jstr(x, "mode");
+                    f.xhttp_mode = jstr(x, "mode")
+                        .map(|m| m.to_ascii_lowercase())
+                        .filter(|m| m != "stat");
                 }
             }
-            Some("tcp") | Some("raw") => f.transport = Some(TransportKind::Tcp),
-            _ => {}
+            Some("tcp") | Some("raw") | None => f.transport = Some(TransportKind::Tcp),
+            Some(other) => {
+                log::warn!("subscription: skipping node with unsupported transport {other:?}");
+                return false;
+            }
         }
         match ss.get("security").and_then(|n| n.as_str()) {
             Some("tls") => {
@@ -364,6 +402,23 @@ fn fields_from_tls_transport(ob: &serde_json::Value, f: &mut ManualProtocolField
             _ => {}
         }
     }
+    // Normalise fingerprint / SNI / host like share-link import.
+    f.fingerprint = f
+        .fingerprint
+        .take()
+        .map(|v| v.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    f.sni = f
+        .sni
+        .take()
+        .map(|v| v.trim().trim_end_matches('.').to_string())
+        .filter(|v| !v.is_empty());
+    f.obfs = f
+        .obfs
+        .take()
+        .map(|v| v.trim().trim_end_matches('.').to_string())
+        .filter(|v| !v.is_empty());
+    true
 }
 
 fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
@@ -391,7 +446,11 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
     let port = ob
         .get("server_port")
         .and_then(|p| p.as_u64())
-        .or_else(|| settings.and_then(|st| st.get("port")).and_then(|p| p.as_u64()))
+        .or_else(|| {
+            settings
+                .and_then(|st| st.get("port"))
+                .and_then(|p| p.as_u64())
+        })
         .or_else(|| legacy.and_then(|l| l.get("port")).and_then(|p| p.as_u64()))
         .unwrap_or(443) as u16;
     // Credential helpers across shapes.
@@ -424,11 +483,14 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
                 uuid: cred("uuid").or_else(|| cred("id")),
-                cipher: cred("security"),
-                alter_id: ob
-                    .get("alter_id")
-                    .and_then(|a| a.as_u64())
-                    .map(|v| v as u32),
+                cipher: Some(
+                    match cred("security").map(|c| c.to_ascii_lowercase()).as_deref() {
+                        Some("chacha20-poly1305") => "chacha20-poly1305".to_string(),
+                        _ => "aes-128-gcm".to_string(),
+                    },
+                ),
+                // alter_id > 0 is pre-AEAD; never carry it forward.
+                alter_id: Some(0),
                 ..Default::default()
             },
         ),
@@ -444,7 +506,9 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             crate::models::ProtocolType::Shadowsocks,
             CoreEngine::SingBox,
             crate::models::ManualProtocolFields {
-                cipher: cred("method"),
+                cipher: cred("method").map(|m| m.to_ascii_lowercase()),
+                plugin: jstr(ob, "plugin").map(|p| super::uri::normalize_ss_plugin(&p)),
+                plugin_opts: jstr(ob, "plugin_opts"),
                 password: cred("password"),
                 ..Default::default()
             },
@@ -454,12 +518,23 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
             CoreEngine::Hysteria2,
             crate::models::ManualProtocolFields {
                 password: cred("password"),
+                server_ports: ob
+                    .get("server_ports")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|r| r.replace(':', "-"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .filter(|s| !s.is_empty()),
+                hop_interval: jstr(ob, "hop_interval"),
                 obfs: ob
                     .get("obfs")
-                    .and_then(|o| jstr(o, "type")),
-                obfs_password: ob
-                    .get("obfs")
-                    .and_then(|o| jstr(o, "password")),
+                    .and_then(|o| jstr(o, "type"))
+                    .map(|o| o.to_ascii_lowercase()),
+                obfs_password: ob.get("obfs").and_then(|o| jstr(o, "password")),
                 up_mbps: ob.get("up_mbps").and_then(|v| v.as_f64()),
                 down_mbps: ob.get("down_mbps").and_then(|v| v.as_f64()),
                 ..Default::default()
@@ -516,7 +591,9 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         _ => return None,
     };
 
-    fields_from_tls_transport(ob, &mut fields);
+    if !fields_from_tls_transport(ob, &mut fields) {
+        return None;
+    }
     // WireGuard endpoint lives in peers[0] when server/port are absent.
     let (server, port) = if server.is_empty() {
         let peer = ob
@@ -534,19 +611,18 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         (server, port)
     };
     // Reality/WS nodes run on Xray like share-link imports do.
-    let core = if fields.tls == Some(TlsKind::Reality)
-        || fields.transport == Some(TransportKind::Ws)
-    {
-        if proto_type == crate::models::ProtocolType::Hysteria2
-            || proto_type == crate::models::ProtocolType::WireGuard
-        {
-            core
+    let core =
+        if fields.tls == Some(TlsKind::Reality) || fields.transport == Some(TransportKind::Ws) {
+            if proto_type == crate::models::ProtocolType::Hysteria2
+                || proto_type == crate::models::ProtocolType::WireGuard
+            {
+                core
+            } else {
+                CoreEngine::Xray
+            }
         } else {
-            CoreEngine::Xray
-        }
-    } else {
-        core
-    };
+            core
+        };
     Some(ProxyNode {
         id: format!("n-{}", uuid::Uuid::new_v4()),
         name: tag,

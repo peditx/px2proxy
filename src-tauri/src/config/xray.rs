@@ -1,13 +1,9 @@
 //! xray-core config generation (socks + http inbounds, protocol outbounds).
-use crate::models::{ManualProtocolFields, ProxyNode, ProxySettings, ProtocolType};
+use crate::models::{ManualProtocolFields, ProtocolType, ProxyNode, ProxySettings};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-pub fn config(
-    node: &ProxyNode,
-    _settings: &ProxySettings,
-    socks_port: u16,
-) -> Result<Value> {
+pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> Result<Value> {
     let http_port = socks_port.saturating_add(1);
 
     let root = json!({
@@ -46,7 +42,10 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
 
     match node.protocol {
         ProtocolType::Vless => {
-            let uuid = f.uuid.clone().ok_or_else(|| anyhow::anyhow!("missing uuid"))?;
+            let uuid = f
+                .uuid
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing uuid"))?;
             let network = network_name(&f);
             // Vision flow is TCP-only; ws/grpc/xhttp/h2 must omit it.
             let flow = if network != "tcp" {
@@ -79,17 +78,29 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             Ok(ob)
         }
         ProtocolType::Vmess => {
-            let uuid = f.uuid.clone().ok_or_else(|| anyhow::anyhow!("missing uuid"))?;
+            let uuid = f
+                .uuid
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing uuid"))?;
             let network = network_name(&f);
             let ob = json!({
                 "protocol": "vmess",
-                "settings": {"address": server, "port": port, "id": uuid, "security": f.cipher.clone().unwrap_or_else(|| "auto".into())},
+                // AEAD only, same normalisation as sing-box: legacy
+                // auto/none/zero spellings become aes-128-gcm, and no
+                // alterId is emitted (pre-AEAD).
+                "settings": {"address": server, "port": port, "id": uuid, "security": match f.cipher.as_deref().map(|c| c.to_ascii_lowercase()).as_deref() {
+                    Some("chacha20-poly1305") => "chacha20-poly1305",
+                    _ => "aes-128-gcm",
+                }},
                 "streamSettings": stream_settings(&f, network),
             });
             Ok(ob)
         }
         ProtocolType::Trojan => {
-            let password = f.password.clone().ok_or_else(|| anyhow::anyhow!("missing password"))?;
+            let password = f
+                .password
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing password"))?;
             let network = network_name(&f);
             Ok(json!({
                 "protocol": "trojan",
@@ -98,8 +109,14 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             }))
         }
         ProtocolType::Shadowsocks => {
-            let method = f.cipher.clone().ok_or_else(|| anyhow::anyhow!("missing cipher"))?;
-            let password = f.password.clone().ok_or_else(|| anyhow::anyhow!("missing password"))?;
+            let method = f
+                .cipher
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing cipher"))?;
+            let password = f
+                .password
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing password"))?;
             // 2022-blake3 keys are standard base64; URL-safe links are
             // rejected by the core as "bad key".
             let password = if method.starts_with("2022-") {
@@ -129,7 +146,10 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
                 "settings": {"address": server, "port": port, "method": method, "password": password, "udp": true}
             }))
         }
-        other => anyhow::bail!("{} is not supported by xray-core; use sing-box", other_label(other)),
+        other => anyhow::bail!(
+            "{} is not supported by xray-core; use sing-box",
+            other_label(other)
+        ),
     }
 }
 
@@ -152,6 +172,7 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     // Xray 26.x REMOVED the HTTP (h2) transport; its documented migration
     // is XHTTP stream-one over H2. Emit that instead of a config the core
     // rejects at startup.
+    let orig_network = network;
     let network = if network == "h2" { "xhttp" } else { network };
     let mut ss = json!({"network": network, "security": security});
 
@@ -161,13 +182,27 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         // Empty serverName/fingerprint are omitted, not sent as "".
         let mut tls = json!({});
         if let Some(sni) = f.sni.as_deref().filter(|s| !s.is_empty()) {
-            tls["serverName"] = json!(sni);
+            tls["serverName"] = json!(sni.trim_end_matches('.'));
         }
         if let Some(fp) = f.fingerprint.as_deref().filter(|s| !s.is_empty()) {
-            tls["fingerprint"] = json!(fp);
+            tls["fingerprint"] = json!(fp.trim().trim_end_matches('.').to_ascii_lowercase());
         }
-        if let Some(alpn) = f.alpn.as_deref().filter(|s| !s.is_empty()) {
-            tls["alpn"] = json!(alpn.split(',').map(|a| a.trim()).collect::<Vec<_>>());
+        // ALPN per transport, same rule as sing-box: ws=http/1.1,
+        // grpc/h2=h2, otherwise the link's list filtered to real tokens.
+        let alpn: Vec<String> = match orig_network {
+            "ws" => vec!["http/1.1".into()],
+            "grpc" | "h2" => vec!["h2".into()],
+            _ => f
+                .alpn
+                .as_deref()
+                .unwrap_or_default()
+                .split(',')
+                .map(|a| a.trim().to_ascii_lowercase())
+                .filter(|a| ["h2", "http/1.1", "h3"].contains(&a.as_str()))
+                .collect(),
+        };
+        if !alpn.is_empty() {
+            tls["alpn"] = json!(alpn);
         }
         if f.allow_insecure == Some(true) {
             if let Some(sni) = f.sni.as_deref().filter(|s| !s.is_empty()) {
@@ -178,9 +213,9 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     }
     if security == "reality" {
         let mut reality = json!({
-            "serverName": f.sni.clone().unwrap_or_default(),
+            "serverName": f.sni.clone().unwrap_or_default().trim_end_matches('.').to_string(),
             // Reality needs a uTLS fingerprint; default like sing-box path.
-            "fingerprint": f.fingerprint.as_deref().filter(|s| !s.is_empty()).unwrap_or("chrome"),
+            "fingerprint": f.fingerprint.as_deref().filter(|s| !s.is_empty()).map(|fp| fp.trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_else(|| "chrome".into()),
             "publicKey": f.public_key.clone().unwrap_or_default(),
             "shortId": f.short_id.clone().unwrap_or_default(),
         });
@@ -199,7 +234,7 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         ss["wsSettings"] = ws;
     }
     if network == "grpc" {
-        let mut grpc = json!({"serviceName": f.obfs_password.clone().unwrap_or_default()});
+        let mut grpc = json!({"serviceName": f.obfs_password.clone().unwrap_or_default().trim_start_matches('/').to_string()});
         if let Some(authority) = f.obfs.as_deref().filter(|s| !s.is_empty()) {
             grpc["authority"] = json!(authority);
         }
@@ -210,7 +245,12 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
             "path": f.obfs_password.clone().unwrap_or_default(),
             "host": f.obfs.clone().unwrap_or_default(),
         });
-        if let Some(mode) = f.xhttp_mode.as_deref().filter(|m| !m.is_empty()) {
+        if let Some(mode) = f
+            .xhttp_mode
+            .as_deref()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m != "stat")
+        {
             xhttp["mode"] = json!(mode);
         } else if matches!(f.transport, Some(crate::models::TransportKind::H2)) {
             xhttp["mode"] = json!("stream-one");

@@ -1,7 +1,7 @@
 //! Core engine lifecycle: locate/install xray & sing-box, generate config,
 //! spawn the managed child process, wait for its local port, and tear it down.
 use crate::config;
-use crate::models::{CoreEngine, ProxyNode, ProxySettings, ServiceApp, Store};
+use crate::models::{AetherOptions, CoreEngine, ProxyNode, ProxySettings, ServiceApp, Store};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -108,8 +108,14 @@ pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) 
         .output()
     {
         if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
+            // `where` prints one match per line; only the first is a path
+            // (the whole blob as a PathBuf never exists).
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(path) = text
+                .lines()
+                .map(|l| l.trim().trim_matches('"'))
+                .find(|l| !l.is_empty())
+            {
                 return Some(PathBuf::from(path));
             }
         }
@@ -121,7 +127,33 @@ pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) 
 /// `{data_dir}/cores`. An existing binary whose version does not match
 /// the pin is replaced — that is how a machine that fetched an unpinned
 /// "latest" core (with a config format this app does not speak) heals.
+/// Serialises core installs: several external nodes of the same engine
+/// start in parallel and must not download/extract over each other.
+fn install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
+    let _guard = install_lock().lock().await;
+    // Bounded: an offline/slow network must fail with a clear error, not
+    // hang connect forever. 90s covers a slow core download.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        install_core_inner(spec, data_dir),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => bail!(
+            "downloading the {} core ({}) timed out after 90s — check the connection and retry, or install it from Settings",
+            engine_label(spec.engine),
+            spec.pinned_tag
+        ),
+    }
+}
+
+async fn install_core_inner(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     let dest_dir = cores_dir(data_dir);
     std::fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(spec.bin_name);
@@ -151,7 +183,8 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     log::info!("installing core {} {} …", spec.bin_name, spec.pinned_tag);
     let client = reqwest::Client::builder()
         .user_agent("px2proxy")
-        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(85))
         .build()?;
 
     // Resolve the pinned release assets via the GitHub API.
@@ -176,18 +209,20 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
             .unwrap_or("")
             .to_ascii_lowercase()
     };
-    // Exact suffix match first (skips .zip.dgst signature files), then any
-    // windows .zip as fallback. Never grab an arbitrary first .zip — upstream
-    // releases carry macOS/linux archives too.
+    // Exact asset only. A "any windows .zip" fallback grabbed the wrong
+    // architecture/flavour when upstream renamed assets; failing loudly
+    // with the expected suffix is better than installing a broken core.
     let asset = assets
         .iter()
         .find(|a| name_of(a).ends_with(spec.asset_hint))
-        .or_else(|| {
-            assets
-                .iter()
-                .find(|a| name_of(a).contains("windows") && name_of(a).ends_with(".zip"))
-        })
-        .context("no matching Windows asset in pinned release")?;
+        .with_context(|| {
+            format!(
+                "pinned {} release {} has no asset ending in {:?} — update px2proxy",
+                engine_label(spec.engine),
+                spec.pinned_tag,
+                spec.asset_hint
+            )
+        })?;
     let url = asset
         .get("browser_download_url")
         .and_then(|u| u.as_str())
@@ -235,19 +270,32 @@ fn extract_exe(zip_bytes: &[u8], bin_name: &str, dest: &Path) -> Result<()> {
     }
     // Companion files: the Aether archive ships pt/ (psiphon-tunnel-core +
     // lyrebird) beside the binary — without them --psiphon dies on spawn.
-    // Extract pt/* under the cores dir; anything trying to escape is skipped.
+    // Xray/sing-box archives ship DLLs (wintun.dll etc.) the exe loads at
+    // startup. Extract pt/* under the cores dir and every *.dll beside
+    // the exe (basename only); anything trying to escape is skipped.
     if let Some(cores) = dest.parent() {
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
-            let name = file.name();
-            if !name.to_ascii_lowercase().starts_with("pt/") || file.is_dir() {
+            let name = file.name().to_string();
+            let lower = name.to_ascii_lowercase();
+            if file.is_dir() || name.contains("..") || name.contains('\\') {
                 continue;
             }
-            let rel = &name[3..];
-            if rel.is_empty() || rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+            let out_path = if lower.starts_with("pt/") {
+                let rel = &name[3..];
+                if rel.is_empty() || rel.starts_with('/') {
+                    continue;
+                }
+                cores.join("pt").join(rel)
+            } else if lower.ends_with(".dll") {
+                let base = name.rsplit('/').next().unwrap_or(&name);
+                if base.is_empty() {
+                    continue;
+                }
+                cores.join(base)
+            } else {
                 continue;
-            }
-            let out_path = cores.join("pt").join(rel);
+            };
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -272,29 +320,99 @@ pub struct StartedCore {
     pub log_tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
-/// Locate a core binary or fail with the install hint.
-fn require_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) -> Result<PathBuf> {
-    find_core(spec, data_dir, resource_dir).context(format!(
-        "{} is not installed — install the {} core first",
-        spec.bin_name,
-        engine_label(spec.engine)
-    ))
+/// Locate the pinned core, auto-repairing on connect: a matching
+/// installed/bundled/PATH binary is used as-is (no download, works
+/// offline); a missing or wrong-version core is (re)installed from the
+/// pinned release, and a failed download is a clear error naming both
+/// versions — never a silent run on a core this app was not validated
+/// against, and never an unbounded hang (install_core times out).
+async fn ensure_core(
+    spec: &CoreSpec,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(found) = find_core(spec, data_dir, resource_dir) {
+        match core_version(&found, spec.engine).await {
+            Some(v) if v.contains(spec.version_marker) => return Ok(found),
+            Some(v) => {
+                log::warn!(
+                    "{} at {} is '{v}', px2proxy is validated against {} — repairing",
+                    spec.bin_name,
+                    found.display(),
+                    spec.pinned_tag
+                );
+                return install_core(spec, data_dir).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "the installed {} core is '{v}' but px2proxy needs {} and the pinned core could not be downloaded ({e:#}) — connect to the internet once or reinstall the core from Settings",
+                        engine_label(spec.engine),
+                        spec.pinned_tag
+                    )
+                });
+            }
+            None => {
+                log::warn!(
+                    "{} at {} did not report a version — repairing",
+                    spec.bin_name,
+                    found.display()
+                );
+                return install_core(spec, data_dir).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "the installed {} core did not report a version and the pinned core {} could not be downloaded ({e:#})",
+                        engine_label(spec.engine),
+                        spec.pinned_tag
+                    )
+                });
+            }
+        }
+    }
+    log::info!(
+        "{} core is not installed — downloading pinned {}",
+        engine_label(spec.engine),
+        spec.pinned_tag
+    );
+    install_core(spec, data_dir).await.map_err(|e| {
+        anyhow::anyhow!(
+            "the {} core is not installed and the pinned core {} could not be downloaded ({e:#}) — connect to the internet once or install it from Settings",
+            engine_label(spec.engine),
+            spec.pinned_tag
+        )
+    })
 }
 
 /// Wintun TUN mode: copy wintun.dll next to the sing-box binary. sing-box
 /// looks for wintun.dll in the same directory as its executable.
 fn ensure_wintun_dll(bin: &Path, resource_dir: Option<&Path>) -> Result<()> {
+    let Some(parent) = bin.parent() else {
+        bail!("cannot locate the sing-box directory for wintun.dll");
+    };
+    let dst = parent.join("wintun.dll");
     if let Some(rd) = resource_dir {
         let src = rd.join("wintun").join("wintun.dll");
-        if let Some(parent) = bin.parent() {
-            let dst = parent.join("wintun.dll");
-            if src.is_file() && !dst.is_file() {
-                std::fs::copy(&src, &dst).context("copying wintun.dll next to core")?;
-                log::info!("wintun.dll copied to {}", dst.display());
+        if src.is_file() {
+            // Refresh a stale DLL too, not just a missing one: an old
+            // wintun.dll beside a new core is a silent TUN failure.
+            let stale = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
+                (Ok(a), Ok(b)) => a.len() != b.len(),
+                _ => true,
+            };
+            if stale {
+                std::fs::copy(&src, &dst).with_context(|| {
+                    format!("copying wintun.dll next to core ({})", dst.display())
+                })?;
+                log::info!("wintun.dll refreshed at {}", dst.display());
             }
+            return Ok(());
         }
     }
-    Ok(())
+    if dst.is_file() {
+        return Ok(());
+    }
+    // Loud, not silent: without wintun.dll sing-box TUN dies at startup
+    // with a buried loader error.
+    bail!(
+        "wintun.dll is missing next to {} and was not found in the app resources — reinstall px2proxy or the sing-box core",
+        bin.display()
+    )
 }
 
 /// Validate a generated config with the core itself before spawning
@@ -320,6 +438,7 @@ async fn validate_config(bin: &Path, engine: CoreEngine, config_path: &Path) -> 
     let mut cmd = Command::new(bin);
     cmd.args(&args)
         .current_dir(dest_parent(bin))
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -352,7 +471,10 @@ pub async fn core_version(bin: &Path, engine: CoreEngine) -> Option<String> {
         _ => "version",
     };
     let mut cmd = Command::new(bin);
-    cmd.arg(arg).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -398,7 +520,11 @@ async fn spawn_core(
     let mut cmd = Command::new(bin);
     cmd.args(cmd_args);
     cmd.current_dir(dest_parent(bin));
-    cmd.stdout(Stdio::piped())
+    // stdin null for every core: an interactive prompt (Aether's
+    // transport/scan menu, a reconnect question) must hit EOF and fail
+    // loudly, never hang a GUI-spawned child forever.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -453,7 +579,7 @@ async fn spawn_core(
 #[allow(clippy::too_many_arguments)]
 pub async fn start_singbox_multi(
     nodes: &[(ProxyNode, u16)],
-    external: &[(String, u16)],
+    external: &[(String, u16, String)],
     active_id: &str,
     settings: &ProxySettings,
     data_dir: &Path,
@@ -462,25 +588,64 @@ pub async fn start_singbox_multi(
     catalog: &[ServiceApp],
 ) -> Result<(StartedCore, Vec<String>, Vec<(String, String)>)> {
     let spec = SINGBOX;
-    let bin = require_core(&spec, data_dir, resource_dir)?;
+    let bin = ensure_core(&spec, data_dir, resource_dir).await?;
     let tun = matches!(settings.tun_mode, crate::models::TunMode::Wintun);
     if tun {
         ensure_wintun_dll(&bin, resource_dir)?;
     }
+    // A non-active node's SOCKS port squatted by another program must
+    // not kill the whole sing-box (bind failure is fatal to the process,
+    // taking the active node with it). Pre-check: squatted non-active
+    // nodes are excluded with a warning; the active node keeps its port
+    // and fails honestly if it is the squatted one.
+    let mut pre_skipped: Vec<(String, String)> = Vec::new();
+    let usable: Vec<(ProxyNode, u16)> = nodes
+        .iter()
+        .filter(|(n, port)| {
+            if n.id == active_id {
+                return true;
+            }
+            match std::net::TcpListener::bind(("127.0.0.1", *port)) {
+                Ok(listener) => {
+                    drop(listener);
+                    true
+                }
+                Err(e) => {
+                    log::warn!(
+                        "sing-box: node {} SOCKS port {port} is unavailable ({e}); \
+                         skipping it, other configs keep running",
+                        n.name
+                    );
+                    pre_skipped.push((
+                        n.id.clone(),
+                        format!("SOCKS port {port} is already in use by another program"),
+                    ));
+                    false
+                }
+            }
+        })
+        .cloned()
+        .collect();
     let multi =
-        config::singbox::config_multi(nodes, external, active_id, settings, tun, store, catalog);
+        config::singbox::config_multi(&usable, external, active_id, settings, tun, store, catalog);
     let cfg_dir = data_dir.join("configs");
     std::fs::create_dir_all(&cfg_dir)?;
     let config_path = cfg_dir.join("singbox-multi.json");
     std::fs::write(&config_path, serde_json::to_string_pretty(&multi.value)?)?;
-    // Verify EVERY included node's SOCKS inbound, not just the first: a
-    // port squatted by another program must not pass as this node's.
-    let verify_ports: Vec<u16> = nodes
+    // Strictly verify the ACTIVE node's inbound (a squatter must not
+    // pass as this node). Non-active inbounds are checked afterwards
+    // and downgraded to a warning + node error, never a connect failure.
+    let active_port = usable
         .iter()
-        .filter(|(n, _)| multi.included.contains(&n.id))
-        .map(|(_, p)| *p)
-        .collect();
-    let wait_port = verify_ports.first().copied().unwrap_or(0);
+        .find(|(n, _)| n.id == active_id && multi.included.contains(&n.id))
+        .map(|(_, p)| *p);
+    let verify_ports: Vec<u16> = match active_port {
+        Some(port) => vec![port],
+        // Active node is external (or skipped): TUN-only / assigned-node
+        // sing-box just needs to stay alive.
+        None => Vec::new(),
+    };
+    let wait_port = active_port.unwrap_or(0);
     let started = spawn_core(
         &bin,
         CoreEngine::SingBox,
@@ -496,7 +661,399 @@ pub async fn start_singbox_multi(
         &verify_ports,
     )
     .await?;
-    Ok((started, multi.included, multi.skipped))
+    let mut included = multi.included;
+    let mut skipped = multi.skipped;
+    skipped.extend(pre_skipped);
+    // Downgrade check for non-active inbounds.
+    let mut downgraded: Vec<String> = Vec::new();
+    for (n, port) in &usable {
+        if n.id == active_id || !included.contains(&n.id) {
+            continue;
+        }
+        if !socks5_handshake_ok(*port).await {
+            log::warn!(
+                "sing-box: node {} SOCKS port {port} did not answer after startup; \
+                 marking it unavailable, other configs keep running",
+                n.name
+            );
+            downgraded.push(n.id.clone());
+            skipped.push((
+                n.id.clone(),
+                format!("SOCKS port {port} did not answer after sing-box startup"),
+            ));
+        }
+    }
+    included.retain(|id| !downgraded.contains(id));
+    Ok((started, included, skipped))
+}
+
+
+/// Build the Aether 2.5.0 argument list for one node, enforcing the
+/// flag matrix from `aether --help` (invalid combos exit 1):
+/// - protocol is always explicit (--masque/--wg/--gool/--mim), as are
+///   scan and IP family, so Aether never asks interactive questions;
+/// - --h2/--h3 and --opener are MASQUE-family only (masque/gool/mim),
+///   never sent for WireGuard, which has no HTTP/3 handshake;
+/// - --handshake-via is MASQUE-family only (WireGuard: dropped with a
+///   warning), forces --h3, and suppresses --ip (not with -6);
+/// - --fragment applies to every mode (it also fragments WARP API calls);
+/// - --noize applies to every mode; invalid values are dropped;
+/// - Tor/Psiphon inside the tunnel become the node's actual exit: their
+///   SOCKS binds to the node's assigned port (HTTP neighbour at +1) and
+///   the WARP proxy moves to `internal_port`. Without this the app routed
+///   via the WARP exit while Tor/Psiphon sat unused on fixed ports
+///   1820/1821. Both on: Psiphon is the node exit, Tor is served on
+///   `internal_port`'s neighbour and a warning says so. Tor/Psiphon are
+///   TCP-only — no UDP, no gaming;
+/// - --quick-reconnect always (identity + last gateway persist in the
+///   per-node config; without it Aether asks before reusing a gateway).
+/// Returns (args, warnings) — warnings are logged by the caller.
+pub fn aether_args(
+    a: &AetherOptions,
+    socks_port: u16,
+    http_port: u16,
+    internal_port: u16,
+    identity: &Path,
+) -> (Vec<String>, Vec<String>) {
+    fn nonempty(s: &Option<String>) -> Option<&str> {
+        s.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let protocol = nonempty(&a.protocol)
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_else(|| "masque".into());
+    let protocol = match protocol.as_str() {
+        "wg" | "wireguard" | "warp" => "wg",
+        "gool" | "wiw" => "gool",
+        "mim" | "masque-in-masque" => "mim",
+        "masque" => "masque",
+        other => {
+            warnings.push(format!(
+                "unknown Aether protocol {other:?}; using masque"
+            ));
+            "masque"
+        }
+    };
+    let masque_family = protocol != "wg";
+    let mut args: Vec<String> = vec![format!("--{protocol}")];
+
+    // Handshake-via: MASQUE-family only.
+    let via = nonempty(&a.handshake_via).filter(|_v| {
+        if masque_family {
+            true
+        } else {
+            warnings.push(
+                "handshake-via needs a MASQUE-family protocol (masque/gool/mim); \
+                 it was dropped for WireGuard — switch protocol or clear handshake-via"
+                    .into(),
+            );
+            false
+        }
+    });
+
+    // Transport: always explicit for MASQUE-family so the interactive
+    // MASQUE transport menu can never appear; never for WireGuard.
+    if masque_family {
+        if via.is_some() {
+            if a.transport.as_deref() == Some("h2") {
+                warnings.push(
+                    "handshake-via forces HTTP/3; the HTTP/2 transport choice was ignored"
+                        .into(),
+                );
+            }
+            args.push("--h3".into());
+        } else if a.transport.as_deref() == Some("h2") {
+            args.push("--h2".into());
+        } else {
+            args.push("--h3".into());
+        }
+    } else if a.transport.as_deref() == Some("h2") {
+        warnings.push("HTTP/2 transport is MASQUE-only; ignored for WireGuard".into());
+    }
+
+    let scan = nonempty(&a.scan)
+        .map(|v| v.to_ascii_lowercase())
+        .filter(|v| {
+            ["turbo", "balanced", "thorough", "verified", "ironclad"].contains(&v.as_str())
+        })
+        .unwrap_or_else(|| {
+            if nonempty(&a.scan).is_some() {
+                warnings.push(format!(
+                    "unknown Aether scan {:?}; using balanced",
+                    a.scan.as_deref().unwrap_or_default()
+                ));
+            }
+            "balanced".into()
+        });
+    args.push("--scan".into());
+    args.push(scan);
+
+    if via.is_none() {
+        let ip = nonempty(&a.ip)
+            .map(|v| v.to_ascii_lowercase())
+            .filter(|v| ["v4", "v6", "both"].contains(&v.as_str()))
+            .unwrap_or_else(|| "v4".into());
+        args.push("--ip".into());
+        args.push(ip);
+    } else if matches!(a.ip.as_deref(), Some("v6") | Some("both")) {
+        warnings.push("handshake-via does not work with IPv6; IP version ignored".into());
+    }
+
+    if let Some(peer) = nonempty(&a.peer) {
+        if peer.parse::<std::net::SocketAddr>().is_ok() {
+            args.push("--peer".into());
+            args.push(peer.into());
+        } else {
+            warnings.push(format!(
+                "forced gateway {peer:?} is not ip:port; ignored (scanning instead)"
+            ));
+        }
+    }
+
+    if let Some(noize) = nonempty(&a.noize).filter(|n| *n != "auto") {
+        let noize = noize.to_ascii_lowercase();
+        if ["off", "light", "firewall", "balanced", "gfw", "aggressive"]
+            .contains(&noize.as_str())
+        {
+            args.push("--noize".into());
+            args.push(noize);
+        } else {
+            warnings.push(format!("unknown Aether noize {noize:?}; using default"));
+        }
+    }
+
+    if let Some(opener) = nonempty(&a.opener).filter(|o| *o != "auto") {
+        let opener = opener.to_ascii_lowercase();
+        if !masque_family {
+            warnings.push(
+                "handshake prefix (opener) is HTTP/3-only; ignored for WireGuard".into(),
+            );
+        } else if ["stun", "quic-v2", "off"].contains(&opener.as_str()) {
+            args.push("--opener".into());
+            args.push(opener);
+        } else {
+            warnings.push(format!("unknown Aether opener {opener:?}; using auto"));
+        }
+    }
+
+    if let Some(exit) = nonempty(&a.exit_loc) {
+        let exit = exit.trim().to_ascii_uppercase();
+        let body = exit.strip_prefix('!').unwrap_or(&exit);
+        let valid = !body.is_empty()
+            && body
+                .split(',')
+                .all(|c| c.len() == 2 && c.chars().all(|ch| ch.is_ascii_alphabetic()));
+        if valid {
+            args.push("--exit-loc".into());
+            args.push(exit);
+        } else {
+            warnings.push(format!(
+                "exit country filter {exit:?} is not like DE,SE or !IR,RU; ignored"
+            ));
+        }
+    }
+
+    if let Some(v) = via {
+        args.push("--handshake-via".into());
+        args.push(v.into());
+    }
+    if let Some(r) = nonempty(&a.route_direct) {
+        args.push("--route-direct".into());
+        args.push(r.into());
+    }
+
+    let tor = a.tor == Some(true);
+    let psiphon = a.psiphon == Some(true);
+    // The layer that owns the node's SOCKS port. Psiphon wins when both
+    // are on (country selection, faster bootstrap); Tor still runs.
+    let primary = if psiphon {
+        Some("psiphon")
+    } else if tor {
+        Some("tor")
+    } else {
+        None
+    };
+    if tor && psiphon {
+        warnings.push(
+            "Tor and Psiphon are both on: this node's traffic exits via Psiphon; \
+             Tor runs beside it but is not routed — enable only one for a single exit"
+                .into(),
+        );
+    }
+    if tor {
+        args.push("--tor".into());
+        if a.tor_bridges == Some(true) {
+            args.push("--tor-bridges".into());
+        }
+        let tor_port = if primary == Some("tor") {
+            socks_port
+        } else {
+            internal_port.saturating_add(1)
+        };
+        args.push("--tor-bind".into());
+        args.push(format!("127.0.0.1:{tor_port}"));
+        if primary == Some("tor") {
+            args.push("--tor-http".into());
+            args.push(format!("127.0.0.1:{http_port}"));
+        }
+        // Per-node Tor state beside the identity, so several Aether
+        // nodes never share a Tor directory cache.
+        args.push("--tor-dir".into());
+        args.push(
+            identity
+                .with_extension("")
+                .to_string_lossy()
+                .to_string()
+                + "-tor",
+        );
+    } else if a.tor_bridges == Some(true) {
+        warnings.push("Tor bridges requested but Tor is off; ignored".into());
+    }
+    if psiphon {
+        args.push("--psiphon".into());
+        args.push("--psiphon-bind".into());
+        args.push(format!("127.0.0.1:{socks_port}"));
+        args.push("--psiphon-http".into());
+        args.push(format!("127.0.0.1:{http_port}"));
+        if let Some(region) = nonempty(&a.psiphon_region) {
+            let region = region.trim().to_ascii_uppercase();
+            if region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic()) {
+                args.push("--psiphon-region".into());
+                args.push(region);
+            } else {
+                warnings.push(format!(
+                    "Psiphon region {region:?} is not a country code; ignored"
+                ));
+            }
+        }
+        if let Some(mode) = nonempty(&a.psiphon_mode) {
+            let mode = mode.to_ascii_lowercase();
+            if ["auto", "cdn", "direct"].contains(&mode.as_str()) {
+                if mode != "auto" {
+                    args.push("--psiphon-mode".into());
+                    args.push(mode);
+                }
+            } else {
+                warnings.push(format!("unknown Psiphon mode {mode:?}; using auto"));
+            }
+        }
+        args.push("--psiphon-dir".into());
+        args.push(
+            identity
+                .with_extension("")
+                .to_string_lossy()
+                .to_string()
+                + "-psiphon",
+        );
+    } else if nonempty(&a.psiphon_region).is_some() || nonempty(&a.psiphon_mode).is_some() {
+        warnings.push("Psiphon region/mode set but Psiphon is off; ignored".into());
+    }
+
+    if a.fragment == Some(true) {
+        args.push("--fragment".into());
+    }
+    if let Some(u) = nonempty(&a.upstream) {
+        if u.starts_with("socks5://") || u.starts_with("http://") {
+            if tor && u.starts_with("http://") {
+                warnings.push(
+                    "Tor can only dial through a socks5 upstream; with an http upstream \
+                     Tor bootstrap may fail — use socks5:// for the upstream proxy"
+                        .into(),
+                );
+            }
+            args.push("--upstream".into());
+            args.push(u.into());
+        } else {
+            warnings.push(format!(
+                "upstream proxy {u:?} must start with socks5:// or http://; ignored"
+            ));
+        }
+    }
+
+    // Extra args: escape hatch, but app-managed bind/config flags are
+    // stripped (with their values) so they can never hijack the node's
+    // assigned ports or identity.
+    let mut extra: Vec<String> = Vec::new();
+    if let Some(raw) = nonempty(&a.extra_args) {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = tokens[i];
+            let flag = token.split('=').next().unwrap_or(token);
+            if [
+                "--bind",
+                "--http-proxy",
+                "--config",
+                "--wg-config",
+                "--masque-config",
+                "--tor-bind",
+                "--tor-http",
+                "--psiphon-bind",
+                "--psiphon-http",
+            ]
+            .contains(&flag)
+            {
+                warnings.push(format!(
+                    "extra argument {flag} is managed by px2proxy; dropped"
+                ));
+                i += if token.contains('=') { 1 } else { 2 };
+                continue;
+            }
+            extra.push(token.to_string());
+            i += 1;
+        }
+    }
+    if !extra
+        .iter()
+        .any(|t| t == "--quick-reconnect" || t == "--no-quick-reconnect")
+    {
+        args.push("--quick-reconnect".into());
+    }
+    args.extend(extra);
+
+    // App-owned binds last. With a Tor/Psiphon primary the WARP proxy
+    // itself moves to the internal port; otherwise it IS the node exit.
+    let warp_port = if primary.is_some() {
+        internal_port
+    } else {
+        socks_port
+    };
+    args.push("--bind".into());
+    args.push(format!("127.0.0.1:{warp_port}"));
+    if primary.is_none() {
+        args.push("--http-proxy".into());
+        args.push(format!("127.0.0.1:{http_port}"));
+    }
+    args.push("--config".into());
+    args.push(identity.to_string_lossy().to_string());
+    (args, warnings)
+}
+
+/// True when this Aether node needs the pt/ Psiphon companions: the
+/// Psiphon layer itself, or a region handshake-via (which starts
+/// Psiphon in that region).
+pub fn aether_needs_psiphon_bin(a: &AetherOptions) -> bool {
+    if a.psiphon == Some(true) {
+        return true;
+    }
+    let masque_family = !matches!(
+        a.protocol.as_deref().map(|p| p.to_ascii_lowercase()).as_deref(),
+        Some("wg" | "wireguard" | "warp")
+    );
+    masque_family
+        && a.handshake_via
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v.len() == 2 && v.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// A free loopback port for Aether's internal WARP bind when Tor or
+/// Psiphon owns the node's assigned port.
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(1819)
 }
 
 /// Start one external-core node (Xray/PattN/Aether) as its own process on
@@ -511,7 +1068,7 @@ pub async fn start_external_node(
 ) -> Result<StartedCore> {
     let engine = config::engine_for_node(node);
     let spec = spec_for(engine).context("this protocol needs an external core not yet wired")?;
-    let bin = require_core(&spec, data_dir, resource_dir)?;
+    let bin = ensure_core(&spec, data_dir, resource_dir).await?;
     let http_port = socks_port.saturating_add(1);
     let cfg_dir = data_dir.join("configs");
     std::fs::create_dir_all(&cfg_dir)?;
@@ -542,112 +1099,32 @@ pub async fn start_external_node(
             }
         }
         let a = node.aether.clone().unwrap_or_default();
-        fn nonempty(s: &Option<String>) -> Option<&str> {
-            s.as_deref().map(str::trim).filter(|t| !t.is_empty())
-        }
-        // --psiphon needs the pt/ companion binaries (psiphon-tunnel-core
-        // + lyrebird) that ship beside aether.exe in the release archive.
-        // Installs predating that extraction die on spawn with a cryptic
-        // error — fetch them once, then fail honestly if still missing.
-        if a.psiphon == Some(true) {
+        // --psiphon (and a region --handshake-via, which starts Psiphon
+        // there) needs the pt/ companions beside aether.exe. Installs
+        // predating that extraction die on spawn with a cryptic error —
+        // fetch them once, then fail honestly if still missing.
+        if aether_needs_psiphon_bin(&a) {
             let pt_bin = cores_dir(data_dir)
                 .join("pt")
                 .join("psiphon-tunnel-core.exe");
             if !pt_bin.is_file() {
-                log::info!("psiphon requested but pt/ is missing — installing Aether companions …");
+                log::info!(
+                    "psiphon companions (pt/) are missing — installing them with the Aether core …"
+                );
                 install_core(&spec, data_dir).await?;
             }
             if !pt_bin.is_file() {
-                bail!("the Psiphon layer needs psiphon-tunnel-core, which the Aether archive did not provide — reinstall the Aether core or turn Psiphon off");
+                bail!("Psiphon needs psiphon-tunnel-core from the Aether archive's pt/ folder, which is missing — reinstall the Aether core from Settings or turn Psiphon / handshake-via off");
             }
         }
-        // Explicit protocol/scan flags: without them Aether asks
-        // interactive questions on first run, which hangs a GUI-spawned
-        // child. Every knob below maps 1:1 to a verified Aether CLI flag.
-        let mut args: Vec<String> = vec![match a.protocol.as_deref() {
-            Some("wg") => "--wg",
-            Some("gool") => "--gool",
-            Some("mim") => "--mim",
-            _ => "--masque",
+        let internal_port = free_loopback_port();
+        let (args, warnings) = aether_args(&a, socks_port, http_port, internal_port, &identity);
+        for warning in warnings {
+            log::warn!("aether node {}: {warning}", node.name);
         }
-        .into()];
-        // --handshake-via is not compatible with --h2 or -6/--ip v6, so a
-        // set helper forces HTTP/3 and leaves the IP family at default.
-        // --h2 is a MASQUE-transport flag only — never sent for wg/gool/mim.
-        let via = nonempty(&a.handshake_via);
-        let is_masque = !matches!(
-            a.protocol.as_deref(),
-            Some("wg") | Some("gool") | Some("mim")
-        );
-        if via.is_some() {
-            args.push("--h3".into());
-        } else if is_masque && a.transport.as_deref() == Some("h2") {
-            args.push("--h2".into());
-        }
-        args.push("--scan".into());
-        args.push(a.scan.clone().unwrap_or_else(|| "balanced".into()));
-        if via.is_none() {
-            args.push("--ip".into());
-            args.push(a.ip.clone().unwrap_or_else(|| "v4".into()));
-        }
-        if let Some(p) = nonempty(&a.peer) {
-            args.push("--peer".into());
-            args.push(p.into());
-        }
-        // Obfuscation: only passed when explicitly chosen, so Aether's own
-        // per-protocol default (firewall for MASQUE, balanced for WG/gool)
-        // applies otherwise.
-        if let Some(n) = nonempty(&a.noize).filter(|n| *n != "auto") {
-            args.push("--noize".into());
-            args.push(n.into());
-        }
-        // HTTP/3 handshake prefix (networks that cut plain UDP flows).
-        if let Some(o) = nonempty(&a.opener).filter(|o| *o != "auto") {
-            args.push("--opener".into());
-            args.push(o.into());
-        }
-        // Exit-country filter (e.g. "DE,SE" allow-only, or "!IR,RU" block).
-        if let Some(e) = nonempty(&a.exit_loc) {
-            args.push("--exit-loc".into());
-            args.push(e.into());
-        }
-        if let Some(v) = via {
-            args.push("--handshake-via".into());
-            args.push(v.into());
-        }
-        if let Some(r) = nonempty(&a.route_direct) {
-            args.push("--route-direct".into());
-            args.push(r.into());
-        }
-        if a.tor == Some(true) {
-            args.push("--tor".into());
-        }
-        if a.psiphon == Some(true) {
-            args.push("--psiphon".into());
-        }
-        if a.fragment == Some(true) {
-            args.push("--fragment".into());
-        }
-        // Relay through an existing local proxy: on networks where
-        // Cloudflare's WARP API is cut (Iran), registration and all dials
-        // go through this. Verified: masque + socks5 relay → WARP exit DE.
-        if let Some(u) = nonempty(&a.upstream) {
-            args.push("--upstream".into());
-            args.push(u.into());
-        }
-        // Raw escape hatch for parity with anything the curated fields
-        // don't cover. Appended BEFORE the app-owned flags below, so
-        // --bind/--http-proxy/--config always win even if repeated here.
-        if let Some(extra) = nonempty(&a.extra_args) {
-            args.extend(extra.split_whitespace().map(str::to_string));
-        }
-        args.push("--bind".into());
-        args.push(format!("127.0.0.1:{socks_port}"));
-        args.push("--http-proxy".into());
-        args.push(format!("127.0.0.1:{http_port}"));
-        args.push("--config".into());
-        args.push(identity.to_string_lossy().to_string());
-        (identity, args, 60)
+        // 90s: gateway scan + WARP registration + Tor/Psiphon bootstrap
+        // on a filtered network routinely exceeds the old 60s.
+        (identity, args, 90)
     } else {
         let cfg = config::xray::config(node, settings, socks_port)?;
         let config_path = cfg_dir.join(format!("{}.json", node.id));
@@ -717,19 +1194,53 @@ fn dest_parent(p: &Path) -> PathBuf {
     p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
 }
 
+
+/// Strip ANSI CSI escape sequences (sing-box colourises FATAL/WARN even
+/// when piped) so UI logs and error messages stay readable.
+pub fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ params final-byte; also swallow a lone ESC x.
+            match chars.next() {
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn spawn_drain<R>(
-    reader: R,
+    mut reader: R,
     tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
     _tag: &'static str,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.trim().is_empty() {
-                continue;
+        use tokio::io::AsyncReadExt;
+        // Chunked reads, not lines(): an interactive prompt without a
+        // trailing newline (Aether's menu) must surface in the log
+        // within a second, not sit in a line buffer until EOF.
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        async fn emit(raw: &[u8], tail: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>) {
+            let line = strip_ansi(&String::from_utf8_lossy(raw));
+            let line = line.trim().to_string();
+            if line.is_empty() {
+                return;
             }
             let lower = line.to_ascii_lowercase();
             if lower.contains("error") || lower.contains("fatal") || lower.contains("failed") {
@@ -745,7 +1256,53 @@ fn spawn_drain<R>(
             }
             t.push(line);
         }
+        loop {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(700),
+                reader.read(&mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=pos).collect();
+                        emit(&line, tail.clone()).await;
+                    }
+                }
+                Err(_) => {
+                    // Idle with a partial line buffered: flush it (prompt).
+                    if !buf.is_empty() {
+                        let line = std::mem::take(&mut buf);
+                        emit(&line, tail.clone()).await;
+                    }
+                }
+            }
+        }
+        if !buf.is_empty() {
+            emit(&buf, tail.clone()).await;
+        }
     });
+}
+
+/// Last `n` tail lines in chronological order, after a short grace
+/// period so the drain tasks can flush the core's final words (exit
+/// races the drain; without the grace the error loses its reason, and
+/// without re-reversing it reads backwards).
+async fn tail_suffix(
+    tail: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    n: usize,
+) -> String {
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    let lines = tail.lock().await;
+    let start = lines.len().saturating_sub(n);
+    let last: Vec<&str> = lines[start..].iter().map(|s| s.as_str()).collect();
+    if last.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", last.join(" | "))
+    }
 }
 
 /// One SOCKS5 no-auth greeting; true only when the listener answers as a
@@ -780,33 +1337,30 @@ pub async fn wait_for_socks_ports(
     child: &mut Child,
     tail: &std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
 ) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + timeout;
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
     let mut pending: Vec<u16> = ports.to_vec();
+    let mut last_progress = started;
     loop {
-        // Fail fast with the core's own last words instead of hanging.
         if let Ok(Some(status)) = child.try_wait() {
-            let lines = tail.lock().await;
-            let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
-            bail!(
-                "core exited early ({status}){}",
-                if last.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", last.join(" | "))
-                }
-            );
+            bail!("core exited early ({status}){}", tail_suffix(tail, 6).await);
         }
         if tokio::time::Instant::now() >= deadline {
-            let lines = tail.lock().await;
-            let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
+            let suffix = tail_suffix(tail, 6).await;
+            // Name the likely hang when the tail shows it.
+            let lower = suffix.to_ascii_lowercase();
+            let hint = if lower.contains("psiphon") && lower.contains("waiting") {
+                " (Psiphon is still bootstrapping inside the tunnel)"
+            } else if lower.contains("tor is waiting") || lower.contains("tor") && lower.contains("waiting") {
+                " (Tor is still bootstrapping inside the tunnel)"
+            } else if suffix.contains('?') {
+                " (the core appears to be waiting at an interactive prompt)"
+            } else {
+                ""
+            };
             bail!(
-                "core did not serve SOCKS5 on port(s) {pending:?} within {}s{}",
-                timeout.as_secs(),
-                if last.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", last.join(" | "))
-                }
+                "core did not serve SOCKS5 on port(s) {pending:?} within {}s{hint}{suffix}",
+                timeout.as_secs()
             );
         }
         let mut still = Vec::new();
@@ -818,6 +1372,23 @@ pub async fn wait_for_socks_ports(
         pending = still;
         if pending.is_empty() {
             return Ok(());
+        }
+        // Progress lines during a long start (Aether scan / Tor /
+        // Psiphon bootstrap): the user sees it is alive and what the
+        // core last said, instead of a silent Connecting spinner.
+        if last_progress.elapsed() >= std::time::Duration::from_secs(15) {
+            last_progress = tokio::time::Instant::now();
+            let lines = tail.lock().await;
+            let last = lines.last().cloned().unwrap_or_default();
+            log::info!(
+                "still waiting for core SOCKS5 on {pending:?} ({}s elapsed){}",
+                started.elapsed().as_secs(),
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — last core line: {last}")
+                }
+            );
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
@@ -833,16 +1404,7 @@ pub async fn wait_child_alive(
     let deadline = tokio::time::Instant::now() + window;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
-            let lines = tail.lock().await;
-            let last: Vec<&str> = lines.iter().rev().take(4).map(|s| s.as_str()).collect();
-            bail!(
-                "core exited early ({status}){}",
-                if last.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", last.join(" | "))
-                }
-            );
+            bail!("core exited early ({status}){}", tail_suffix(tail, 6).await);
         }
         if tokio::time::Instant::now() >= deadline {
             return Ok(());
@@ -977,5 +1539,139 @@ mod tests {
             }
         });
         assert!(socks5_handshake_ok(port).await);
+    }
+    #[test]
+    fn strip_ansi_removes_colour_codes() {
+        assert_eq!(
+            super::strip_ansi("\u{1b}[31mFATAL\u{1b}[0m[0000] boom\r"),
+            "FATAL[0000] boom"
+        );
+    }
+
+    fn aether_opts(protocol: &str) -> crate::models::AetherOptions {
+        crate::models::AetherOptions {
+            protocol: Some(protocol.into()),
+            transport: Some("h2".into()),
+            scan: Some("balanced".into()),
+            ip: Some("v6".into()),
+            peer: Some("162.159.192.1:443".into()),
+            noize: Some("gfw".into()),
+            opener: Some("stun".into()),
+            exit_loc: Some("de,se".into()),
+            handshake_via: Some("DE".into()),
+            route_direct: Some("example.com".into()),
+            tor: Some(true),
+            psiphon: Some(true),
+            psiphon_region: Some("de".into()),
+            psiphon_mode: Some("cdn".into()),
+            tor_bridges: Some(true),
+            fragment: Some(true),
+            upstream: Some("socks5://127.0.0.1:1080".into()),
+            extra_args: Some("--bind 127.0.0.1:1 --dns 1.1.1.1".into()),
+        }
+    }
+
+    #[test]
+    fn aether_arg_matrix_no_invalid_combos() {
+        let identity = std::path::Path::new("/tmp/aether-test.toml");
+        for protocol in ["masque", "wg", "gool", "mim"] {
+            let (args, warnings) = super::aether_args(
+                &aether_opts(protocol),
+                2280,
+                2281,
+                19001,
+                identity,
+            );
+            let has = |flag: &str| args.iter().any(|a| a == flag);
+            let value_of = |flag: &str| {
+                args.iter()
+                    .position(|a| a == flag)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+            };
+            // Protocol always explicit; quick-reconnect always on.
+            assert!(has(&format!("--{protocol}")), "{protocol}: {args:?}");
+            assert!(has("--quick-reconnect"), "{protocol}");
+            // App-managed extra --bind stripped; the real bind is last.
+            assert_eq!(value_of("--bind").as_deref(), Some("127.0.0.1:19001"), "{protocol}");
+            assert!(warnings.iter().any(|w| w.contains("--bind")), "{protocol}");
+            // Psiphon is the node exit in every mode; Tor beside it.
+            assert_eq!(value_of("--psiphon-bind").as_deref(), Some("127.0.0.1:2280"), "{protocol}");
+            assert_eq!(value_of("--psiphon-http").as_deref(), Some("127.0.0.1:2281"), "{protocol}");
+            assert_eq!(value_of("--psiphon-region").as_deref(), Some("DE"), "{protocol}");
+            assert_eq!(value_of("--psiphon-mode").as_deref(), Some("cdn"), "{protocol}");
+            assert!(has("--tor") && has("--tor-bridges"), "{protocol}");
+            assert!(has("--fragment") && has("--noize"), "{protocol}");
+            if protocol == "wg" {
+                // The exact exit-1 combo: handshake-via + WireGuard.
+                assert!(!has("--handshake-via"), "{args:?}");
+                assert!(!has("--h2") && !has("--h3"), "{args:?}");
+                assert!(!has("--opener"), "{args:?}");
+                assert!(warnings.iter().any(|w| w.contains("handshake-via")), "{warnings:?}");
+                assert_eq!(value_of("--ip").as_deref(), Some("v6"));
+            } else {
+                // MASQUE-family: via forces h3, suppresses ip, opener ok.
+                assert!(has("--handshake-via"), "{protocol}");
+                assert!(has("--h3") && !has("--h2"), "{protocol}: {args:?}");
+                assert!(!has("--ip"), "{protocol}");
+                assert!(has("--opener"), "{protocol}");
+            }
+        }
+    }
+
+    #[test]
+    fn aether_transport_defaults_and_tor_only_exit() {
+        let identity = std::path::Path::new("/tmp/aether-test.toml");
+        // Default masque: explicit --h3 (no interactive menu), WARP bind
+        // is the node port, HTTP neighbour present.
+        let (args, _) = super::aether_args(
+            &crate::models::AetherOptions::default(),
+            2280,
+            2281,
+            19001,
+            identity,
+        );
+        assert!(args.iter().any(|a| a == "--masque"));
+        assert!(args.iter().any(|a| a == "--h3"));
+        assert!(args.windows(2).any(|w| w == ["--bind", "127.0.0.1:2280"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--http-proxy", "127.0.0.1:2281"]));
+        // h2 chosen, no via: --h2 for masque/gool/mim.
+        for protocol in ["masque", "gool", "mim"] {
+            let opts = crate::models::AetherOptions {
+                protocol: Some(protocol.into()),
+                transport: Some("h2".into()),
+                ..Default::default()
+            };
+            let (args, _) = super::aether_args(&opts, 2280, 2281, 19001, identity);
+            assert!(args.iter().any(|a| a == "--h2"), "{protocol}: {args:?}");
+            assert!(!args.iter().any(|a| a == "--h3"), "{protocol}");
+        }
+        // Tor only: Tor owns the node port, WARP moves internal.
+        let opts = crate::models::AetherOptions {
+            protocol: Some("wg".into()),
+            tor: Some(true),
+            ..Default::default()
+        };
+        let (args, _) = super::aether_args(&opts, 2280, 2281, 19001, identity);
+        assert!(args.windows(2).any(|w| w == ["--tor-bind", "127.0.0.1:2280"]));
+        assert!(args.windows(2).any(|w| w == ["--tor-http", "127.0.0.1:2281"]));
+        assert!(args.windows(2).any(|w| w == ["--bind", "127.0.0.1:19001"]));
+        assert!(!args.iter().any(|a| a == "--http-proxy"));
+        // Psiphon companion need: layer or region via (masque-family).
+        assert!(super::aether_needs_psiphon_bin(&crate::models::AetherOptions {
+            psiphon: Some(true),
+            ..Default::default()
+        }));
+        assert!(super::aether_needs_psiphon_bin(&crate::models::AetherOptions {
+            handshake_via: Some("DE".into()),
+            ..Default::default()
+        }));
+        assert!(!super::aether_needs_psiphon_bin(&crate::models::AetherOptions {
+            protocol: Some("wg".into()),
+            handshake_via: Some("DE".into()),
+            ..Default::default()
+        }));
     }
 }

@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Activity, Check, Cloud, Copy, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
-import type { AetherOptions, CoreEngine, ProxyNode, SubscriptionSource } from '../types/proxy';
+import { effectiveCore, type AetherOptions, type CoreEngine, type ProxyNode, type SubscriptionSource } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ImportProfileModal } from './ImportProfileModal';
 import { parseProxyUri } from '../data/nodes';
@@ -191,6 +191,8 @@ const AetherFields: React.FC<{
   onChange: (patch: Partial<AetherOptions>) => void;
 }> = ({ value, onChange }) => {
   const viaSet = Boolean(value.handshakeVia?.trim());
+  const isWg = (value.protocol ?? 'masque') === 'wg';
+  const bothLayers = value.tor === true && value.psiphon === true;
   return (
     <div className="grid grid-cols-2 gap-3">
       <AetherSection title="Connection">
@@ -249,7 +251,7 @@ const AetherFields: React.FC<{
         <AetherText
           label="Handshake via (optional)"
           placeholder="DE  —  or  socks5://user:pass@host:port"
-          hint="H3 handshake through a helper abroad, then full-speed direct. Forces HTTP/3; ignores IP version."
+          hint="MASQUE/Gool/MIM only — WireGuard has no HTTP/3 handshake, so it is dropped there. Forces HTTP/3; ignores IP version."
           value={value.handshakeVia ?? ''}
           onChange={(v) => onChange({ handshakeVia: v })}
         />
@@ -282,15 +284,38 @@ const AetherFields: React.FC<{
       <AetherSection title="Extra layers">
         <AetherCheck
           label="Tor inside the tunnel"
-          hint="aether → WARP → tor → internet; tor proxy served locally on 127.0.0.1:1820"
+          hint="aether → WARP → Tor → internet. This node's traffic exits via Tor. TCP only — no UDP, not for games; expect slow bootstrap."
           checked={value.tor === true}
           onChange={(v) => onChange({ tor: v })}
         />
         <AetherCheck
           label="Psiphon inside the tunnel"
-          hint="aether → WARP → psiphon → internet — needs psiphon-tunnel-core, fetched automatically with the Aether core"
+          hint="aether → WARP → Psiphon → internet. This node's traffic exits via Psiphon. TCP only — no UDP, not for games. Companion binary is fetched/repaired automatically."
           checked={value.psiphon === true}
           onChange={(v) => onChange({ psiphon: v })}
+        />
+        <AetherCheck
+          label="Tor bridges immediately"
+          hint="Skip direct Tor relays and use bridges from the start (only with Tor on). Custom bridge lines / pluggable transports go in Extra arguments."
+          checked={value.torBridges === true}
+          onChange={(v) => onChange({ torBridges: v })}
+        />
+        <AetherText
+          label="Psiphon exit country (optional)"
+          placeholder="DE"
+          hint="Two-letter country code for the Psiphon exit. Empty = Psiphon picks."
+          value={value.psiphonRegion ?? ''}
+          onChange={(v) => onChange({ psiphonRegion: v })}
+        />
+        <AetherSelect
+          label="Psiphon mode"
+          value={value.psiphonMode ?? 'auto'}
+          options={[
+            { value: 'auto', label: 'Auto — default' },
+            { value: 'cdn', label: 'CDN fronting' },
+            { value: 'direct', label: 'Direct' },
+          ]}
+          onChange={(v) => onChange({ psiphonMode: v })}
         />
       </AetherSection>
 
@@ -306,10 +331,28 @@ const AetherFields: React.FC<{
         </div>
       </AetherSection>
 
-      {viaSet && (
+      {viaSet && !isWg && (
         <p className="col-span-2 -mt-1 text-[10px] text-[#A3E635]">
           Handshake via is set: HTTP/3 is forced and the IP version choice is ignored — Aether
           rejects the two together.
+        </p>
+      )}
+      {viaSet && isWg && (
+        <p className="col-span-2 -mt-1 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2.5 py-2 text-[10px] text-[#FCD34D]">
+          Handshake via does not work with WireGuard (it hands over an HTTP/3 connection, which
+          WireGuard does not have) — it will be dropped with a warning. Switch the protocol to
+          MASQUE, Gool or MIM to use it.
+        </p>
+      )}
+      {isWg && (
+        <p className="col-span-2 -mt-1 text-[10px] text-[#8B97AA]">
+          WireGuard ignores the MASQUE transport (HTTP/2/HTTP/3) and handshake-prefix choices.
+        </p>
+      )}
+      {bothLayers && (
+        <p className="col-span-2 -mt-1 rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-2.5 py-2 text-[10px] text-[#FCD34D]">
+          Tor and Psiphon are both on: this node exits via Psiphon and Tor is not in the routed
+          path. Enable only one for a single clear exit. Neither carries UDP.
         </p>
       )}
     </div>
@@ -335,6 +378,9 @@ const EditNodeModal: React.FC<{
 
   const inputCls =
     'mt-1 h-9 w-full rounded-md border border-[#242E3F] bg-[#07090D] px-3 text-xs text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none';
+  const realitySelected =
+    node.manualFields?.tls === 'reality' || /[?&]security=reality/i.test(link);
+  const showRealityWarning = realitySelected && core === 'sing-box';
 
   const handleSave = async () => {
     // Aether has no server host — only the protocol-based engines need one.
@@ -353,6 +399,10 @@ const EditNodeModal: React.FC<{
         region,
         core,
         aether: core === 'aether' ? aether : node.aether,
+        gamingReady:
+          core === 'aether' && (aether.tor === true || aether.psiphon === true)
+            ? false
+            : node.gamingReady,
       };
       if (link.trim()) {
         const parsed = parseProxyUri(link.trim());
@@ -451,6 +501,12 @@ const EditNodeModal: React.FC<{
               </>
             )}
           </div>
+          {showRealityWarning && (
+            <div className="rounded-md border border-[#F59E0B]/40 bg-[#F59E0B]/10 px-3 py-2 text-xs text-[#FCD34D]">
+              This is a Reality config: it will run on Xray regardless of the selected core,
+              because sing-box-extended Reality is broken. The node list shows the effective core.
+            </div>
+          )}
           {core === 'aether' ? (
             <AetherFields
               value={aether}
@@ -530,7 +586,7 @@ const AetherModal: React.FC<{
         latencyMs: 0,
         lossPercent: 0,
         loadPercent: 0,
-        gamingReady: true,
+        gamingReady: !(aether.tor === true || aether.psiphon === true),
         source: 'manual',
         aether,
       };
@@ -854,9 +910,9 @@ export const NodesView: React.FC<NodesViewProps> = ({
                     )}
                   </td>
                   <td className="px-4 py-3 font-mono text-[11px] text-[#CBD5E1]">
-                    {node.core === 'aether'
-                      ? `WARP · ${node.aether?.protocol ?? 'masque'}`
-                      : `${node.protocol} · ${node.core}`}
+                    {effectiveCore(node) === 'aether'
+                      ? `WARP · ${node.aether?.protocol ?? 'masque'}${node.aether?.psiphon ? ' · Psiphon' : node.aether?.tor ? ' · Tor' : ''}`
+                      : `${node.protocol} · ${effectiveCore(node)}`}
                   </td>
                   <td className="px-4 py-3 font-mono text-[10px] uppercase text-[#8B97AA]">
                     {node.source || 'preset'}

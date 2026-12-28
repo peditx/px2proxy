@@ -36,6 +36,8 @@ impl StoreFile {
         let mut changed = false;
         // v0.3.25: Discord merged into one catalog service.
         changed |= store.migrate_legacy_service_ids();
+        // Clean duplicate favorites persisted by bulk-organize races.
+        changed |= store.dedupe_favorites();
         // Repair duplicate node ids persisted by the old subscription sync
         // (distinct configs collapsed onto one id): first keeps the id so
         // active/app assignments keep pointing at the same node.

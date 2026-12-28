@@ -199,6 +199,19 @@ pub struct ManualProtocolFields {
     /// TLS certificate pin (pinSHA256= in hysteria2 links, pcs= in vless).
     #[serde(default)]
     pub pin_sha256: Option<String>,
+    /// Shadowsocks SIP003 plugin (obfs-local / v2ray-plugin).
+    #[serde(default)]
+    pub plugin: Option<String>,
+    /// Shadowsocks SIP003 plugin options (raw `k=v;k=v` string).
+    #[serde(default)]
+    pub plugin_opts: Option<String>,
+    /// Hysteria2 port-hopping ranges, comma-separated as in share links
+    /// (`mport=443,5000-6000`); emitted as sing-box `server_ports`.
+    #[serde(default)]
+    pub server_ports: Option<String>,
+    /// Hysteria2 hop interval (e.g. "30s"); sing-box `hop_interval`.
+    #[serde(default)]
+    pub hop_interval: Option<String>,
     /// Raw original link/config for re-import & editing.
     pub raw: Option<String>,
 }
@@ -248,6 +261,16 @@ pub struct AetherOptions {
     /// Carry Psiphon inside the tunnel.
     #[serde(default)]
     pub psiphon: Option<bool>,
+    /// Psiphon exit country (ISO code, e.g. "DE") — `--psiphon-region`.
+    #[serde(default)]
+    pub psiphon_region: Option<String>,
+    /// Psiphon mode: auto | cdn | direct — `--psiphon-mode`.
+    #[serde(default)]
+    pub psiphon_mode: Option<String>,
+    /// Tor: go straight to bridges (`--tor-bridges`) for networks that
+    /// block plain Tor relays.
+    #[serde(default)]
+    pub tor_bridges: Option<bool>,
     /// Fragment the TLS ClientHello (helps where the firewall resets
     /// ClientHellos to cloudflareclient.com — e.g. Iran's).
     #[serde(default)]
@@ -769,6 +792,42 @@ impl Store {
         }
         self.node_socks_ports = keep;
         self.node_socks_ports != before
+    }
+
+    /// Stable-unique the favorites list (first occurrence wins, order
+    /// kept). Duplicates came from bulk organize racing optimistic
+    /// toggles; they rendered twice on the dashboard and broke its grid.
+    /// Returns true when anything changed.
+    pub fn dedupe_favorites(&mut self) -> bool {
+        let before = self.favorites.clone();
+        let mut seen = std::collections::HashSet::new();
+        self.favorites
+            .retain(|f| !f.trim().is_empty() && seen.insert(f.clone()));
+        self.favorites != before
+    }
+
+    /// Idempotent add-only favorites (bulk organize): already-starred
+    /// and repeated ids are no-ops, never a toggle-off.
+    pub fn add_favorites(&mut self, ids: &[String]) -> bool {
+        let mut changed = self.dedupe_favorites();
+        for id in ids {
+            if !id.trim().is_empty() && !self.favorites.contains(id) {
+                self.favorites.push(id.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Toggle one favorite, cleaning duplicates first; removing drops
+    /// every copy, adding never duplicates.
+    pub fn toggle_favorite(&mut self, id: &str) {
+        self.dedupe_favorites();
+        if self.favorites.iter().any(|f| f == id) {
+            self.favorites.retain(|f| f != id);
+        } else if !id.trim().is_empty() {
+            self.favorites.push(id.to_string());
+        }
     }
 
     /// Merge retired catalog ids into their replacement. Discord used to be
@@ -1386,5 +1445,28 @@ mod tests {
         let mut ok = ProxySettings::default();
         ok.direct_dns = "1.1.1.1:5353".into();
         assert!(ok.validate().is_ok());
+    }
+    #[test]
+    fn favorites_dedupe_toggle_and_bulk_add() {
+        let mut store = Store::default();
+        store.favorites = vec![
+            "steam".into(),
+            "discord".into(),
+            "steam".into(),
+            "".into(),
+            "discord".into(),
+        ];
+        assert!(store.dedupe_favorites());
+        assert_eq!(store.favorites, vec!["steam".to_string(), "discord".into()]);
+        assert!(!store.dedupe_favorites());
+        store.favorites.push("steam".into());
+        store.toggle_favorite("steam");
+        assert_eq!(store.favorites, vec!["discord".to_string()]);
+        store.toggle_favorite("steam");
+        store.toggle_favorite("steam");
+        assert_eq!(store.favorites, vec!["discord".to_string()]);
+        assert!(store.add_favorites(&["steam".into(), "steam".into(), "discord".into()]));
+        assert_eq!(store.favorites, vec!["discord".to_string(), "steam".into()]);
+        assert!(!store.add_favorites(&["steam".into()]));
     }
 }

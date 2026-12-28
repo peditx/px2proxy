@@ -1321,6 +1321,15 @@ pub async fn save_node(
     node: ProxyNode,
 ) -> Result<FullState, String> {
     let before = conn_snapshot(&state).await;
+    let mut node = node;
+    // Tor/Psiphon exits are TCP-only: never advertise gaming/UDP.
+    if node
+        .aether
+        .as_ref()
+        .is_some_and(|a| a.tor == Some(true) || a.psiphon == Some(true))
+    {
+        node.gaming_ready = false;
+    }
     {
         let mut store = state.store.write().await;
         match store.nodes.iter_mut().find(|n| n.id == node.id) {
@@ -1780,7 +1789,7 @@ async fn connect_inner(
             status: status_kind,
             node_id: Some(node.id.clone()),
             node_name: Some(node.name.clone()),
-            core: Some(format!("{:?}", node.core)),
+            core: Some(format!("{:?}", crate::config::engine_for_node(&node))),
             reconnect_attempt,
             reconnect_reason,
             kill_switch_active: state
@@ -1920,10 +1929,14 @@ async fn connect_inner(
     let tun_mode = settings.tun_mode;
     let mut active_in_main = false;
     if !singbox_nodes.is_empty() || tun_mode == TunMode::Wintun {
-        let external_running: Vec<(String, u16)> = node_socks
+        let external_running: Vec<(String, u16, String)> = node_socks
             .iter()
-            .filter(|(id, _)| external_nodes.iter().any(|(n, _)| &n.id == *id))
-            .map(|(id, p)| (id.clone(), *p))
+            .filter_map(|(id, p)| {
+                external_nodes
+                    .iter()
+                    .find(|(n, _)| &n.id == id)
+                    .map(|(n, _)| (id.clone(), *p, n.host.clone()))
+            })
             .collect();
         match engine::start_singbox_multi(
             &singbox_nodes,
@@ -2184,7 +2197,7 @@ async fn connect_inner(
         reconnect_reason,
         node_id: Some(node.id.clone()),
         node_name: Some(node.name.clone()),
-        core: Some(format!("{:?}", node.core)),
+        core: Some(format!("{:?}", crate::config::engine_for_node(&node))),
         started_at_ms: Some(started_at),
         error: None,
         exit_ip: None,
@@ -2987,7 +3000,11 @@ pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, S
             if let Some(n) = store.nodes.iter_mut().find(|n| n.id == r.node_id) {
                 n.latency_ms = r.latency_ms;
                 n.loss_percent = r.loss_percent;
-                n.gaming_ready = r.udp_ok;
+                n.gaming_ready = r.udp_ok
+                    && !n
+                        .aether
+                        .as_ref()
+                        .is_some_and(|a| a.tor == Some(true) || a.psiphon == Some(true));
             }
         }
     }
@@ -3174,12 +3191,22 @@ pub async fn scan_folder(
 pub async fn toggle_favorite(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
-        match store.favorites.iter().position(|f| *f == id) {
-            Some(pos) => {
-                store.favorites.remove(pos);
-            }
-            None => store.favorites.push(id),
-        }
+        store.toggle_favorite(&id);
+    }
+    state.save_store().await.map_err(err)?;
+    full_state(&state).await
+}
+
+/// Add-only favorites for bulk organize (scanner): idempotent, so a
+/// repeated/already-starred id can never toggle off or duplicate.
+#[tauri::command]
+pub async fn add_favorites(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<FullState, String> {
+    {
+        let mut store = state.store.write().await;
+        store.add_favorites(&ids);
     }
     state.save_store().await.map_err(err)?;
     full_state(&state).await

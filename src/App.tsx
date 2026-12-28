@@ -206,8 +206,9 @@ export default function App() {
       setSettings(fs.store.settings);
       activeNodeIdRef.current = fs.store.activeNodeId;
       setActiveNodeId(fs.store.activeNodeId);
-      favoritesRef.current = fs.store.favorites ?? [];
-      setFavorites(fs.store.favorites ?? []);
+      const dedupedFavorites = [...new Set((fs.store.favorites ?? []).filter(Boolean))];
+      favoritesRef.current = dedupedFavorites;
+      setFavorites(dedupedFavorites);
     }
     setNodes(fs.store.nodes);
     setSubscriptions(fs.store.subscriptions);
@@ -579,9 +580,10 @@ export default function App() {
 
   const handleToggleFavorite = useCallback(
     async (id: string) => {
-      const next = favoritesRef.current.includes(id)
-        ? favoritesRef.current.filter((f) => f !== id)
-        : [...favoritesRef.current, id];
+      const current = [...new Set(favoritesRef.current.filter(Boolean))];
+      const next = current.includes(id)
+        ? current.filter((f) => f !== id)
+        : [...current, id];
       favoritesRef.current = next;
       setFavorites(next);
       try {
@@ -719,23 +721,27 @@ export default function App() {
   const handleOrganizeDetected = useCallback(
     async (existingIds: string[], newApps: ServiceApp[]) => {
       try {
-        for (const app of newApps) {
-          applyFull(await api.addCustomApp(app));
-        }
-        const ids = [...existingIds, ...newApps.map((a) => a.id)];
-        // Scan only ORGANIZES: detected apps are added to the catalog and starred
-        // into Favorites for categorization. Routing is deliberately NOT applied
-        // here — the user sets it per app in the catalog, so a scan can never turn
-        // split-tunnel into a full tunnel by proxying everything at once.
-        const toFavorite = ids.filter((id) => !favorites.includes(id));
-        for (const id of toFavorite) {
-          applyFull(await api.toggleFavorite(id));
-        }
+        await enqueueMutation(async () => {
+          for (const app of newApps) {
+            applyFull(await api.addCustomApp(app));
+          }
+          const ids = [...new Set([...existingIds, ...newApps.map((a) => a.id)].filter(Boolean))];
+          // Scan only ORGANIZES: detected apps are added to the catalog and
+          // starred into Favorites for categorization. Routing is
+          // deliberately NOT applied here. Add-only + idempotent on the
+          // backend, so repeated/already-starred ids never toggle off or
+          // duplicate (the old per-id toggle loop did both).
+          const next = [...new Set([...favoritesRef.current, ...ids])];
+          favoritesRef.current = next;
+          setFavorites(next);
+          applyFull(await api.addFavorites(ids));
+        });
       } catch (e) {
         showWindowHint(String(e));
+        void reload();
       }
     },
-    [applyFull, showWindowHint, favorites],
+    [applyFull, enqueueMutation, reload, showWindowHint],
   );
 
   const handleProbeNodes = useCallback(async () => {
