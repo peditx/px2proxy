@@ -35,6 +35,54 @@ fn embed_frontend() {
     std::fs::write(out, code).expect("write embedded frontend asset table");
 }
 
+fn sha256_hex(path: &std::path::Path) -> String {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)
+        .unwrap_or_else(|e| panic!("bundling cores: cannot open {}: {e}", path.display()));
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .unwrap_or_else(|e| panic!("bundling cores: cannot read {}: {e}", path.display()));
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn extract_zip(zip_path: &std::path::Path, dest_dir: &std::path::Path) {
+    let file = std::fs::File::open(zip_path)
+        .unwrap_or_else(|e| panic!("bundling cores: cannot open {}: {e}", zip_path.display()));
+    let mut archive = zip::ZipArchive::new(file)
+        .unwrap_or_else(|e| panic!("bundling cores: bad zip {}: {e}", zip_path.display()));
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .unwrap_or_else(|e| panic!("bundling cores: zip entry {i}: {e}"));
+        let Some(rel) = entry.enclosed_name() else {
+            continue; // skip entries that would escape dest_dir
+        };
+        let out = dest_dir.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).expect("create extract dir");
+        } else {
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent).expect("create extract parent dir");
+            }
+            let mut f = std::fs::File::create(&out).expect("create extracted file");
+            std::io::copy(&mut entry, &mut f).expect("extract file");
+        }
+    }
+}
+
 /// Bundle the pinned Xray + sing-box-extended (+ wintun.dll) into the
 /// installer so a fresh install works with NO core download (GitHub is
 /// throttled/blocked on some networks). PattN/Aether stay download-only.
@@ -71,15 +119,17 @@ fn bundle_cores() {
         };
         run("curl.exe", &["-fL".into(), "--retry".into(), "5".into(), "-o".into(),
             zip.to_string_lossy().into(), url]);
-        // Verify pinned SHA-256 via PowerShell.
-        let ps = format!(
-            "$h=(Get-FileHash -Algorithm SHA256 '{}').Hash.ToLower(); if($h -ne '{}'){{Write-Error \"sha256 mismatch $h\"; exit 1}}",
-            zip.display(), sha);
-        run("powershell.exe", &["-NoProfile".into(), "-Command".into(), ps]);
+        // Verify pinned SHA-256 in pure Rust (no PowerShell/Get-FileHash,
+        // which is missing on some builder images).
+        let got = sha256_hex(&zip);
+        assert_eq!(
+            got, sha,
+            "bundling cores: {asset} sha256 mismatch: got {got}, expected {sha}"
+        );
         let tmp = cores.join(".extract");
         let _ = std::fs::remove_dir_all(&tmp);
-        let ps = format!("Expand-Archive -Force '{}' '{}'", zip.display(), tmp.display());
-        run("powershell.exe", &["-NoProfile".into(), "-Command".into(), ps]);
+        std::fs::create_dir_all(&tmp).expect("create extract dir");
+        extract_zip(&zip, &tmp);
         // Find exe + wintun.dll anywhere in the archive tree.
         fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
             for e in std::fs::read_dir(dir).ok()?.flatten() {

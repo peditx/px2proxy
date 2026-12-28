@@ -14,6 +14,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# build.rs bundles pinned cores: pure-Rust SHA-256 + unzip, no PowerShell
+# (Get-FileHash/Expand-Archive are not present on every builder image).
+sha2 = "0.11"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
