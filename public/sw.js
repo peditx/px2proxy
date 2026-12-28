@@ -10,7 +10,8 @@
  * for navigations so a new app version is picked up immediately, and
  * cache-first for static assets (hashed by Vite, immutable).
  */
-const CACHE = 'px2proxy-remote-v1';
+// v2: purge the pre-safe-area-fix shell/manifest from installed PWAs.
+const CACHE = 'px2proxy-remote-v2';
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {

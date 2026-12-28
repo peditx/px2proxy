@@ -1,7 +1,18 @@
-//! LAN Remote: the full px2proxy UI served from an embedded HTTP server
-//! on a user-chosen port, with `/api/<command>` bridged to the exact same
+//! LAN Remote: the full px2proxy UI served from an embedded server on a
+//! user-chosen port, with `/api/<command>` bridged to the exact same
 //! backend command functions the desktop webview calls. No second state,
 //! no second implementation.
+//!
+//! HTTPS (default on): a locally generated CA + server certificate
+//! (persisted under `<data_dir>/remote-tls/`) make the Remote UI a
+//! secure context on the phone — required for PWA install — once the
+//! user installs the CA on the device. One port serves both protocols:
+//! the first byte decides (TLS ClientHello 0x16 -> rustls, anything
+//! else -> plain HTTP). Plain HTTP stays as the bootstrap/fallback
+//! path: it serves the CA download at `/px2proxy-ca.crt` (a phone
+//! cannot fetch the CA over HTTPS it does not trust yet) and the same
+//! UI for devices where the CA is not installed. QR/URLs point at
+//! HTTPS whenever it is enabled.
 //!
 //! Trust model (PeDram's call): the LAN/router is the security boundary,
 //! so the token is OPTIONAL. When set, it guards `/api/*` (the data and
@@ -15,9 +26,10 @@ use crate::state::AppState;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/remote_assets.rs"));
@@ -40,6 +52,14 @@ pub struct RemoteStatus {
     pub chosen_url: String,
     /// False when the chosen host is no longer detected: warn, keep it.
     pub chosen_available: bool,
+    /// HTTPS (locally generated CA) on the same port. `urls` and
+    /// `chosen_url` follow this scheme; plain HTTP remains available
+    /// on the port as CA bootstrap / fallback either way.
+    pub https: bool,
+    /// Plain-HTTP CA download URL (`http://<host>:<port>/px2proxy-ca.crt`)
+    /// to open on the phone before the HTTPS address will verify.
+    /// Empty while HTTPS is off.
+    pub ca_url: String,
     pub token_required: bool,
     pub error: Option<String>,
     pub firewall: Option<String>,
@@ -48,6 +68,40 @@ pub struct RemoteStatus {
 struct Runtime {
     task: Option<tokio::task::JoinHandle<()>>,
     status: RemoteStatus,
+    /// SAN fingerprint the running server certificate was issued for
+    /// (empty while HTTPS is off / not running). A changed LAN address
+    /// or chosen host changes the desired fingerprint, which forces a
+    /// listener restart + certificate regeneration on the next sync.
+    sans_fingerprint: String,
+}
+
+/// Plain-HTTP path that serves the local CA certificate for install on
+/// phones. Also answered over HTTPS (harmless; the CA cert is public).
+pub const CA_PATH: &str = "/px2proxy-ca.crt";
+
+fn scheme(https: bool) -> &'static str {
+    if https {
+        "https"
+    } else {
+        "http"
+    }
+}
+
+fn remote_url(https: bool, host: &str, port: u16) -> String {
+    format!("{}://{host}:{port}/", scheme(https))
+}
+
+/// The CA bootstrap is always plain HTTP: the phone does not trust the
+/// CA yet, so it cannot fetch it over the HTTPS it is about to enable.
+fn ca_download_url(host: &str, port: u16) -> String {
+    format!("http://{host}:{port}{CA_PATH}")
+}
+
+/// TLS records start with content type 0x16 (handshake); plain HTTP
+/// starts with an ASCII method letter. That one byte is the whole
+/// dual-protocol demultiplexer on the shared port.
+fn is_tls_client_hello(first_byte: u8) -> bool {
+    first_byte == 0x16
 }
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
@@ -62,6 +116,8 @@ fn blank_status() -> RemoteStatus {
         chosen_host: String::new(),
         chosen_url: String::new(),
         chosen_available: true,
+        https: true,
+        ca_url: String::new(),
         token_required: false,
         error: None,
         firewall: None,
@@ -88,8 +144,8 @@ pub fn status() -> RemoteStatus {
         st.urls = st
             .hosts
             .iter()
-            .map(|h| format!("http://{h}:{}/", st.port))
-            .chain(std::iter::once(format!("http://127.0.0.1:{}/", st.port)))
+            .map(|h| remote_url(st.https, h, st.port))
+            .chain(std::iter::once(remote_url(st.https, "127.0.0.1", st.port)))
             .collect();
     }
     let effective = if !st.chosen_host.is_empty() {
@@ -102,7 +158,12 @@ pub fn status() -> RemoteStatus {
     st.chosen_url = if effective.is_empty() {
         String::new()
     } else {
-        format!("http://{effective}:{}/", st.port)
+        remote_url(st.https, &effective, st.port)
+    };
+    st.ca_url = if st.https && !effective.is_empty() {
+        ca_download_url(&effective, st.port)
+    } else {
+        String::new()
     };
     st
 }
@@ -141,12 +202,20 @@ fn machine_hostname() -> Option<String> {
     ok.then_some(name)
 }
 
-fn set_status(status: RemoteStatus, task: Option<tokio::task::JoinHandle<()>>) {
+fn set_status(
+    status: RemoteStatus,
+    task: Option<tokio::task::JoinHandle<()>>,
+    sans_fingerprint: String,
+) {
     let mut guard = RUNTIME.lock().unwrap();
     if let Some(old) = guard.as_mut().and_then(|r| r.task.take()) {
         old.abort();
     }
-    *guard = Some(Runtime { task, status });
+    *guard = Some(Runtime {
+        task,
+        status,
+        sans_fingerprint,
+    });
 }
 
 /// Reconcile the server with persisted settings: start, stop, or restart
@@ -166,39 +235,62 @@ pub fn sync(
 }
 
 async fn sync_inner(app: tauri::AppHandle) {
-    let settings = {
+    let (settings, data_dir) = {
         let state = app.state::<AppState>();
         let store = state.store.read().await;
-        store.settings.clone()
+        (store.settings.clone(), state.data_dir.clone())
     };
     if !settings.remote_enabled {
         set_status(
             RemoteStatus {
                 port: settings.remote_port,
                 chosen_host: settings.remote_host.trim().to_string(),
+                https: settings.remote_https,
                 token_required: !settings.remote_token.is_empty(),
                 ..blank_status()
             },
             None,
+            String::new(),
         );
         return;
     }
-    // Already serving on this port: token/host are read live from the
-    // store per request, so only refresh the reported status and keep
-    // the listener. (Binding again first would fail AddrInUse against
-    // our own listener on every settings save.)
+    // Desired certificate SANs (HTTPS only). Recomputed on every sync
+    // so a DHCP move or a new chosen host is picked up at the next
+    // settings save / app start and the server cert is re-issued for
+    // the new set; the CA itself is persisted and never rotates, so
+    // phones that installed it keep trusting the new server cert.
+    let sans = if settings.remote_https {
+        desired_sans(
+            settings.remote_host.trim(),
+            &lan_ipv4s(),
+            machine_hostname().as_deref(),
+        )
+    } else {
+        Vec::new()
+    };
+    let fingerprint = sans_fingerprint(&sans);
+    // Already serving on this port with this scheme and certificate:
+    // token/host are read live from the store per request, so only
+    // refresh the reported status and keep the listener. (Binding
+    // again first would fail AddrInUse against our own listener on
+    // every settings save.) Toggling HTTPS, changing the port, or a
+    // changed SAN set falls through to a full restart below.
     {
         let mut guard = RUNTIME.lock().unwrap();
         if let Some(rt) = guard.as_mut() {
-            if rt.status.running && rt.status.port == settings.remote_port {
+            if rt.status.running
+                && rt.status.port == settings.remote_port
+                && rt.status.https == settings.remote_https
+                && rt.sans_fingerprint == fingerprint
+            {
                 rt.status.enabled = true;
                 rt.status.chosen_host = settings.remote_host.trim().to_string();
                 rt.status.token_required = !settings.remote_token.is_empty();
                 rt.status.error = None;
                 return;
             }
-            // Port changed (or not running): stop the old listener
-            // before binding the new one.
+            // Port/scheme/certificate changed (or not running): stop
+            // the old listener before binding the new one.
             if let Some(old) = rt.task.take() {
                 old.abort();
             }
@@ -220,24 +312,80 @@ async fn sync_inner(app: tauri::AppHandle) {
                     port: settings.remote_port,
                     urls: Vec::new(),
                     chosen_host: settings.remote_host.trim().to_string(),
+                    https: settings.remote_https,
                     token_required: !settings.remote_token.is_empty(),
                     error: Some(msg),
                     firewall: None,
                     ..blank_status()
                 },
                 None,
+                String::new(),
             );
             return;
         }
     };
+    // TLS material: load or generate the persisted CA + server cert.
+    // Failure is reported and the listener dropped — never a silent
+    // downgrade to plain HTTP when the user asked for HTTPS.
+    let (acceptor, ca_pem): (Option<tokio_rustls::TlsAcceptor>, Option<Arc<str>>) =
+        if settings.remote_https {
+            let dir = data_dir.clone();
+            let sans2 = sans.clone();
+            let result = tokio::task::spawn_blocking(move || ensure_tls(&dir, &sans2))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            match result {
+                Ok(material) => (
+                    Some(material.acceptor),
+                    Some(Arc::from(material.ca_pem.as_str())),
+                ),
+                Err(e) => {
+                    let msg = format!("remote: HTTPS setup failed: {e}");
+                    logs::record(LogLevel::Error, "remote", msg.clone());
+                    drop(listener);
+                    set_status(
+                        RemoteStatus {
+                            enabled: true,
+                            running: false,
+                            port: settings.remote_port,
+                            urls: Vec::new(),
+                            chosen_host: settings.remote_host.trim().to_string(),
+                            https: true,
+                            token_required: !settings.remote_token.is_empty(),
+                            error: Some(msg),
+                            firewall: None,
+                            ..blank_status()
+                        },
+                        None,
+                        String::new(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            // HTTPS off: still serve a previously generated CA at
+            // CA_PATH if one exists (phones may install it ahead of
+            // re-enabling HTTPS); never generate one while off.
+            let existing = std::fs::read_to_string(tls_dir(&data_dir).join("ca.crt"))
+                .ok()
+                .filter(|pem| pem.contains("BEGIN CERTIFICATE"));
+            (None, existing.map(|pem| Arc::from(pem.as_str())))
+        };
     let port = settings.remote_port;
+    let https = settings.remote_https;
     let firewall = ensure_firewall_rule(port).await;
-    let urls = lan_urls(port);
+    let urls = lan_urls(port, https);
     logs::record(
         LogLevel::Info,
         "remote",
         format!(
-            "remote UI listening on 0.0.0.0:{port} ({})",
+            "remote UI listening on 0.0.0.0:{port} ({}; {})",
+            if https {
+                "HTTPS + HTTP bootstrap/fallback on the same port"
+            } else {
+                "HTTP only"
+            },
             urls.join(", ")
         ),
     );
@@ -247,8 +395,10 @@ async fn sync_inner(app: tauri::AppHandle) {
             match listener.accept().await {
                 Ok((stream, _peer)) => {
                     let app = app2.clone();
+                    let acceptor = acceptor.clone();
+                    let ca_pem = ca_pem.clone();
                     tokio::spawn(async move {
-                        let _ = handle_conn(app, stream).await;
+                        handle_stream(app, stream, acceptor, ca_pem).await;
                     });
                 }
                 Err(e) => {
@@ -265,12 +415,14 @@ async fn sync_inner(app: tauri::AppHandle) {
             port,
             urls,
             chosen_host: settings.remote_host.trim().to_string(),
+            https,
             token_required: !settings.remote_token.is_empty(),
             error: None,
             firewall,
             ..blank_status()
         },
         Some(task),
+        fingerprint,
     );
 }
 
@@ -386,17 +538,296 @@ fn parse_ipconfig(text: &str) -> Vec<Ipv4Addr> {
     out
 }
 
-fn lan_urls(port: u16) -> Vec<String> {
+fn lan_urls(port: u16, https: bool) -> Vec<String> {
     let mut urls: Vec<String> = lan_ipv4s()
         .iter()
-        .map(|ip| format!("http://{ip}:{port}/"))
+        .map(|ip| remote_url(https, &ip.to_string(), port))
         .collect();
-    urls.push(format!("http://127.0.0.1:{port}/"));
+    urls.push(remote_url(https, "127.0.0.1", port));
     urls
 }
 
 // ---------------------------------------------------------------------------
-// Minimal HTTP/1.1 (one request per connection, Connection: close)
+// HTTPS: locally generated CA + server certificate, persisted under
+// `<data_dir>/remote-tls/` (ca.crt/ca.key, server.crt/server.key,
+// sans.txt). The CA is created once and kept forever — phones install
+// it once; the server certificate is re-issued whenever the SAN set
+// (chosen host, LAN IPs, hostname) changes or expiry approaches.
+// ---------------------------------------------------------------------------
+
+/// Server certificate lifetime. Apple platforms reject TLS server
+/// certificates valid longer than 825 days; stay under that.
+const SERVER_CERT_DAYS: i64 = 800;
+/// CA lifetime: long, so the one-time phone install keeps working.
+const CA_CERT_DAYS: i64 = 3650;
+/// Re-issue the server certificate when fewer than this many seconds
+/// of validity remain, instead of letting it expire under the user.
+const SERVER_CERT_RENEW_BEFORE_SEC: i64 = 7 * 24 * 3600;
+
+fn tls_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("remote-tls")
+}
+
+/// Every name/address the server certificate must be valid for: the
+/// user-chosen fixed host first, then all detected LAN IPs, the
+/// hostname and its `.local` form, and loopback. Sorted + deduped so
+/// the fingerprint is stable across detection order changes.
+fn desired_sans(chosen_host: &str, lan_ips: &[Ipv4Addr], hostname: Option<&str>) -> Vec<String> {
+    let mut sans: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let s = raw.trim().to_ascii_lowercase();
+        if !s.is_empty() && !sans.contains(&s) {
+            sans.push(s);
+        }
+    };
+    push(chosen_host);
+    for ip in lan_ips {
+        push(&ip.to_string());
+    }
+    if let Some(name) = hostname {
+        push(name);
+        push(&format!("{name}.local"));
+    }
+    push("localhost");
+    push("127.0.0.1");
+    sans.sort();
+    sans
+}
+
+fn sans_fingerprint(sans: &[String]) -> String {
+    sans.join("\n")
+}
+
+/// `sans.txt`: first line `expires=<unix>`, then one SAN per line.
+/// This is the fingerprint the persisted server certificate is
+/// checked against on every start.
+fn sans_file_contents(sans: &[String], expires_unix: i64) -> String {
+    format!("expires={expires_unix}\n{}\n", sans_fingerprint(sans))
+}
+
+fn parse_sans_file(text: &str) -> Option<(i64, Vec<String>)> {
+    let mut lines = text.lines();
+    let expires: i64 = lines
+        .next()?
+        .strip_prefix("expires=")?
+        .trim()
+        .parse()
+        .ok()?;
+    let mut sans: Vec<String> = lines
+        .map(|l| l.trim().to_ascii_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    sans.sort();
+    sans.dedup();
+    Some((expires, sans))
+}
+
+/// True when the persisted server certificate already covers exactly
+/// the desired SAN set and is not near expiry.
+fn server_cert_fresh(stored: Option<(i64, Vec<String>)>, sans: &[String], now_unix: i64) -> bool {
+    match stored {
+        Some((expires, stored_sans)) => {
+            stored_sans == sans && expires > now_unix + SERVER_CERT_RENEW_BEFORE_SEC
+        }
+        None => false,
+    }
+}
+
+fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let body: String = pem
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
+/// Write via a temp file + rename so a crash mid-write never leaves a
+/// torn certificate/key behind. Keys are owner-only on Unix; on
+/// Windows they live in the user's app-data directory.
+fn write_atomic(path: &Path, contents: &str, secret: bool) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+fn date_offset(days: i64) -> (i32, u8, u8) {
+    use chrono::Datelike;
+    let d = (chrono::Utc::now() + chrono::Duration::days(days)).date_naive();
+    (d.year(), d.month() as u8, d.day() as u8)
+}
+
+struct TlsMaterial {
+    acceptor: tokio_rustls::TlsAcceptor,
+    ca_pem: String,
+}
+
+/// Load the persisted CA, or create it on first use. Returns
+/// `(ca_cert_pem, ca_key_pem, created)`. A corrupt/unparseable pair
+/// is regenerated (phones must then re-install the CA) rather than
+/// bricking HTTPS forever.
+fn load_or_create_ca(dir: &Path) -> Result<(String, String, bool), String> {
+    let crt_path = dir.join("ca.crt");
+    let key_path = dir.join("ca.key");
+    if let (Ok(crt), Ok(key)) = (
+        std::fs::read_to_string(&crt_path),
+        std::fs::read_to_string(&key_path),
+    ) {
+        // Both must parse, and the certificate must parse as an issuer,
+        // before we trust the pair to sign a server certificate.
+        let parses = rcgen::KeyPair::from_pem(&key)
+            .ok()
+            .and_then(|k| rcgen::Issuer::from_ca_cert_pem(&crt, k).ok())
+            .is_some();
+        if parses {
+            return Ok((crt, key, false));
+        }
+        logs::record(
+            LogLevel::Warn,
+            "remote",
+            "remote-tls CA is unreadable/corrupt; generating a new CA (phones must re-install it)"
+                .to_string(),
+        );
+    }
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| format!("generate CA key: {e}"))?;
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "px2proxy Remote CA");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, "px2proxy");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    let (y, m, d) = date_offset(-1);
+    params.not_before = rcgen::date_time_ymd(y, m, d);
+    let (y, m, d) = date_offset(CA_CERT_DAYS);
+    params.not_after = rcgen::date_time_ymd(y, m, d);
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| format!("self-sign CA: {e}"))?;
+    let crt_pem = cert.pem();
+    let key_pem = key.serialize_pem();
+    write_atomic(&crt_path, &crt_pem, false)?;
+    write_atomic(&key_path, &key_pem, true)?;
+    logs::record(
+        LogLevel::Info,
+        "remote",
+        "generated local CA for Remote HTTPS (install ca.crt on phones once)".to_string(),
+    );
+    Ok((crt_pem, key_pem, true))
+}
+
+/// Ensure CA + server certificate for `sans` exist on disk and build
+/// the rustls acceptor. Blocking file/crypto work: call via
+/// `spawn_blocking`.
+// ring provider on purpose (matches reqwest, avoids the aws-lc-rs C
+// build); rustls deprecates it only over post-quantum key exchange,
+// which a LAN UI does not need.
+#[allow(deprecated)]
+fn ensure_tls(data_dir: &Path, sans: &[String]) -> Result<TlsMaterial, String> {
+    let dir = tls_dir(data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let (ca_pem, ca_key_pem, ca_created) = load_or_create_ca(&dir)?;
+
+    let server_crt_path = dir.join("server.crt");
+    let server_key_path = dir.join("server.key");
+    let sans_path = dir.join("sans.txt");
+    let now_unix = chrono::Utc::now().timestamp();
+    let stored = std::fs::read_to_string(&sans_path)
+        .ok()
+        .and_then(|text| parse_sans_file(&text));
+    let existing = (
+        std::fs::read_to_string(&server_crt_path).ok(),
+        std::fs::read_to_string(&server_key_path).ok(),
+    );
+    let reuse = !ca_created
+        && server_cert_fresh(stored, sans, now_unix)
+        && matches!(&existing, (Some(crt), Some(key))
+            if pem_to_der(crt).is_some() && rcgen::KeyPair::from_pem(key).is_ok());
+    let (server_pem, server_key_pem) = if reuse {
+        (existing.0.unwrap(), existing.1.unwrap())
+    } else {
+        let ca_key =
+            rcgen::KeyPair::from_pem(&ca_key_pem).map_err(|e| format!("load CA key: {e}"))?;
+        let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_pem, ca_key)
+            .map_err(|e| format!("parse CA certificate: {e}"))?;
+        let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| format!("generate server key: {e}"))?;
+        let mut params = rcgen::CertificateParams::new(sans.to_vec())
+            .map_err(|e| format!("certificate SANs {sans:?}: {e}"))?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "px2proxy Remote");
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
+        let (y, m, d) = date_offset(-1);
+        params.not_before = rcgen::date_time_ymd(y, m, d);
+        let (y, m, d) = date_offset(SERVER_CERT_DAYS);
+        params.not_after = rcgen::date_time_ymd(y, m, d);
+        let cert = params
+            .signed_by(&server_key, &issuer)
+            .map_err(|e| format!("sign server certificate: {e}"))?;
+        let crt_pem = cert.pem();
+        let key_pem = server_key.serialize_pem();
+        write_atomic(&server_crt_path, &crt_pem, false)?;
+        write_atomic(&server_key_path, &key_pem, true)?;
+        let expires = now_unix + SERVER_CERT_DAYS * 24 * 3600;
+        write_atomic(&sans_path, &sans_file_contents(sans, expires), false)?;
+        logs::record(
+            LogLevel::Info,
+            "remote",
+            format!(
+                "issued Remote HTTPS server certificate for SANs: {}",
+                sans.join(", ")
+            ),
+        );
+        (crt_pem, key_pem)
+    };
+
+    let cert_chain = vec![
+        rustls::pki_types::CertificateDer::from(
+            pem_to_der(&server_pem).ok_or("server certificate PEM is corrupt")?,
+        ),
+        rustls::pki_types::CertificateDer::from(
+            pem_to_der(&ca_pem).ok_or("CA certificate PEM is corrupt")?,
+        ),
+    ];
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(
+        pem_to_der(&server_key_pem).ok_or("server key PEM is corrupt")?,
+    );
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS protocol versions: {e}"))?
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, key_der.into())
+    .map_err(|e| format!("TLS certificate/key mismatch: {e}"))?;
+    Ok(TlsMaterial {
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        ca_pem,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Minimal HTTP/1.1 (one request per connection, Connection: close).
+// Generic over the stream so the exact same handler serves plain
+// TcpStream and rustls TlsStream connections.
 // ---------------------------------------------------------------------------
 
 struct Request {
@@ -407,7 +838,7 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<Request> {
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Request> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -494,7 +925,24 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-async fn respond(stream: &mut tokio::net::TcpStream, code: u16, content_type: &str, body: &[u8]) {
+async fn respond<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+) {
+    respond_ex(stream, code, content_type, body, "").await
+}
+
+/// `extra_headers` is pre-formatted `Name: value\r\n` lines (used for
+/// the CA download's Content-Disposition attachment header).
+async fn respond_ex<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &str,
+) {
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
@@ -504,7 +952,7 @@ async fn respond(stream: &mut tokio::net::TcpStream, code: u16, content_type: &s
         _ => "Error",
     };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes()).await;
@@ -554,10 +1002,72 @@ fn token_ok(req: &Request, expected: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-async fn handle_conn(app: tauri::AppHandle, mut stream: tokio::net::TcpStream) {
+/// One accepted connection on the shared port: peek (without
+/// consuming) at the first byte and route TLS ClientHellos to rustls,
+/// everything else to the plain-HTTP handler (CA bootstrap + fallback
+/// UI). With HTTPS off, a TLS attempt is dropped immediately.
+async fn handle_stream(
+    app: tauri::AppHandle,
+    stream: tokio::net::TcpStream,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ca_pem: Option<Arc<str>>,
+) {
+    let mut first = [0u8; 1];
+    let peeked =
+        tokio::time::timeout(std::time::Duration::from_secs(10), stream.peek(&mut first)).await;
+    match peeked {
+        Ok(Ok(1)) => {}
+        _ => return,
+    }
+    if is_tls_client_hello(first[0]) {
+        let Some(acceptor) = acceptor else {
+            return;
+        };
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream)).await;
+        if let Ok(Ok(tls_stream)) = accepted {
+            handle_conn(app, tls_stream, ca_pem).await;
+        }
+    } else {
+        handle_conn(app, stream, ca_pem).await;
+    }
+}
+
+async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    app: tauri::AppHandle,
+    mut stream: S,
+    ca_pem: Option<Arc<str>>,
+) {
     let Some(req) = read_request(&mut stream).await else {
         return;
     };
+    // CA bootstrap download: intentionally reachable over plain HTTP
+    // (that is the point — the phone does not trust the CA yet) and
+    // not token-guarded (a CA certificate is public material; the
+    // private key never leaves the PC).
+    if req.path == CA_PATH {
+        if req.method != "GET" {
+            respond(&mut stream, 405, "text/plain", b"GET only").await;
+        } else if let Some(pem) = ca_pem.as_deref() {
+            respond_ex(
+                &mut stream,
+                200,
+                "application/x-x509-ca-cert",
+                pem.as_bytes(),
+                "Content-Disposition: attachment; filename=\"px2proxy-ca.crt\"\r\n",
+            )
+            .await;
+        } else {
+            respond(
+                &mut stream,
+                404,
+                "text/plain",
+                b"no CA generated yet: enable HTTPS in the Remote settings first",
+            )
+            .await;
+        }
+        return;
+    }
     if let Some(cmd) = req.path.strip_prefix("/api/") {
         if req.method != "POST" {
             respond(
@@ -842,13 +1352,17 @@ mod tests {
                 running: true,
                 port: 9191,
                 chosen_host: "192.168.1.50".into(),
+                https: false,
                 ..blank_status()
             },
             None,
+            String::new(),
         );
         let st = status();
         assert_eq!(st.chosen_host, "192.168.1.50");
         assert_eq!(st.chosen_url, "http://192.168.1.50:9191/");
+        assert_eq!(st.ca_url, "");
+        assert!(st.urls.iter().all(|u| u.starts_with("http://")));
         assert_eq!(
             st.chosen_available,
             st.hosts.iter().any(|h| h == "192.168.1.50")
@@ -857,7 +1371,115 @@ mod tests {
         for h in &st.hosts {
             assert!(!h.contains(['/', ':', ' ']), "bad host {h}");
         }
-        set_status(blank_status(), None);
+        // Same fixed address with HTTPS on: URLs switch scheme, the CA
+        // bootstrap URL stays plain HTTP on the same port.
+        set_status(
+            RemoteStatus {
+                enabled: true,
+                running: true,
+                port: 9191,
+                chosen_host: "192.168.1.50".into(),
+                https: true,
+                ..blank_status()
+            },
+            None,
+            String::new(),
+        );
+        let st = status();
+        assert_eq!(st.chosen_url, "https://192.168.1.50:9191/");
+        assert_eq!(st.ca_url, "http://192.168.1.50:9191/px2proxy-ca.crt");
+        assert!(st.urls.iter().all(|u| u.starts_with("https://")));
+        set_status(blank_status(), None, String::new());
+    }
+
+    #[test]
+    fn scheme_and_urls_follow_https_setting() {
+        assert_eq!(scheme(true), "https");
+        assert_eq!(scheme(false), "http");
+        assert_eq!(
+            remote_url(true, "mypc.local", 9191),
+            "https://mypc.local:9191/"
+        );
+        assert_eq!(
+            remote_url(false, "mypc.local", 9191),
+            "http://mypc.local:9191/"
+        );
+        // CA bootstrap is HTTP even when the UI itself is HTTPS.
+        assert_eq!(
+            ca_download_url("192.168.1.50", 9191),
+            "http://192.168.1.50:9191/px2proxy-ca.crt"
+        );
+    }
+
+    #[test]
+    fn tls_client_hello_detection() {
+        assert!(is_tls_client_hello(0x16));
+        assert!(!is_tls_client_hello(b'G'));
+        assert!(!is_tls_client_hello(b'P'));
+        assert!(!is_tls_client_hello(0));
+    }
+
+    #[test]
+    fn sans_cover_chosen_lan_hostname_and_loopback() {
+        let sans = desired_sans(
+            "192.168.1.50",
+            &[Ipv4Addr::new(10, 1, 1, 142), Ipv4Addr::new(192, 168, 1, 50)],
+            Some("mypc"),
+        );
+        assert_eq!(
+            sans,
+            vec![
+                "10.1.1.142",
+                "127.0.0.1",
+                "192.168.1.50",
+                "localhost",
+                "mypc",
+                "mypc.local",
+            ]
+        );
+        // No chosen host / no hostname: LAN IPs + loopback only, and a
+        // custom chosen hostname is lowercased for the certificate.
+        let sans = desired_sans("MyPC.local", &[Ipv4Addr::new(192, 168, 0, 2)], None);
+        assert_eq!(
+            sans,
+            vec!["127.0.0.1", "192.168.0.2", "localhost", "mypc.local"]
+        );
+    }
+
+    #[test]
+    fn sans_file_roundtrip_and_freshness() {
+        let sans = desired_sans("192.168.1.50", &[], Some("mypc"));
+        let expires = 2_000_000_000;
+        let text = sans_file_contents(&sans, expires);
+        let parsed = parse_sans_file(&text).unwrap();
+        assert_eq!(parsed, (expires, sans.clone()));
+        let now = expires - 30 * 24 * 3600;
+        assert!(server_cert_fresh(Some(parsed.clone()), &sans, now));
+        // SAN set changed (new LAN IP): must re-issue.
+        let changed = desired_sans("192.168.1.51", &[], Some("mypc"));
+        assert!(!server_cert_fresh(Some(parsed.clone()), &changed, now));
+        // Near expiry: must re-issue even with identical SANs.
+        assert!(!server_cert_fresh(Some(parsed), &sans, expires - 3600));
+        assert!(!server_cert_fresh(None, &sans, now));
+        assert!(parse_sans_file("garbage").is_none());
+        assert!(parse_sans_file("expires=soon\nlocalhost\n").is_none());
+    }
+
+    #[test]
+    fn pem_to_der_roundtrip() {
+        use base64::Engine;
+        let der: Vec<u8> = (0u8..=255).collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            b64.as_bytes()
+                .chunks(64)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(pem_to_der(&pem).unwrap(), der);
+        assert!(pem_to_der("not a pem").is_none());
     }
 
     #[test]

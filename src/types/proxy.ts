@@ -263,6 +263,9 @@ export interface ProxySettings {
   /** LAN Remote web UI (full app on a user-chosen port). */
   remoteEnabled: boolean;
   remotePort: number;
+  /** HTTPS via a locally generated CA on the same port (HTTP stays as
+   *  CA-download bootstrap/fallback). Default on. */
+  remoteHttps: boolean;
   /** Fixed user-chosen Remote address (LAN IP/hostname); '' = not chosen.
    *  Once chosen it never changes automatically. */
   remoteHost: string;

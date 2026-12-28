@@ -29,12 +29,16 @@
     font-family: "Vazirmatn", "Plus Jakarta Sans", system-ui, sans-serif;
   }
 
+  /* Full-height chain the app shell sizes against. In a standalone PWA
+     100% is the whole screen; in a browser tab the shell uses 100dvh
+     instead (below), so no unit is ever stacked on another. */
   html, body, #root {
     height: 100%;
     max-width: 100%;
   }
 
   body {
+    margin: 0;
     background-color: #07090D;
     color: #F1F5F9;
     overflow: hidden;
@@ -132,17 +136,53 @@
   input, select, textarea { font-size: 16px; } /* stop iOS focus zoom */
 }
 
-/* Mobile Remote shell: dvh tracks iOS Safari's collapsing toolbars, unlike
-   100vh/h-screen which can push the bottom nav under the browser chrome. */
+/* App shell sizing — one height, safe areas applied exactly once.
+ *
+ * Browser tab: 100dvh tracks iOS Safari's collapsing toolbars, unlike
+ * 100vh/h-screen which can push the bottom nav under the browser chrome.
+ * No max-height cap and no shell padding: the top inset lives inside the
+ * header and the bottom inset inside the bottom nav, so their own
+ * backgrounds extend into the notch / home-indicator areas instead of
+ * leaving plain black bars above/below them. */
 .app-shell {
-  height: 100vh; /* fallback */
+  height: 100vh; /* fallback for engines without dvh */
   height: 100dvh;
-  max-height: 100dvh;
-  padding-top: env(safe-area-inset-top, 0px);
 }
 
+/* Installed PWA: there is no browser chrome, so 100% of the
+   html/body/#root chain is the true screen height. iOS standalone is
+   known to report a short 100dvh (as if Safari's toolbars were still
+   present), which letterboxed the app with black space top and bottom;
+   sizing from the percentage chain fills the screen exactly.
+   html.standalone is set from App.tsx via navigator.standalone for iOS
+   versions whose home-screen apps don't match display-mode. */
+@media (display-mode: standalone) {
+  html, body, #root, .app-shell {
+    height: 100%;
+  }
+}
+html.standalone,
+html.standalone body,
+html.standalone #root,
+html.standalone .app-shell {
+  height: 100%;
+}
+
+/* Header owns the top safe area (once): its background paints under the
+   status bar / notch and the 2.25rem content row sits below it. On
+   desktop the insets are 0, so this is exactly the old h-9 title bar. */
+.app-header {
+  height: calc(2.25rem + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: max(0.875rem, env(safe-area-inset-left, 0px));
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Bottom nav owns the bottom safe area (once), as padding below the
+   items. min-height (not a fixed height) lets the bar grow when a label
+   wraps to two lines instead of clipping/truncating it. */
 .mobile-bottom-nav {
-  height: calc(3.5rem + env(safe-area-inset-bottom, 0px));
+  min-height: calc(3.5rem + env(safe-area-inset-bottom, 0px));
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-inline: max(0.25rem, env(safe-area-inset-left, 0px)) max(0.25rem, env(safe-area-inset-right, 0px));
   scroll-snap-type: x proximity;
@@ -151,3 +191,16 @@
   touch-action: pan-x;
 }
 .mobile-bottom-nav::-webkit-scrollbar { display: none; }
+
+/* Bottom-nav labels: wrap at word boundaries, never truncate. Persian
+   labels are multi-word (e.g. «مسیرهای اسپلیت») and were cut off by the
+   old max-w-[54px] + truncate; smaller text plus wrapping fits them. */
+.mobile-nav-label {
+  display: block;
+  max-width: 100%;
+  font-size: 9px;
+  line-height: 1.25;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: break-word;
+}

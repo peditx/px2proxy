@@ -74,6 +74,10 @@ export interface RemoteStatus {
   chosenUrl: string;
   /** False when the chosen host is no longer detected (warn, don't switch). */
   chosenAvailable: boolean;
+  /** HTTPS (local CA) enabled; urls/chosenUrl follow this scheme. */
+  https: boolean;
+  /** Plain-HTTP CA download URL for phone bootstrap ('' when https off). */
+  caUrl: string;
   tokenRequired: boolean;
   error: string | null;
   firewall: string | null;

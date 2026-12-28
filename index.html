@@ -2,12 +2,14 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>px2proxy — Gaming Split-Tunnel Proxy Manager</title>
     <!-- PWA (LAN Remote): installable on Android via manifest, on iOS via
          apple-touch-icon + apple-mobile-web-app-* (Add to Home Screen). -->
     <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#0B0D10" />
+    <!-- Matches the header/bottom-nav background (#0B0E14) so any OS-painted
+         status/home-indicator area blends in instead of showing a black bar. -->
+    <meta name="theme-color" content="#0B0E14" />
     <meta name="mobile-web-app-capable" content="yes" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -26,7 +28,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#0B0D10] text-[#F1F5F9] antialiased selection:bg-[#A3E635] selection:text-[#0B0D10]">
+  <body class="bg-[#07090D] text-[#F1F5F9] antialiased selection:bg-[#A3E635] selection:text-[#0B0D10]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

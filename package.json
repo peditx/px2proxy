@@ -1,7 +1,7 @@
 {
   "name": "px2proxy",
   "private": true,
-  "version": "0.3.43",
+  "version": "0.3.44",
   "type": "module",
   "scripts": {
     "predev": "node scripts/generate-pwa-icons.mjs",

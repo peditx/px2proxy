@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, ExternalLink, RefreshCw, Wifi, WifiOff } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, RefreshCw, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
 import { api, isRemote, type RemoteStatus } from '../api';
 import type { ProxySettings } from '../types/proxy';
 
@@ -39,6 +39,19 @@ const STR = {
     desktopOnly:
       'You are viewing this remotely. File dialogs and Restart as Admin stay on the desktop app; everything else works here.',
     lanNote: 'LAN only by design: the firewall rule is Private-profile, local-subnet. Do not port-forward this.',
+    https: 'HTTPS (local certificate)',
+    httpsHint:
+      'Recommended: the phone treats the Remote UI as a secure context (installable as an app) and traffic is encrypted. Install the CA below on the phone once; plain HTTP stays on the same port for that download and as a fallback.',
+    caTitle: 'Install the CA on your phone (once)',
+    caDesc:
+      'Open this plain-HTTP link on the phone, download the CA, install it with the steps below, then open the HTTPS address / QR above. Without the CA the browser shows a certificate warning.',
+    downloadCa: 'Download CA (.crt)',
+    androidTitle: 'Android',
+    androidSteps:
+      'Settings → Security & privacy → More security settings → Encryption & credentials → Install a certificate → CA certificate → choose px2proxy-ca.crt (menu names vary by brand).',
+    iosTitle: 'iPhone / iPad',
+    iosSteps:
+      'Open the link in Safari and download the profile → Settings → Profile Downloaded → Install. Then Settings → General → About → Certificate Trust Settings → enable full trust for “px2proxy Remote CA”.',
   },
   fa: {
     title: 'ریموت (شبکه‌ی داخلی)',
@@ -69,6 +82,19 @@ const STR = {
     desktopOnly:
       'داری ریموت می‌بینی. انتخاب فایل و اجرای ادمین روی اپ دسکتاپ می‌ماند؛ بقیه همین‌جا کار می‌کند.',
     lanNote: 'فقط شبکه‌ی داخلی: قانون فایروال Private و محدود به ساب‌نت محلی است. پورت‌فوروارد نکن.',
+    https: 'HTTPS (گواهی محلی)',
+    httpsHint:
+      'پیشنهاد می‌شود: گوشی رابط ریموت را امن حساب می‌کند (قابل نصب مثل اپ) و ترافیک رمزنگاری می‌شود. CA زیر را یک‌بار روی گوشی نصب کن؛ HTTP ساده روی همان پورت برای دانلود CA و به‌عنوان جایگزین می‌ماند.',
+    caTitle: 'نصب CA روی گوشی (یک‌بار)',
+    caDesc:
+      'این لینک HTTP ساده را روی گوشی باز کن، CA را دانلود و با قدم‌های زیر نصب کن، بعد آدرس/QR HTTPS بالا را باز کن. بدون CA مرورگر هشدار گواهی نشان می‌دهد.',
+    downloadCa: 'دانلود CA ‏(.crt)',
+    androidTitle: 'اندروید',
+    androidSteps:
+      'Settings ← Security & privacy ← More security settings ← Encryption & credentials ← Install a certificate ← CA certificate ← فایل px2proxy-ca.crt را انتخاب کن (اسم منوها بسته به برند فرق می‌کند).',
+    iosTitle: 'آیفون / آیپد',
+    iosSteps:
+      'لینک را در Safari باز کن و پروفایل را دانلود کن ← Settings ← Profile Downloaded ← Install. بعد Settings ← General ← About ← Certificate Trust Settings ← اعتماد کامل به «px2proxy Remote CA» را فعال کن.',
   },
 } as const;
 
@@ -97,16 +123,31 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
     void refresh();
     const id = window.setInterval(() => void refresh(), 2000);
     return () => window.clearInterval(id);
-  }, [refresh, settings.remoteEnabled, settings.remotePort, settings.remoteToken, settings.remoteHost]);
+  }, [refresh, settings.remoteEnabled, settings.remotePort, settings.remoteToken, settings.remoteHost, settings.remoteHttps]);
 
   // The fixed address: the user's saved choice always wins and never
   // moves; before a choice, preview the first detected host.
   const hosts = status?.hosts ?? [];
   const chosenHost = settings.remoteHost || status?.chosenHost || '';
   const effectiveHost = chosenHost || hosts[0] || '';
-  const primaryUrl =
-    status?.chosenUrl ||
-    (effectiveHost ? `http://${effectiveHost}:${settings.remotePort}/` : '');
+  // Older persisted settings may lack remoteHttps; backend default is on.
+  const https = settings.remoteHttps ?? true;
+  const scheme = https ? 'https' : 'http';
+  // Backend chosenUrl already follows the setting; rewrite the scheme
+  // locally so QR/links flip instantly when the toggle changes, before
+  // the next status poll lands.
+  const primaryUrl = status?.chosenUrl
+    ? status.chosenUrl.replace(/^https?:/, `${scheme}:`)
+    : effectiveHost
+      ? `${scheme}://${effectiveHost}:${settings.remotePort}/`
+      : '';
+  // CA bootstrap is always plain HTTP on the same port.
+  const caUrl = https
+    ? status?.caUrl ||
+      (effectiveHost
+        ? `http://${effectiveHost}:${settings.remotePort}/px2proxy-ca.crt`
+        : '')
+    : '';
   const shareUrl = primaryUrl
     ? settings.remoteToken
       ? `${primaryUrl}?token=${encodeURIComponent(settings.remoteToken)}`
@@ -192,6 +233,35 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
             <span
               className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform ${
                 settings.remoteEnabled
+                  ? 'translate-x-5 bg-[#0B0D10] rtl:-translate-x-5'
+                  : 'translate-x-0.5 bg-[#6C7787] rtl:-translate-x-0.5'
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 border-t border-[#232B36]/80 py-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-[#F1F5F9]">
+              <ShieldCheck className="h-4 w-4 text-[#A3E635]" />
+              {t.https}
+            </div>
+            <p className="mt-1 max-w-xl text-[11px] leading-5 text-[#6C7787]">{t.httpsHint}</p>
+          </div>
+          <button
+            role="switch"
+            aria-checked={https}
+            aria-label={t.https}
+            onClick={() => onUpdateSettings({ remoteHttps: !https })}
+            className={`relative inline-flex h-5.5 w-10 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+              https
+                ? 'border-[#A3E635] bg-[#A3E635]'
+                : 'border-[#313C4B] bg-[#0B0D10]'
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full transition-transform ${
+                https
                   ? 'translate-x-5 bg-[#0B0D10] rtl:-translate-x-5'
                   : 'translate-x-0.5 bg-[#6C7787] rtl:-translate-x-0.5'
               }`}
@@ -287,7 +357,7 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
               <ul className="space-y-2">
                 {hostOptions.map((host) => {
                   const selected = host === chosenHost;
-                  const url = `http://${host}:${settings.remotePort}/`;
+                  const url = `${scheme}://${host}:${settings.remotePort}/`;
                   return (
                     <li key={host}>
                       <button
@@ -382,6 +452,57 @@ export const RemoteView: React.FC<RemoteViewProps> = ({ settings, onUpdateSettin
           )}
         </div>
       </section>
+
+      {https && (
+        <section className="rounded-xl border border-[#232B36] bg-[#11151B] p-4 sm:p-5">
+          <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-[#F1F5F9]">
+            <ShieldCheck className="h-4 w-4 text-[#A3E635]" />
+            {t.caTitle}
+          </h3>
+          <p className="mt-1 text-[11px] leading-5 text-[#6C7787]">{t.caDesc}</p>
+          {!settings.remoteEnabled && caUrl && (
+            <p className="mt-2 text-[11px] text-[#6C7787]">{t.previewOff}</p>
+          )}
+          {caUrl ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <a
+                href={caUrl}
+                download="px2proxy-ca.crt"
+                dir="ltr"
+                className="min-w-0 flex-1 truncate font-mono text-sm font-semibold text-[#A3E635] hover:underline"
+              >
+                {caUrl}
+              </a>
+              <button
+                onClick={() => void copy(caUrl)}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#313C4B] px-2 text-[11px] text-[#9BA6B6] hover:text-[#F1F5F9]"
+              >
+                {copied === caUrl ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                {copied === caUrl ? t.copied : t.copy}
+              </button>
+              <a
+                href={caUrl}
+                download="px2proxy-ca.crt"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[#313C4B] px-2 text-[11px] text-[#9BA6B6] hover:text-[#F1F5F9]"
+              >
+                <Download className="h-3 w-3" /> {t.downloadCa}
+              </a>
+            </div>
+          ) : (
+            <p className="mt-2 text-xs text-[#FCD34D]">{t.noHost}</p>
+          )}
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div className="rounded-lg border border-[#232B36] bg-[#0B0D10] p-3">
+              <h4 className="text-xs font-semibold text-[#F1F5F9]">{t.androidTitle}</h4>
+              <p className="mt-1 text-[11px] leading-5 text-[#9BA6B6]">{t.androidSteps}</p>
+            </div>
+            <div className="rounded-lg border border-[#232B36] bg-[#0B0D10] p-3">
+              <h4 className="text-xs font-semibold text-[#F1F5F9]">{t.iosTitle}</h4>
+              <p className="mt-1 text-[11px] leading-5 text-[#9BA6B6]">{t.iosSteps}</p>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 };

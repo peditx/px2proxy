@@ -83,6 +83,7 @@ const DEFAULT_SETTINGS: ProxySettings = {
   sanitizeLogs: true,
   remoteEnabled: false,
   remotePort: 9191,
+  remoteHttps: true,
   remoteHost: '',
   remoteToken: '',
 };
@@ -295,6 +296,18 @@ export default function App() {
     document.documentElement.dir = settings.language === 'fa' ? 'rtl' : 'ltr';
     document.documentElement.lang = settings.language;
   }, [settings.language]);
+
+  // Installed-PWA (standalone) sizing: index.css keys the full-screen
+  // height off @media (display-mode: standalone), but older iOS
+  // home-screen apps don't match that query — they only expose the
+  // non-standard navigator.standalone. Mirror both onto <html> so the
+  // shell fills the screen instead of letterboxing with black bars.
+  useEffect(() => {
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+    document.documentElement.classList.toggle('standalone', standalone);
+  }, []);
 
   // Session timer counts from the backend-provided start time.
   useEffect(() => {
@@ -989,12 +1002,12 @@ export default function App() {
 
   return (
     <IconCacheContext.Provider value={iconCacheValue}>
-    <div className="app-shell flex h-dvh max-h-dvh w-full max-w-full flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
+    <div className="app-shell flex w-full max-w-full flex-col overflow-hidden bg-[#07090D] text-[#F1F5F9]">
       {/* Windows 11 Gaming Title Bar — kept LTR so the logo and the window
           controls never mirror when the app switches to Persian/RTL. */}
       <header
         dir="ltr"
-        className="flex h-9 shrink-0 select-none items-center justify-between border-b border-[#1C2432] bg-[#0B0E14] ps-3.5"
+        className="app-header flex shrink-0 select-none items-center justify-between border-b border-[#1C2432] bg-[#0B0E14]"
         data-tauri-drag-region
       >
         <div className="flex items-center gap-2.5 min-w-0">
@@ -1338,7 +1351,7 @@ export default function App() {
       </div>
 
       {/* Mobile Bottom Nav */}
-      <nav ref={mobileNavRef} dir="ltr" aria-label="Primary" className="mobile-bottom-nav flex md:hidden shrink-0 items-stretch gap-1 overflow-x-auto overflow-y-hidden border-t border-[#1C2432] bg-[#0B0E14] px-1">
+      <nav ref={mobileNavRef} dir="ltr" aria-label="Primary" className="mobile-bottom-nav flex md:hidden shrink-0 items-stretch gap-1 overflow-x-auto overflow-y-hidden border-t border-[#1C2432] bg-[#0B0E14]">
         {navItems.map(({ id, icon: Icon }) => {
           const active = activeTab === id;
           return (
@@ -1347,12 +1360,12 @@ export default function App() {
               data-nav-id={id}
               aria-current={active ? 'page' : undefined}
               onClick={() => setActiveTab(id)}
-              className={`flex min-w-[54px] shrink-0 snap-center flex-col items-center justify-center gap-0.5 px-2 py-1 text-[10px] ${
+              className={`flex w-auto min-w-[56px] max-w-[76px] shrink-0 snap-center flex-col items-center justify-center gap-0.5 px-1 py-1 ${
                 active ? 'text-[#A3E635]' : 'text-[#6C7787]'
               }`}
             >
-              <Icon className="h-4 w-4" />
-              <span className="truncate max-w-[54px]">{t.nav[id]}</span>
+              <Icon className="h-4 w-4 shrink-0" />
+              <span dir="auto" className="mobile-nav-label">{t.nav[id]}</span>
             </button>
           );
         })}

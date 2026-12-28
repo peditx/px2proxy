@@ -565,6 +565,10 @@ fn default_remote_port() -> u16 {
     9191
 }
 
+fn default_remote_https() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettings {
@@ -611,6 +615,12 @@ pub struct ProxySettings {
     pub remote_enabled: bool,
     #[serde(default = "default_remote_port")]
     pub remote_port: u16,
+    /// Serve LAN Remote over HTTPS with a locally generated CA (the
+    /// phone installs the CA once, then the UI is a secure context and
+    /// installable as a PWA). Plain HTTP stays on the same port as the
+    /// CA-download bootstrap / fallback. Absent in old store.json = on.
+    #[serde(default = "default_remote_https")]
+    pub remote_https: bool,
     /// User-chosen fixed Remote address (LAN IP or hostname, e.g.
     /// "192.168.1.50" or "mypc.local"). Empty = not chosen yet; once
     /// chosen it NEVER changes automatically, even if the detected
@@ -783,6 +793,7 @@ impl Default for ProxySettings {
             sanitize_logs: true,
             remote_enabled: false,
             remote_port: default_remote_port(),
+            remote_https: default_remote_https(),
             remote_host: String::new(),
             remote_token: String::new(),
         }
@@ -1522,9 +1533,12 @@ mod tests {
         let obj = v.as_object_mut().unwrap();
         obj.remove("directDns");
         obj.remove("directDnsStrategy");
+        obj.remove("remoteHttps");
         let back: ProxySettings = serde_json::from_value(v).unwrap();
         assert_eq!(back.direct_dns, "1.1.1.1");
         assert_eq!(back.direct_dns_strategy, DirectDnsStrategy::TcpUdp);
+        assert!(d.remote_https);
+        assert!(back.remote_https);
         // Validation rejects nonsense resolvers.
         let mut bad = ProxySettings::default();
         bad.remote_dns = "8.8.8.8".into();
