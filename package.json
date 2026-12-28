@@ -3,7 +3,7 @@
   "private": true,
   "license": "LicenseRef-PolyForm-Noncommercial-1.0.0",
   "author": "PeDitX",
-  "version": "0.3.45",
+  "version": "0.3.46",
   "type": "module",
   "scripts": {
     "predev": "node scripts/generate-pwa-icons.mjs",
@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/data/ping.test.ts"
+    "test": "tsx --test src/data/ping.test.ts src/components/ServiceLogo.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",

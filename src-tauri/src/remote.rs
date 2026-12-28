@@ -186,7 +186,7 @@ fn machine_hostname() -> Option<String> {
         .ok()
         .filter(|v| !v.trim().is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
+            crate::proc::std_command("hostname")
                 .output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -437,11 +437,9 @@ async fn ensure_firewall_rule(port: u16) -> Option<String> {
             .unwrap_or_default();
         let name = format!("px2proxy-remote-{port}");
         let result = tokio::task::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
             let run = |args: &[String]| {
-                std::process::Command::new("netsh")
+                crate::proc::std_command("netsh")
                     .args(args)
-                    .creation_flags(0x0800_0000)
                     .output()
             };
             let _ = run(&[
@@ -492,13 +490,13 @@ pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
     let mut out: Vec<Ipv4Addr> = Vec::new();
     #[cfg(windows)]
     {
-        if let Ok(outp) = std::process::Command::new("ipconfig").output() {
+        if let Ok(outp) = crate::proc::std_command("ipconfig").output() {
             out.extend(parse_ipconfig(&String::from_utf8_lossy(&outp.stdout)));
         }
     }
     #[cfg(not(windows))]
     {
-        if let Ok(outp) = std::process::Command::new("hostname").arg("-I").output() {
+        if let Ok(outp) = crate::proc::std_command("hostname").arg("-I").output() {
             for tok in String::from_utf8_lossy(&outp.stdout).split_whitespace() {
                 if let Ok(ip) = tok.parse::<Ipv4Addr>() {
                     out.push(ip);

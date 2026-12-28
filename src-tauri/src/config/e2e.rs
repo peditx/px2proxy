@@ -21,7 +21,7 @@ async fn free_port() -> u16 {
 async fn run(bin: &str, name: &str, cfg: &Value, port: u16) -> tokio::process::Child {
     let path = std::env::temp_dir().join(format!("px2-e2e-{}-{name}.json", std::process::id()));
     std::fs::write(&path, cfg.to_string()).unwrap();
-    let child = tokio::process::Command::new(bin)
+    let child = crate::proc::tokio_command(bin)
         .args(["run", "-c"])
         .arg(&path)
         .kill_on_drop(true)
@@ -144,7 +144,7 @@ async fn real_core_carries_tcp_and_udp_through_the_node() {
 }
 
 async fn tls_keypair(bin: &str) -> (Vec<String>, Vec<String>) {
-    let out = tokio::process::Command::new(bin)
+    let out = crate::proc::tokio_command(bin)
         .args(["generate", "tls-keypair", "localhost"])
         .output()
         .await

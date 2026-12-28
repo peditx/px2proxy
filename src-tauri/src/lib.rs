@@ -8,6 +8,7 @@ mod health;
 mod import;
 mod logs;
 mod models;
+mod proc;
 mod proxy;
 mod remote;
 mod scanner;
@@ -321,10 +322,8 @@ fn start_takeover_watcher() {
                 // Kill ALL core processes (main sing-box + external nodes).
                 for pid in commands::core_child_pids() {
                     if pid != 0 {
-                        use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new("taskkill")
+                                    let _ = crate::proc::std_command("taskkill")
                             .args(["/F", "/T", "/PID", &pid.to_string()])
-                            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                             .status();
                     }
                 }

@@ -6,8 +6,28 @@ use crate::models::{
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 
-const MAX_BODY: usize = 2 * 1024 * 1024; // 2 MB
-const FETCH_TIMEOUT_SECS: u64 = 20;
+const MAX_BODY: usize = 16 * 1024 * 1024; // 16 MB (large panels exceed 2 MB)
+const FETCH_TIMEOUT_SECS: u64 = 90; // per attempt; throttled links are slow
+const CONNECT_TIMEOUT_SECS: u64 = 15;
+const READ_TIMEOUT_SECS: u64 = 30; // max gap between body chunks
+const MAX_ATTEMPTS: u32 = 3;
+
+fn backoff(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(match attempt {
+        1 => 1,
+        2 => 3,
+        _ => 8,
+    })
+}
+fn is_transient_status(s: reqwest::StatusCode) -> bool {
+    s.is_server_error() || s.as_u16() == 408 || s.as_u16() == 429
+}
+fn error_chain(e: &anyhow::Error) -> String {
+    e.chain()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(": ")
+}
 
 fn user_agent_for(kind: UserAgentKind) -> &'static str {
     match kind {
@@ -25,33 +45,78 @@ pub struct FetchMeta {
 }
 
 /// Fetch a subscription URL and return (body, metadata from headers).
+/// Robust against throttled/filtered links: direct connection (never via
+/// env/system proxy — our own mixed proxy may be the dead upstream),
+/// generous timeouts, streamed body with a hard cap, gzip/br/deflate
+/// decompression (reqwest features), and retries with backoff on
+/// transient failures. Errors carry the full cause chain.
 pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> {
     let parsed = url::Url::parse(url).context("invalid subscription URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("subscription URL must be http(s)");
     }
+    let host = parsed.host_str().unwrap_or("?").to_string();
     let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .read_timeout(std::time::Duration::from_secs(READ_TIMEOUT_SECS))
         .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::limited(20))
         .user_agent(user_agent_for(ua))
-        .build()?;
-    let resp = client
+        .build()
+        .context("build subscription HTTP client")?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match fetch_once(&client, url, &host).await {
+            Ok(v) => return Ok(v),
+            Err((e, transient)) => {
+                log::warn!(
+                    "subscription fetch attempt {attempt}/{MAX_ATTEMPTS} failed: {}",
+                    error_chain(&e)
+                );
+                last_err = Some(e);
+                if !transient || attempt == MAX_ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(backoff(attempt)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("subscription fetch failed")))
+        .map_err(|e| anyhow::anyhow!("subscription fetch from {host} failed: {}", error_chain(&e)))
+}
+
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+) -> std::result::Result<(String, FetchMeta), (anyhow::Error, bool)> {
+    let mut resp = client
         .get(url)
+        .header(reqwest::header::ACCEPT, "*/*")
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip, br, deflate")
         .send()
         .await
-        .context("subscription fetch failed")?;
+        .map_err(|e| {
+            let t = e.is_timeout() || e.is_connect() || e.is_request();
+            (
+                anyhow::Error::new(e).context(format!("connect to {host}")),
+                t,
+            )
+        })?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("subscription HTTP {status}");
+        return Err((
+            anyhow::anyhow!("subscription HTTP {status} from {host}"),
+            is_transient_status(status),
+        ));
     }
-
     let mut meta = FetchMeta {
         title: None,
         used_bytes: None,
         total_bytes: None,
         expire_epoch: None,
     };
-
-    // profile-title: may be `base64:<b64>` or plain (possibly urlencoded).
     if let Some(v) = resp
         .headers()
         .get("profile-title")
@@ -68,7 +133,6 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
             meta.title = parse_filename(cd);
         }
     }
-    // subscription-userinfo: upload=N; download=N; total=N; expire=EPOCH
     if let Some(v) = resp
         .headers()
         .get("subscription-userinfo")
@@ -78,8 +142,7 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
             let (k, val) = part.split_once('=').unwrap_or((part, ""));
             let n: u64 = val.trim().parse().unwrap_or(0);
             match k.trim() {
-                "upload" | "uploaded" => meta.used_bytes = Some(meta.used_bytes.unwrap_or(0) + n),
-                "download" | "downloaded" => {
+                "upload" | "uploaded" | "download" | "downloaded" => {
                     meta.used_bytes = Some(meta.used_bytes.unwrap_or(0) + n)
                 }
                 "total" => meta.total_bytes = Some(n),
@@ -88,13 +151,55 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
             }
         }
     }
-
-    let bytes = resp.bytes().await.context("read subscription body")?;
-    if bytes.len() > MAX_BODY {
-        bail!("subscription body exceeds 2 MB limit");
+    let encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("identity")
+        .to_string();
+    if let Some(len) = resp.content_length() {
+        if len > MAX_BODY as u64 {
+            return Err((
+                anyhow::anyhow!(
+                    "subscription body too large: {len} bytes (limit {} MB)",
+                    MAX_BODY / 1024 / 1024
+                ),
+                false,
+            ));
+        }
     }
-    let body = String::from_utf8_lossy(&bytes).to_string();
-    Ok((body, meta))
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len() + chunk.len() > MAX_BODY {
+                    return Err((
+                        anyhow::anyhow!(
+                            "subscription body exceeds {} MB limit while reading from {host}",
+                            MAX_BODY / 1024 / 1024
+                        ),
+                        false,
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let t = e.is_timeout() || e.is_body() || e.is_decode() || e.is_connect();
+                return Err((
+                    anyhow::Error::new(e)
+                        .context(format!(
+                    "read subscription body from {host} after {} bytes (encoding {encoding})",
+                    buf.len())),
+                    t,
+                ));
+            }
+        }
+    }
+    if buf.is_empty() {
+        return Err((anyhow::anyhow!("empty subscription body from {host}"), true));
+    }
+    Ok((String::from_utf8_lossy(&buf).to_string(), meta))
 }
 
 fn decode_title(v: &str) -> String {
@@ -764,6 +869,15 @@ mod tests {
         assert_eq!(nodes.len(), 3);
         let ids: std::collections::HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn transient_status_and_backoff() {
+        assert!(is_transient_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_transient_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(!is_transient_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(backoff(2) > backoff(1));
+        assert!(MAX_BODY >= 16 * 1024 * 1024);
     }
 
     #[test]

@@ -960,7 +960,31 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     udpRecommended: false,
   },
 
-  // ===== AI SERVICES (20) =====
+  // ===== AI SERVICES (22) =====
+  {
+    id: 'muse',
+    name: 'Muse (Meta)',
+    category: 'ai',
+    logoKey: 'muse',
+    brandColor: '#0082FB',
+    executables: ['Muse.exe', 'Meta Muse.exe'],
+    domains: ['muse.ai', 'meta.ai', 'ai.meta.com'],
+  },
+  {
+    id: 'antigravity',
+    name: 'Google Antigravity',
+    category: 'ai',
+    logoKey: 'antigravity',
+    brandColor: '#4285F4',
+    executables: ['Antigravity.exe', 'Antigravity IDE.exe'],
+    domains: [
+      'antigravity.google',
+      'daily-cloudcode-pa.googleapis.com',
+      'cloudcode-pa.googleapis.com',
+      'generativelanguage.googleapis.com',
+      'oauth2.googleapis.com',
+    ],
+  },
   {
     id: 'chatgpt',
     name: 'ChatGPT (OpenAI)',
@@ -1497,6 +1521,8 @@ export function getInitialAppRules(): Record<string, AppRuleState> {
     'epic',
     'battlenet',
     'riot',
+    'muse',
+    'antigravity',
     'chatgpt',
     'claude',
     'gemini',

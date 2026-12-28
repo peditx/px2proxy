@@ -359,9 +359,8 @@ fn write_backup(data_dir: &Path, backup: &FirewallBackup) -> std::io::Result<()>
 /// effect; other platforms report failure without spawning anything.
 #[cfg(windows)]
 async fn netsh(args: &[String]) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new("netsh");
+    let mut cmd = crate::proc::tokio_command("netsh");
     cmd.args(args);
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).to_string()),
         Ok(Ok(out)) => Err(format!(

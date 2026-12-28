@@ -114,10 +114,8 @@ pub fn running_processes() -> Vec<(String, Option<u32>)> {
     let mut out = Vec::new();
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        if let Ok(output) = std::process::Command::new("tasklist")
+        if let Ok(output) = crate::proc::std_command("tasklist")
             .args(["/FO", "CSV", "/NH"])
-            .creation_flags(0x0800_0000)
             .output()
         {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -136,7 +134,7 @@ pub fn running_processes() -> Vec<(String, Option<u32>)> {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(output) = std::process::Command::new("ps").args(["-eo", "comm=,pid="]).output() {
+        if let Ok(output) = crate::proc::std_command("ps").args(["-eo", "comm=,pid="]).output() {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let mut it = line.split_whitespace();

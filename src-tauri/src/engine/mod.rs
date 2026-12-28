@@ -5,7 +5,7 @@ use crate::models::{AetherOptions, CoreEngine, ProxyNode, ProxySettings, Service
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CoreSpec {
@@ -116,7 +116,7 @@ pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) 
         }
     }
     // Fall back to PATH.
-    if let Ok(out) = std::process::Command::new("where")
+    if let Ok(out) = crate::proc::std_command("where")
         .arg(spec.bin_name.trim_end_matches(".exe"))
         .output()
     {
@@ -701,17 +701,13 @@ async fn validate_config(bin: &Path, engine: CoreEngine, config_path: &Path) -> 
         ],
         CoreEngine::Aether => return Ok(()),
     };
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::proc::tokio_command(bin);
     cmd.args(&args)
         .current_dir(dest_parent(bin))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+
     let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
         .await
         .map_err(|_| anyhow::anyhow!("{} config check timed out", engine_label(engine)))?
@@ -736,16 +732,12 @@ pub async fn core_version(bin: &Path, engine: CoreEngine) -> Option<String> {
         CoreEngine::Aether => "--version",
         _ => "version",
     };
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::proc::tokio_command(bin);
     cmd.arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
         .await
         .ok()?
@@ -783,7 +775,7 @@ async fn spawn_core(
     let log_tail = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let tail = log_tail.clone();
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::proc::tokio_command(bin);
     cmd.args(cmd_args);
     cmd.current_dir(dest_parent(bin));
     // stdin null for every core: an interactive prompt (Aether's
@@ -793,11 +785,7 @@ async fn spawn_core(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+
 
     let mut child = cmd
         .spawn()
@@ -1357,7 +1345,7 @@ async fn aether_preregister(
     log::info!(
         "aether: no WARP identity yet — registering via Psiphon first (direct WARP API is filtered on this network); this can take a few minutes once"
     );
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::proc::tokio_command(bin);
     cmd.args([
         "--register",
         which,
@@ -1376,11 +1364,7 @@ async fn aether_preregister(
     .arg(identity)
     .current_dir(cores_dir(data_dir))
     .stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+
     cmd.kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1858,10 +1842,8 @@ pub async fn wait_child_alive(
 fn kill_process_tree(pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid) = pid {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
+        let _ = crate::proc::std_command("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000)
             .output();
     }
     #[cfg(not(windows))]
@@ -1891,7 +1873,6 @@ pub fn engine_label(engine: CoreEngine) -> &'static str {
 /// xray/sing-box/aether can never hold the tunnel ports hostage.
 #[cfg(windows)]
 pub fn kill_orphan_cores(data_dir: &Path) {
-    use std::os::windows::process::CommandExt;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1948,9 +1929,8 @@ pub fn kill_orphan_cores(data_dir: &Path) {
 
     for pid in orphans {
         log::warn!("killing orphaned core process {pid} from a previous run");
-        let _ = std::process::Command::new("taskkill")
+        let _ = crate::proc::std_command("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .status();
     }
 }

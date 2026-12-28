@@ -155,6 +155,39 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   youtubemusic: siYoutubemusic,
 };
 
+/**
+ * Fixed bundled icons for catalog entries whose favicon lookup is unreliable
+ * (muse.ai / antigravity.google). Inline SVG only — no binary assets in
+ * git and no network fetch, so these always render, even offline.
+ */
+export const FIXED_ICON_KEYS = new Set(['muse', 'antigravity']);
+
+export function hasFixedIcon(logoKey: string): boolean {
+  return FIXED_ICON_KEYS.has(logoKey);
+}
+
+const FixedIcon: React.FC<{ logoKey: string; className: string }> = ({ logoKey, className }) => {
+  if (logoKey === 'muse') {
+    // Spark / muse glyph
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <path d="M12 2l1.9 6.1L20 10l-6.1 1.9L12 18l-1.9-6.1L4 10l6.1-1.9L12 2z" />
+        <circle cx="19" cy="17.5" r="1.8" />
+        <circle cx="5" cy="18.5" r="1.3" />
+      </svg>
+    );
+  }
+  // Antigravity: rising orbit glyph
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M12 20V7" />
+      <path d="M6.5 12.5L12 7l5.5 5.5" />
+      <path d="M4 20.5h16" />
+      <circle cx="12" cy="3.8" r="1.4" fill="currentColor" stroke="none" />
+    </svg>
+  );
+};
+
 /** Helper to guess a real domain & SimpleIcons slug from any user-typed app/game name */
 export function guessDomainFromName(name: string): string {
   const clean = name.trim().toLowerCase();
@@ -193,6 +226,8 @@ export function guessDomainFromName(name: string): string {
     chatgpt: 'chatgpt.com',
     openai: 'openai.com',
     claude: 'claude.ai',
+    muse: 'muse.ai',
+    antigravity: 'antigravity.google',
   };
   for (const [k, v] of Object.entries(known)) {
     if (clean.includes(k)) return v;
@@ -272,7 +307,9 @@ export const ServiceLogo: React.FC<ServiceLogoProps> = ({
   const { cache } = useIconCache();
   const cachedUrl = cacheKey ? cache[cacheKey] : undefined;
 
+  const fixed = hasFixedIcon(logoKey);
   const candidates = useMemo(() => {
+    if (fixed) return [];
     const list = resolveAutoIconCandidates({
       name,
       domain,
@@ -282,7 +319,7 @@ export const ServiceLogo: React.FC<ServiceLogoProps> = ({
     });
     // A persisted (already-downloaded) logo wins; fall back to live sources.
     return cachedUrl ? [cachedUrl, ...list] : list;
-  }, [cachedUrl, name, domain, iconUrl, iconSlug, steamAppId]);
+  }, [fixed, cachedUrl, name, domain, iconUrl, iconSlug, steamAppId]);
 
   const candidatesKey = candidates.join('|');
   const [sourceIndex, setSourceIndex] = useState(0);
@@ -326,7 +363,9 @@ export const ServiceLogo: React.FC<ServiceLogoProps> = ({
       }}
       aria-hidden="true"
     >
-      {currentUrl ? (
+      {fixed ? (
+        <FixedIcon logoKey={logoKey} className={svgClass} />
+      ) : currentUrl ? (
         <img
           src={currentUrl}
           alt=""

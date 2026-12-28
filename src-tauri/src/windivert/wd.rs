@@ -154,14 +154,12 @@ static DRIVER_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// If another program still holds the driver open, `sc stop` fails and
 /// we leave it alone; the installer hooks rename the locked file aside.
 pub fn stop_driver_service() {
-    use std::os::windows::process::CommandExt;
     if !DRIVER_USED.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     for name in ["WinDivert", "WinDivert64"] {
-        match std::process::Command::new("sc.exe")
+        match crate::proc::std_command("sc.exe")
             .args(["stop", name])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output()
         {
             Ok(out) if out.status.success() => {

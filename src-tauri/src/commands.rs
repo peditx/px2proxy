@@ -501,10 +501,8 @@ fn apply_dns_status(payload: &mut ConnStatusPayload, settings: &ProxySettings) {
 /// is logged, never fatal. No-op off Windows.
 #[cfg(windows)]
 async fn flush_dns_cache(reason: &str) {
-    let mut cmd = tokio::process::Command::new("ipconfig");
+    let mut cmd = crate::proc::tokio_command("ipconfig");
     cmd.arg("/flushdns");
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     match tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => logs::record(
             LogLevel::Info,
@@ -3770,23 +3768,21 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         if url.chars().any(|c| matches!(c, '"' | '&' | '|' | '^' | '<' | '>' | '%')) {
             return Err("url contains characters that cannot be opened safely".into());
         }
-        std::process::Command::new("cmd")
+        crate::proc::std_command("cmd")
             .args(["/C", "start", "", &url])
-            .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
-    std::process::Command::new("open")
+    crate::proc::std_command("open")
         .arg(&url)
         .spawn()
         .map_err(|e| e.to_string())?;
     #[cfg(all(unix, not(target_os = "macos")))]
-    std::process::Command::new("xdg-open")
+    crate::proc::std_command("xdg-open")
         .arg(&url)
         .spawn()
         .map_err(|e| e.to_string())?;
