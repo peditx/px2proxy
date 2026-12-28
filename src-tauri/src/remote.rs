@@ -1280,7 +1280,7 @@ async fn dispatch(
         "install_core_cmd" => {
             to_value(commands::install_core_cmd(state, arg(args, "engine")?).await?)
         }
-        "core_status" => to_value(commands::core_status(state).await?),
+        "core_status" => to_value(commands::core_status(app.clone(), state).await?),
         "import_core_bytes" => to_value(
             commands::import_core_bytes(state, arg(args, "engine")?, arg(args, "fileName")?, arg(args, "dataBase64")?).await?,
         ),

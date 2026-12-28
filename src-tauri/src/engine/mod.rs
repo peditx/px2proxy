@@ -136,6 +136,26 @@ pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) 
     None
 }
 
+/// First-run: copy bundled Xray/sing-box (+wintun.dll) from installer
+/// resources into the data cores dir so Settings shows them installed
+/// immediately, before any connect/update. Existing files are kept
+/// (user-updated/imported cores win). Returns count copied.
+pub fn install_bundled_cores(data_dir: &Path, resource_dir: Option<&Path>) -> usize {
+    let Some(rd) = resource_dir else { return 0 };
+    let src_dir = rd.join("cores");
+    let dest_dir = cores_dir(data_dir);
+    let _ = std::fs::create_dir_all(&dest_dir);
+    let mut copied = 0;
+    for name in [XRAY.bin_name, SINGBOX.bin_name, "wintun.dll"] {
+        let (src, dest) = (src_dir.join(name), dest_dir.join(name));
+        if src.is_file() && !dest.is_file() && std::fs::copy(&src, &dest).is_ok() {
+            copied += 1;
+            log::info!("installed bundled core {name} (preinstalled, no download)");
+        }
+    }
+    copied
+}
+
 /// Download + extract the PINNED release core binary into
 /// `{data_dir}/cores`. An existing binary whose version does not match
 /// the pin is replaced — that is how a machine that fetched an unpinned

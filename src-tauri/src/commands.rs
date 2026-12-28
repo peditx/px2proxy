@@ -225,17 +225,104 @@ async fn full_state(state: &State<'_, AppState>) -> Result<FullState, String> {
     })
 }
 
+/// Who owns a TCP port right now (Windows: netstat + process lookup).
+#[derive(Debug, Clone, Default)]
+struct PortOwner { pid: u32, name: String, path: String }
+impl PortOwner {
+    fn describe(&self) -> String {
+        if self.pid == 0 { return "unknown process".into(); }
+        if self.path.is_empty() { format!("{} (PID {})", self.name, self.pid) }
+        else { format!("{} (PID {}, {})", self.name, self.pid, self.path) }
+    }
+    /// Ours to kill: a previous px2proxy instance, or a core binary
+    /// running from our own data/install dirs. A foreign xray/sing-box
+    /// the user runs themselves is NOT ours.
+    fn is_own_orphan(&self, data_dir: &std::path::Path) -> bool {
+        let name = self.name.to_ascii_lowercase();
+        if name == "px2proxy.exe" && self.pid != std::process::id() { return true; }
+        let cores = ["sing-box.exe","sing-box-extended.exe","xray.exe","xray-pattn.exe","aether.exe","psiphon-tunnel-core.exe","lyrebird.exe"];
+        if !cores.contains(&name.as_str()) || self.path.is_empty() { return false; }
+        let path = self.path.to_ascii_lowercase().replace('/', "\\");
+        let data = data_dir.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        path.contains("px2proxy") || (!data.is_empty() && path.starts_with(&data))
+    }
+}
+
+#[cfg(windows)]
+async fn port_owner(port: u16) -> Option<PortOwner> {
+    let out = crate::proc::tokio_command("netstat").args(["-ano","-p","TCP"]).output().await.ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let pid = parse_netstat_owner(&text, port)?;
+    let mut owner = PortOwner { pid, ..Default::default() };
+    // Name + executable path in one no-window PowerShell call.
+    let script = format!("$p=Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\"; if($p){{ \"$($p.Name)|$($p.ExecutablePath)\" }}");
+    if let Ok(out) = crate::proc::tokio_command("powershell").args(["-NoProfile","-NonInteractive","-Command",&script]).output().await {
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some((n, path)) = line.split_once('|') { owner.name = n.trim().into(); owner.path = path.trim().into(); }
+    }
+    if owner.name.is_empty() {
+        if let Ok(out) = crate::proc::tokio_command("tasklist").args(["/FI",&format!("PID eq {pid}"),"/FO","CSV","/NH"]).output().await {
+            let line = String::from_utf8_lossy(&out.stdout).trim().trim_matches('"').to_string();
+            owner.name = line.split("\",\"").next().unwrap_or("").into();
+        }
+    }
+    Some(owner)
+}
+#[cfg(not(windows))]
+async fn port_owner(_port: u16) -> Option<PortOwner> { None }
+
+/// Parse `netstat -ano` for the LISTENING pid on `port`.
+fn parse_netstat_owner(text: &str, port: u16) -> Option<u32> {
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 5 && f[0].eq_ignore_ascii_case("TCP") && f[3].eq_ignore_ascii_case("LISTENING")
+            && f[1].rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) == Some(port) {
+            return f[4].parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+async fn kill_pid(pid: u32) -> bool {
+    crate::proc::tokio_command("taskkill").args(["/PID",&pid.to_string(),"/T","/F"]).output().await
+        .map(|o| o.status.success()).unwrap_or(false)
+}
+#[cfg(not(windows))]
+async fn kill_pid(_pid: u32) -> bool { false }
+
+/// Fallback candidates after `port`, skipping reserved/node/remote ports.
+fn fallback_candidates(port: u16, reserved: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut c = port;
+    for _ in 0..400 {
+        c = match c.checked_add(1) { Some(v) if v >= 1024 => v, _ => 12_080 };
+        if c == port { break; }
+        // candidate, its legacy core neighbours and node-port pairs must be clear
+        if reserved.iter().any(|&r| r == c || r == c.saturating_add(100) || r == c.saturating_add(101)) { continue; }
+        out.push(c);
+        if out.len() >= 100 { break; }
+    }
+    out
+}
+
+fn is_addr_in_use(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<std::io::Error>()
+        .map(|io| io.kind() == std::io::ErrorKind::AddrInUse).unwrap_or(false))
+        || format!("{e:#}").to_ascii_lowercase().contains("address already in use")
+        || format!("{e:#}").contains("10048")
+}
+
 /// Ensure the local mixed proxy is running with the CURRENT settings.
-/// A local_host/local_port/udp change restarts the listener (the old code
-/// kept the first listener forever, so a port change never applied).
+/// A local_host/local_port/udp change restarts the listener. If the
+/// configured port is occupied: kill our own orphan core/previous
+/// instance and retry; if a foreign process owns it, fall back to a
+/// free port, persist it as the new local_port (UI + system proxy
+/// follow), and only fail — naming the owner — if no port works.
 async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
     let (host, port, udp) = {
         let s = state.store.read().await;
-        (
-            s.settings.local_host.clone(),
-            s.settings.local_port,
-            s.settings.udp_quic_forward,
-        )
+        (s.settings.local_host.clone(), s.settings.local_port, s.settings.udp_quic_forward)
     };
     let mut guard = state.proxy.lock().await;
     let mut cfg_guard = state.proxy_cfg.lock().await;
@@ -244,37 +331,87 @@ async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
     }
     if let Some(mut old) = guard.take() {
         old.stop();
-        logs::record(
-            LogLevel::Info,
-            "proxy",
-            "mixed proxy restarting with new settings",
-        );
-        // Give the accept task a moment to drop the listener so rebinding
-        // the same port (udp-only change) does not race it.
+        logs::record(LogLevel::Info, "proxy", "mixed proxy restarting with new settings");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     *cfg_guard = None;
-    let cfg = proxy::ProxyConfig {
-        host: host.clone(),
-        port,
-        username: None,
-        password: None,
-        udp_enabled: udp,
-        udp_idle_secs: 120,
+    let mk = |port: u16| proxy::ProxyConfig {
+        host: host.clone(), port, username: None, password: None,
+        udp_enabled: udp, udp_idle_secs: 120,
     };
-    match proxy::start(cfg, state.upstream.clone()).await {
-        Ok(p) => {
-            logs::record(
-                LogLevel::Info,
-                "proxy",
-                format!("mixed proxy listening on {}", p.addr()),
-            );
-            *guard = Some(p);
-            *cfg_guard = Some((host, port, udp));
-            Ok(())
+    // Fast path + short retry for restart races.
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match proxy::start(mk(port), state.upstream.clone()).await {
+            Ok(p) => {
+                logs::record(LogLevel::Info, "proxy", format!("mixed proxy listening on {}", p.addr()));
+                *guard = Some(p); *cfg_guard = Some((host, port, udp));
+                return Ok(());
+            }
+            Err(e) if is_addr_in_use(&e) => {
+                last_err = Some(e);
+                if attempt < 2 { tokio::time::sleep(std::time::Duration::from_millis(300)).await; }
+            }
+            Err(e) => return Err(err(e)),
         }
-        Err(e) => Err(err(e)),
     }
+    // Occupied. Identify the owner; reclaim from our own orphan.
+    let owner = port_owner(port).await;
+    if let Some(owner) = &owner {
+        logs::record(LogLevel::Warn, "proxy",
+            format!("mixed proxy port {host}:{port} is occupied by {}", owner.describe()));
+        if owner.is_own_orphan(&state.data_dir) {
+            logs::record(LogLevel::Warn, "proxy",
+                format!("killing orphaned own process {} to reclaim port {port}", owner.describe()));
+            if kill_pid(owner.pid).await {
+                for _ in 0..10 {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    match proxy::start(mk(port), state.upstream.clone()).await {
+                        Ok(p) => {
+                            logs::record(LogLevel::Info, "proxy", format!("mixed proxy listening on {}", p.addr()));
+                            *guard = Some(p); *cfg_guard = Some((host, port, udp));
+                            return Ok(());
+                        }
+                        Err(e) if is_addr_in_use(&e) => last_err = Some(e),
+                        Err(e) => return Err(err(e)),
+                    }
+                }
+            }
+        }
+    }
+    // Foreign owner (or reclaim failed): fall back to a free port and
+    // persist it so UI, system proxy and status all show the real one.
+    let reserved: Vec<u16> = {
+        let s = state.store.read().await;
+        let mut r: Vec<u16> = s.node_socks_ports.values().flat_map(|&p| [p, p.saturating_add(1)]).collect();
+        r.push(s.settings.remote_port);
+        r
+    };
+    for cand in fallback_candidates(port, &reserved) {
+        match proxy::start(mk(cand), state.upstream.clone()).await {
+            Ok(p) => {
+                let owner_desc = owner.as_ref().map(|o| o.describe()).unwrap_or_else(|| "another process".into());
+                logs::record(LogLevel::Warn, "proxy", format!(
+                    "mixed proxy port {port} taken by {owner_desc}; using {cand} instead (saved as new local port)"));
+                {
+                    let mut store = state.store.write().await;
+                    store.settings.local_port = cand;
+                    store.ensure_node_socks_ports();
+                }
+                if let Err(e) = state.save_store().await {
+                    logs::record(LogLevel::Warn, "proxy", format!("could not persist fallback port: {e}"));
+                }
+                *guard = Some(p); *cfg_guard = Some((host, cand, udp));
+                return Ok(());
+            }
+            Err(e) if is_addr_in_use(&e) => { last_err = Some(e); continue; }
+            Err(e) => return Err(err(e)),
+        }
+    }
+    let owner_desc = owner.as_ref().map(|o| o.describe()).unwrap_or_else(|| "unknown process".into());
+    Err(format!(
+        "Connection failed: bind {host}:{port} for mixed proxy — port is held by {owner_desc} and no free fallback port was available{}",
+        last_err.map(|e| format!(" ({e:#})")).unwrap_or_default()))
 }
 
 /// Restart the mixed proxy only if it is already running (settings change
@@ -1967,7 +2104,7 @@ async fn connect_inner(
 
     // Resolve the active node, allocate stable per-node SOCKS ports for
     // every config, and snapshot everything the cores need.
-    let (node, settings, store_snapshot, catalog_snapshot) = {
+    let (node, mut settings, store_snapshot, catalog_snapshot) = {
         let mut store = state.store.write().await;
         let catalog = state.catalog.read().await;
         let node = match &node_id {
@@ -2044,6 +2181,9 @@ async fn connect_inner(
         maybe_remove_kill_switch(state, &kind).await;
         return Err(e);
     }
+    // ensure_proxy may have fallen back to a free port and persisted it;
+    // system proxy + status below must use the real listening port.
+    settings.local_port = state.store.read().await.settings.local_port;
     let started_at = crate::models::now_ms();
     let rdir = resource_dir(app);
 
@@ -3834,10 +3974,12 @@ pub async fn update_core(state: State<'_, AppState>, engine: CoreEngine) -> Resu
 }
 
 #[tauri::command]
-pub async fn core_status(state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
+pub async fn core_status(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
+    let rdir = resource_dir(&app);
+    engine::install_bundled_cores(&state.data_dir, rdir.as_deref());
     let mut out = Vec::new();
     for spec in [engine::XRAY, engine::SINGBOX, engine::AETHER, engine::PATTN] {
-        let found = engine::find_core(&spec, &state.data_dir, None);
+        let found = engine::find_core(&spec, &state.data_dir, rdir.as_deref());
         let version = match &found {
             Some(path) => engine::core_version(path, spec.engine).await,
             None => None,
@@ -3848,6 +3990,7 @@ pub async fn core_status(state: State<'_, AppState>) -> Result<Vec<serde_json::V
             "installed": found.is_some(),
             "path": found.map(|p| p.to_string_lossy().to_string()),
             "pinnedTag": spec.pinned_tag,
+            "bundled": matches!(spec.engine, crate::models::CoreEngine::Xray | crate::models::CoreEngine::SingBox),
             "version": version,
             "versionOk": version
                 .as_deref()
@@ -4059,4 +4202,31 @@ pub async fn export_diagnostics(state: State<'_, AppState>, path: String) -> Res
     // log may itself end up in a shared bundle.
     logs::record(LogLevel::Info, "diagnostics", "diagnostics bundle exported");
     Ok(())
+}
+
+#[cfg(test)]
+mod port_conflict_tests {
+    use super::*;
+    #[test]
+    fn netstat_owner_parsed() {
+        let t = "  TCP    127.0.0.1:2080       0.0.0.0:0              LISTENING       4242\n  TCP    127.0.0.1:2081       0.0.0.0:0              LISTENING       99\n";
+        assert_eq!(parse_netstat_owner(t, 2080), Some(4242));
+        assert_eq!(parse_netstat_owner(t, 9999), None);
+    }
+    #[test]
+    fn own_orphan_only_ours() {
+        let data = std::path::Path::new(r"C:\Users\x\AppData\Roaming\ir.peditx.px2proxy");
+        let own = PortOwner { pid: 1, name: "xray.exe".into(), path: r"C:\Users\x\AppData\Roaming\ir.peditx.px2proxy\cores\xray.exe".into() };
+        assert!(own.is_own_orphan(data));
+        let foreign = PortOwner { pid: 2, name: "xray.exe".into(), path: r"D:\tools\xray.exe".into() };
+        assert!(!foreign.is_own_orphan(data));
+        let other = PortOwner { pid: 3, name: "v2rayN.exe".into(), path: r"D:\v2rayN.exe".into() };
+        assert!(!other.is_own_orphan(data));
+    }
+    #[test]
+    fn fallback_skips_reserved() {
+        let c = fallback_candidates(2080, &[2081, 2182, 9191]);
+        assert_eq!(c[0], 2083); // 2081 reserved, 2082+100=2182 reserved
+        assert!(!c.contains(&9191));
+    }
 }

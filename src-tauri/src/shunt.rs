@@ -149,6 +149,10 @@ pub const SHUNT_DOMAINS: &[&str] = &[
     "wondershare.com",
     "youtube.com",
     "ytimg.com",
+    // Financial / exchanges
+    "binance.com","bnbstatic.com","okx.com","okex.com","bybit.com",
+    "kucoin.com","kucdn.com","coinbase.com","kraken.com","bitget.com",
+    "mexc.com","gate.io","gate.com",
     // --- geosite: expansions (approximate apexes, see module docs) ---
     // geosite:blizzard (exact Blizzard/Battle.net + CDN hosts; no broad
     // akamaihd.net/akamaized.net suffix)

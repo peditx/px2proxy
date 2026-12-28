@@ -67,6 +67,7 @@ const CATEGORY_ORDER: Array<'all' | 'favorites' | ServiceCategory> = [
   'music',
   'daw',
   'video',
+  'financial',
   'discord',
   'social',
 ];
@@ -75,32 +76,51 @@ const GENRE_ORDER: Array<'all' | GameGenre> = [
   'all', 'fps', 'battle-royale', 'moba', 'rpg', 'racing', 'sports', 'survival', 'other',
 ];
 
-/** Big-card artwork: banner URL from the catalog, else Steam header art,
- *  cached in localStorage once it loads; fixed icon tile as final fallback. */
+/** Big-card artwork candidates, best first: catalog banner, then Steam
+ *  header on both CDNs, capsule and library hero. Exported for tests. */
+export function bannerCandidates(app: ServiceApp): string[] {
+  const steam = app.steamAppId
+    ? [
+        `https://cdn.cloudflare.steamstatic.com/steam/apps/${app.steamAppId}/header.jpg`,
+        `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/header.jpg`,
+        `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/capsule_616x353.jpg`,
+        `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/library_hero.jpg`,
+        `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/capsule_231x87.jpg`,
+      ]
+    : [];
+  return [...new Set([app.bannerUrl, ...steam].filter((u): u is string => Boolean(u)))];
+}
+
+/** Designed fixed poster: brand gradient + pattern + logo + name. Used when
+ *  no artwork URL exists or every candidate failed (offline / CDN blocked),
+ *  so a card never looks broken or empty. */
+const PosterFallback: React.FC<{ app: ServiceApp }> = ({ app }) => (
+  <div
+    className="relative flex h-32 w-full flex-col items-center justify-center gap-2 overflow-hidden sm:h-36"
+    style={{
+      background: `radial-gradient(circle at 85% -20%, ${app.brandColor}66, transparent 55%), linear-gradient(135deg, ${app.brandColor}40, #0B0D10 78%)`,
+    }}
+  >
+    <div aria-hidden className="pointer-events-none absolute inset-0 opacity-[0.13]"
+      style={{ backgroundImage: `repeating-linear-gradient(115deg, ${app.brandColor} 0 1px, transparent 1px 14px)` }} />
+    <ServiceLogo logoKey={app.logoKey} brandColor={app.brandColor} name={app.name}
+      domain={app.domains[0]} iconUrl={app.iconUrl} iconSlug={app.iconSlug}
+      steamAppId={app.steamAppId} cacheKey={app.id} size="lg" />
+    <span className="relative max-w-[90%] truncate text-sm font-bold tracking-wide text-white/90">
+      {app.name}
+    </span>
+  </div>
+);
+
 const AppBanner: React.FC<{ app: ServiceApp }> = ({ app }) => {
-  const candidates = [
-    app.bannerUrl,
-    app.steamAppId
-      ? `https://cdn.cloudflare.steamstatic.com/steam/apps/${app.steamAppId}/header.jpg`
-      : undefined,
-    app.steamAppId
-      ? `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/header.jpg`
-      : undefined,
-  ].filter((u): u is string => Boolean(u));
+  const candidates = bannerCandidates(app);
   const [idx, setIdx] = useState(0);
+  // Reset when the card is reused for another app (filter/search), otherwise
+  // a previously-exhausted candidate list hides the new app's artwork.
+  const [forId, setForId] = useState(app.id);
+  if (forId !== app.id) { setForId(app.id); setIdx(0); }
   const url = candidates[idx];
-  if (!url) {
-    return (
-      <div
-        className="flex h-32 w-full items-center justify-center sm:h-36"
-        style={{ background: `linear-gradient(135deg, ${app.brandColor}55, #0B0D10 75%)` }}
-      >
-        <ServiceLogo logoKey={app.logoKey} brandColor={app.brandColor} name={app.name}
-          domain={app.domains[0]} iconUrl={app.iconUrl} iconSlug={app.iconSlug}
-          steamAppId={app.steamAppId} cacheKey={app.id} size="lg" />
-      </div>
-    );
-  }
+  if (!url) return <PosterFallback app={app} />;
   return (
     <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer"
       onError={() => setIdx((i) => i + 1)}
@@ -330,6 +350,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
       nvidia: 0,
       daw: 0,
       video: 0,
+      financial: 0,
     };
     for (const s of services) counts[s.category] += 1;
     return counts;
@@ -1001,7 +1022,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     onChange={(e) => setNewCategory(e.target.value as ServiceCategory)}
                     className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
                   >
-                    {(['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'social'] as ServiceCategory[]).map(
+                    {(['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'financial', 'social'] as ServiceCategory[]).map(
                       (cat) => (
                         <option key={cat} value={cat}>
                           {t.categories[cat]}

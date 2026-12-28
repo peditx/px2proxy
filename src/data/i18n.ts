@@ -341,6 +341,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       nvidia: 'NVIDIA',
       daw: 'Music Production',
       video: 'Video Editing',
+      financial: 'Financial',
     },
     apps: {
       title: 'Apps, Games & Services',
@@ -646,6 +647,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       nvidia: 'انویدیا',
       daw: 'تولید موسیقی (DAW)',
       video: 'ویرایش ویدیو',
+      financial: 'مالی و ترید',
     },
     apps: {
       title: 'بازی‌ها، دیسکورد و سرویس‌ها',
@@ -951,6 +953,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       nvidia: 'NVIDIA',
       daw: 'Музыкальное производство',
       video: 'Видеомонтаж',
+      financial: 'Финансы',
     },
     apps: {
       title: 'Игры, Discord и сервисы',
@@ -1256,6 +1259,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       nvidia: 'NVIDIA',
       daw: '音乐制作',
       video: '视频剪辑',
+      financial: '金融',
     },
     apps: {
       title: '游戏、Discord 与应用',

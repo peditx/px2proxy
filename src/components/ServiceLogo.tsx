@@ -9,6 +9,11 @@ import {
   siBandlab,
   siBitwig,
   siBattledotnet,
+  siBinance,
+  siCoinbase,
+  siKucoin,
+  siOkx,
+  siTradingview,
   siBetterdiscord,
   siBluesky,
   siBungie,
@@ -100,6 +105,11 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   cakewalk: siBandlab,
   bitwig: siBitwig,
   battlenet: siBattledotnet,
+  binance: siBinance,
+  coinbase: siCoinbase,
+  kucoin: siKucoin,
+  okx: siOkx,
+  tradingview: siTradingview,
   betterdiscord: siBetterdiscord,
   bluesky: siBluesky,
   bungie: siBungie,
@@ -188,15 +198,46 @@ export const FIXED_ICON_KEYS = new Set([
   'flstudio', 'ableton', 'cubase', 'studioone', 'protools', 'reaper', 'bitwig', 'reason', 'cakewalk', 'audacity', 'ilok', 'wavescentral', 'nativeaccess', 'uaconnect', 'arturia', 'splice',
   // Video editing: Adobe/CapCut marks are not in simple-icons, render offline
   'capcut', 'premierepro', 'aftereffects', 'photoshop', 'illustrator', 'creativecloud', 'davinciresolve', 'vegaspro', 'sonycatalyst', 'filmora', 'camtasia', 'obsstudio',
+  'binance','okx','bybit','kucoin','coinbase','kraken','tradingview','bitget','mexc','gateio',
 ]);
 
 const VIDEO_ICON_KEYS = new Set([
   'capcut', 'premierepro', 'aftereffects', 'photoshop', 'illustrator', 'creativecloud', 'davinciresolve', 'vegaspro', 'sonycatalyst', 'filmora', 'camtasia', 'obsstudio',
+  'binance','okx','bybit','kucoin','coinbase','kraken','tradingview','bitget','mexc','gateio',
 ]);
 
 export function hasFixedIcon(logoKey: string): boolean {
   return FIXED_ICON_KEYS.has(logoKey);
 }
+
+
+/** Proper per-product brand badges (Adobe removed from simple-icons):
+ *  official two-letter marks on brand colors, FL Studio / CapCut /
+ *  exchanges without a simple-icons mark. Never a generic glyph. */
+const MONOGRAM_ICONS: Record<string, { text: string; bg: string; fg: string }> = {
+  premierepro: { text: 'Pr', bg: '#00005B', fg: '#EA77FF' },
+  aftereffects: { text: 'Ae', bg: '#00005B', fg: '#9999FF' },
+  photoshop: { text: 'Ps', bg: '#001E36', fg: '#31A8FF' },
+  illustrator: { text: 'Ai', bg: '#330000', fg: '#FF9A00' },
+  creativecloud: { text: 'Cc', bg: '#1B1B1B', fg: '#FA0F00' },
+  flstudio: { text: 'FL', bg: '#1E2A24', fg: '#F57C00' },
+  capcut: { text: 'Cc', bg: '#111111', fg: '#00C2CB' },
+  camtasia: { text: 'Ca', bg: '#0A3D2E', fg: '#3DDC84' },
+  ableton: { text: 'Ab', bg: '#1A1A1A', fg: '#FFFFFF' },
+  studioone: { text: 'S1', bg: '#10243E', fg: '#4DA3FF' },
+  reaper: { text: 'Re', bg: '#1F2A1F', fg: '#7AC74F' },
+  ilok: { text: 'iL', bg: '#222222', fg: '#FFFFFF' },
+  wavescentral: { text: 'W', bg: '#0B1E3A', fg: '#4DA3FF' },
+  nativeaccess: { text: 'NI', bg: '#111111', fg: '#FFFFFF' },
+  uaconnect: { text: 'UA', bg: '#1A1A1A', fg: '#E8B34B' },
+  arturia: { text: 'Ar', bg: '#1A1A1A', fg: '#FFFFFF' },
+  splice: { text: 'Sp', bg: '#101820', fg: '#6C5CE7' },
+  bybit: { text: 'By', bg: '#17181E', fg: '#F7A600' },
+  kraken: { text: 'Kr', bg: '#1B1035', fg: '#9D8CFF' },
+  bitget: { text: 'Bg', bg: '#0B1220', fg: '#00F0FF' },
+  mexc: { text: 'MX', bg: '#0A1F1A', fg: '#00B897' },
+  gateio: { text: 'Gt', bg: '#0A1633', fg: '#6E9BFF' },
+};
 
 const FixedIcon: React.FC<{ logoKey: string; className: string }> = ({ logoKey, className }) => {
   if (logoKey === 'muse') {
@@ -215,6 +256,15 @@ const FixedIcon: React.FC<{ logoKey: string; className: string }> = ({ logoKey, 
     return (
       <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
         <path d={siSuno.path} />
+      </svg>
+    );
+  }
+  const mono = MONOGRAM_ICONS[logoKey];
+  if (mono) {
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+        <rect x="1" y="1" width="22" height="22" rx="5" fill={mono.bg} />
+        <text x="12" y="16.5" textAnchor="middle" fontSize={mono.text.length > 1 ? 10.5 : 13} fontWeight="700" fontFamily="system-ui, sans-serif" fill={mono.fg}>{mono.text}</text>
       </svg>
     );
   }

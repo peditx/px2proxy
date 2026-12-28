@@ -8,7 +8,8 @@ export type ServiceCategory =
   | 'consoles'
   | 'nvidia'
   | 'daw'
-  | 'video';
+  | 'video'
+  | 'financial';
 
 export type GameGenre =
   | 'fps'

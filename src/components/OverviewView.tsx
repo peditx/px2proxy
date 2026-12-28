@@ -221,7 +221,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
     { id: 'direct', label: t.home.modeDirect },
   ];
 
-  const categories: ServiceCategory[] = ['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'social'];
+  const categories: ServiceCategory[] = ['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'financial', 'social'];
 
   return (
     <div className="space-y-4">

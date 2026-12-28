@@ -131,6 +131,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#FA4454',
     executables: ['VALORANT-Win64-Shipping.exe', 'VALORANT.exe'],
     domains: ['playvalorant.com', 'valorant.secure.dyn.riotcdn.net'],
+    bannerUrl: 'https://cmsassets.rgpub.io/sanity/images/dsfx7636/news/cbf4460132cdfeb2a97fad5f9dd25ba0bc058f76-128x128.png?accountingTag=VAL&w=1200&h=630&fm=webp&fit=crop&crop=center',
     iconSlug: 'valorant',
     udpRecommended: true,
   },
@@ -166,6 +167,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#C8AA6E',
     executables: ['League of Legends.exe', 'LeagueClient.exe'],
     domains: ['leagueoflegends.com', 'lolstatic.com'],
+    bannerUrl: 'https://cmsassets.rgpub.io/sanity/images/dsfx7636/news/565197caf987af4e4da307df6e2b235a28714736-837x469.jpg?accountingTag=LoL&w=1200&h=630&fm=webp&fit=crop&crop=center',
     iconSlug: 'leagueoflegends',
     udpRecommended: true,
   },
@@ -242,6 +244,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#5CB23B',
     executables: ['Minecraft.Windows.exe', 'javaw.exe'],
     domains: ['minecraft.net', 'mojang.com'],
+    bannerUrl: 'https://www.minecraft.net/content/dam/minecraftnet/franchise/logos/minecraft-creeper-face.jpg',
     udpRecommended: true,
   },
   {
@@ -252,6 +255,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#1E293B',
     executables: ['RobloxPlayerBeta.exe'],
     domains: ['roblox.com', 'rbxcdn.com'],
+    bannerUrl: 'https://images.rbxcdn.com/5348266ea6c5e67b19d6a814cbbb70f6.jpg',
     iconSlug: 'roblox',
     udpRecommended: true,
   },
@@ -471,6 +475,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#6366F1',
     executables: ['StarRail.exe'],
     domains: ['hsr.hoyoverse.com'],
+    bannerUrl: 'https://fastcdn.hoyoverse.com/mi18n/hkrpg_global/m20261207hy2iaujbpc/upload/bb0d7ea5c686f73e521e9ed423050034_1241399578080464526.jpg',
     udpRecommended: true,
   },
   {
@@ -481,6 +486,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#F59E0B',
     executables: ['ZenlessZoneZero.exe'],
     domains: ['zenless.hoyoverse.com'],
+    bannerUrl: 'https://fastcdn.hoyoverse.com/mi18n/nap_global/m20261104hy3hysf0g0/upload/80d59ae462765bb2110e26df63bae1ea_3092610624453743844.jpg',
     udpRecommended: true,
   },
   {
@@ -501,6 +507,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     brandColor: '#1D4ED8',
     executables: ['Wow.exe', 'WowClassic.exe'],
     domains: ['worldofwarcraft.blizzard.com'],
+    bannerUrl: 'https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/bltb5a24e5ab1e2cfb0/6a88e3589b942efdb6f74110/wow-thumbnail-homepage.jpg',
     udpRecommended: true,
   },
   {
@@ -1793,6 +1800,17 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     domains: ['obsproject.com'],
     iconSlug: 'obsstudio',
   },
+  // ===== FINANCIAL (10) — exchanges & trading =====
+  { id:'binance', name:'Binance', category:'financial', logoKey:'binance', brandColor:'#F0B90B', executables:['Binance.exe'], domains:['binance.com','binance.me','bnbstatic.com'], iconSlug:'binance' },
+  { id:'okx', name:'OKX', category:'financial', logoKey:'okx', brandColor:'#FFFFFF', executables:['OKX.exe'], domains:['okx.com','okex.com'], iconSlug:'okx', bannerUrl:'https://www.okx.com/cdn/assets/imgs/244/84D446EF6A65AF94.jpeg' },
+  { id:'bybit', name:'Bybit', category:'financial', logoKey:'bybit', brandColor:'#F7A600', executables:['Bybit.exe'], domains:['bybit.com','bybitglobal.com'] },
+  { id:'kucoin', name:'KuCoin', category:'financial', logoKey:'kucoin', brandColor:'#24AE8F', executables:['KuCoin.exe'], domains:['kucoin.com','kucdn.com'], iconSlug:'kucoin', bannerUrl:'https://assets.staticimg.com/@kudos/runtime/2.0.6/assets/og-ea52b6f9440e857c.jpg' },
+  { id:'coinbase', name:'Coinbase', category:'financial', logoKey:'coinbase', brandColor:'#0052FF', executables:[], domains:['coinbase.com','coinbasecdn.com'], iconSlug:'coinbase' },
+  { id:'kraken', name:'Kraken', category:'financial', logoKey:'kraken', brandColor:'#5741D9', executables:['Kraken.exe'], domains:['kraken.com'], bannerUrl:'https://assets-cms.kraken.com/images/51n36hrp/facade/fb7be0bec460a4c04256ee14d1e84bc4f53fac01-1600x900.png?w=1200&fit=min' },
+  { id:'tradingview', name:'TradingView', category:'financial', logoKey:'tradingview', brandColor:'#2962FF', executables:['TradingView.exe'], domains:['tradingview.com','tradingview-widget.com'], iconSlug:'tradingview', bannerUrl:'https://s.tradingview.com/static/images/illustrations/main-page.jpg' },
+  { id:'bitget', name:'Bitget', category:'financial', logoKey:'bitget', brandColor:'#00F0FF', executables:['Bitget.exe'], domains:['bitget.com','bitgetimg.com'], bannerUrl:'https://img.bgstatic.com/video/open_graph_new.png' },
+  { id:'mexc', name:'MEXC', category:'financial', logoKey:'mexc', brandColor:'#00B897', executables:[], domains:['mexc.com','mexc.co'] },
+  { id:'gateio', name:'Gate.io', category:'financial', logoKey:'gateio', brandColor:'#2354E6', executables:[], domains:['gate.io','gate.com'] },
 ];
 
 export const GAME_GENRES: Record<string, import('../types/proxy').GameGenre> = {

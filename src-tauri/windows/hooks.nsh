@@ -20,6 +20,8 @@
 ;      NEVER /REBOOTOK: that sets the NSIS reboot flag and the installer
 ;      prompts the user to reboot after an upgrade (reported on v0.3.33).
 ;      A leftover .px2old file is harmless; a reboot prompt is not.
+; All external tools run via nsExec (hidden, no console flash; plain
+; ExecWait on a console exe opens a visible CMD window - reported v0.4.1).
 ; The next WinDivertOpen reinstalls the driver service from the fresh
 ; WinDivert64.sys, so deleting the service here is safe.
 
@@ -53,12 +55,16 @@
 ; actually worked (exit 0) or it was already stopped (1062), so we never
 ; mark a service another program is actively using for deletion.
 !macro PX2_STOP_SERVICE UNIQ
-  ExecWait '"$SYSDIR\sc.exe" stop "$0"' $1
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" stop "$0"'
+  Pop $1
+  Pop $2
   IntCmp $1 0 px2_svc_delete_${UNIQ} px2_svc_check_${UNIQ} px2_svc_check_${UNIQ}
   px2_svc_check_${UNIQ}:
   IntCmp $1 1062 px2_svc_delete_${UNIQ} px2_svc_done_${UNIQ} px2_svc_done_${UNIQ}
   px2_svc_delete_${UNIQ}:
-  ExecWait '"$SYSDIR\sc.exe" delete "$0"' $1
+  nsExec::ExecToStack '"$SYSDIR\sc.exe" delete "$0"'
+  Pop $1
+  Pop $2
   px2_svc_done_${UNIQ}:
 !macroend
 
@@ -69,9 +75,13 @@
   ; close its WinDivert handles, then force-kill the whole tree (cores
   ; included). The installer itself is px2proxy_<ver>_x64-setup.exe, so
   ; /IM px2proxy.exe can never match us.
-  ExecWait '"$SYSDIR\taskkill.exe" /IM px2proxy.exe /T' $1
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /IM px2proxy.exe /T'
+  Pop $1
+  Pop $2
   Sleep 1500
-  ExecWait '"$SYSDIR\taskkill.exe" /F /IM px2proxy.exe /T' $1
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /IM px2proxy.exe /T'
+  Pop $1
+  Pop $2
   Sleep 500
   ; WinDivert 2.2 registers its driver service as "WinDivert"; some builds
   ; use "WinDivert64". Try both; failures (not elevated / not present) are

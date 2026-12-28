@@ -43,13 +43,20 @@ Made by [PeDitX](https://peditx.ir)
 ### Protocols & engines
 - VLESS (incl. Reality), VMess, Trojan-GFW, Shadowsocks, Hysteria2, WireGuard, SOCKS5, HTTP.
 - Tunnel engines **sing-box** ([sing-box-extended](https://github.com/shtorm-7/sing-box-extended), for XHTTP) and **Xray-core** are managed as child processes — configs are
-  generated from your node automatically. Cores are downloaded on demand (one click in
-  Settings → Engines) or picked up from the app directory / PATH.
+  generated from your node automatically. **Xray-core, sing-box-extended and Wintun are bundled in the installer** and are
+  ready on first launch — no core download is needed to start. PattN and Aether remain
+  optional downloads. Every core can be **imported from a local ZIP/EXE file** and
+  **updated from inside the app** with the Update core button (user-triggered only,
+  never automatic); downloads resume after interruptions and verify pinned SHA-256
+  checksums, with mirror fallback when GitHub is throttled.
 
 ### Subscriptions & import
 - Subscription URLs with User-Agent profiles (`sing-box` / `Xray` / `Clash Meta`),
   profile-title & traffic-quota headers, scheduled sync with stable node reconciliation
   (ids and measured latency survive updates).
+- Subscription fetching is resilient: direct connection (never through a dead
+  system proxy), retries with backoff, streamed bodies up to 16 MB and exact error
+  details naming the host and cause.
 - Bulk share links (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `socks5://`, …),
   config files (`.json`, `.conf`, `.txt`), raw-config paste, and a manual
   per-protocol form.
@@ -66,12 +73,34 @@ Made by [PeDitX](https://peditx.ir)
   apps while the tunnel is not verified, with crash-recovery cleanup.
 
 ### Routing & apps
-- Per-app catalog (games, Discord, launchers, AI, music, social) with proxy / direct / block
-  actions, UDP-boost toggle, per-app config selection and custom app entries.
+- **Banner-card catalog by default** (small-icon and table views are optional): every
+  game/app is a large card with official artwork fetched from its catalog address
+  (Steam headers and service CDNs), cached after first load, with a designed brand
+  poster fallback so a card is never blank. Fixed offline brand icons are built in.
+- **Category chips** across the top — games (with genre filters), AI, launchers,
+  consoles (Xbox / PlayStation), NVIDIA, music, **music production (DAW)** such as
+  FL Studio and Ableton plus plugin managers, **video editing** such as CapCut,
+  Premiere Pro and the Adobe/Sony suites, **financial** services such as Binance,
+  OKX and TradingView, Discord and social — plus Muse, Google Antigravity and
+  Suno / Google Flow Music support.
+- **Floating connect bar** over the bottom menu: connect/disconnect and Stop all
+  stay one tap away, with live status and the number of active routes.
+- Per-app catalog with proxy / direct / block actions, UDP-boost toggle, per-app
+  config selection and custom app entries.
 - Auto-detect running & installed apps on your PC.
 - Custom routing rules: domain / geosite / CIDR / process lists (include, exclude, block).
 
-### App
+### Remote & app
+- **LAN Remote**: the full app is served from your own PC on a fixed user-chosen
+  address (default port **9191**, changeable) with an always-visible QR code and
+  installable PWA support on Android/iOS. **HTTPS is optional** and explained in
+  the app: turn it on (with the local CA) for a real PWA install, or keep plain
+  HTTP on your trusted home network — no password/token is required on LAN.
+- **No console-window flashes**: the installer and every background helper run
+  fully hidden; opening Remote or Settings never pops CMD windows.
+- **Mixed-proxy port conflicts heal themselves**: an orphaned px2proxy core is
+  cleaned up and its port reclaimed; if another program owns the port, px2proxy
+  moves to the next free port, saves it and names the owning process in the log.
 - Multilingual UI: English, فارسی, Русский, 中文 (RTL-aware).
 - System tray, minimize-to-tray, single instance, backup export / import, reset to defaults.
 - Windows 11-styled custom title bar, NSIS installer (per-user, no admin required for install).

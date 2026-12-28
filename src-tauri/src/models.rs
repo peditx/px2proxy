@@ -15,6 +15,7 @@ pub enum ServiceCategory {
     Nvidia,
     Daw,
     Video,
+    Financial,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

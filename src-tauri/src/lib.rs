@@ -61,6 +61,9 @@ pub fn run() {
             std::fs::create_dir_all(data_dir.join("cores"))?;
             std::fs::create_dir_all(data_dir.join("configs"))?;
 
+            // Preinstalled cores: copy bundled Xray/sing-box into the
+            // data dir at first run so they show installed immediately.
+            engine::install_bundled_cores(&data_dir, app.path().resource_dir().ok().as_deref());
             let state = AppState::new(data_dir.clone());
             logs::install_logger();
             app.manage(state);
