@@ -403,7 +403,36 @@ pub struct AppRuleState {
     pub udp_node_id: Option<String>,
 }
 
+/// True when a proxied service must run Full (TCP+UDP via its config):
+/// catalog `region_blocked` services, Overwatch 2 unconditionally (the
+/// hardcoded fallback for when the catalog has not been pushed yet), and
+/// Battle.net while Overwatch is proxied (linked: login/voice must exit
+/// through the same node as gameplay, or the game region-splits — e.g.
+/// Sydney servers with very high ping and dead in-game voice). Shunt /
+/// gameplay-direct / custom-UDP-direct would leak gameplay or voice
+/// direct, so every layer (UI, command persistence, both engines)
+/// coerces these to Full instead of honouring a stored selective mode.
+pub fn forced_full(svc_id: &str, region_blocked: Option<bool>, overwatch_proxied: bool) -> bool {
+    region_blocked == Some(true)
+        || svc_id == "overwatch2"
+        || (svc_id == "battlenet" && overwatch_proxied)
+}
+
 impl AppRuleState {
+    /// The routing mode the engines must actually enforce for `svc`:
+    /// Full for [`forced_full`] services, the stored mode otherwise.
+    pub fn effective_routing_mode(
+        &self,
+        svc: &ServiceApp,
+        overwatch_proxied: bool,
+    ) -> AppRoutingMode {
+        if forced_full(&svc.id, svc.region_blocked, overwatch_proxied) {
+            AppRoutingMode::Full
+        } else {
+            self.routing_mode
+        }
+    }
+
     /// Precedence when several catalog services list the same exe (e.g.
     /// `cod.exe` for four Call of Duty titles; generic names like
     /// `Agent.exe`/`javaw.exe`/`Launcher.exe` are unique in the catalog but
@@ -914,8 +943,21 @@ impl Store {
         push(Some(active_id), &mut out);
         let mut service_ids: Vec<&String> = self.app_rules.keys().collect();
         service_ids.sort();
+        let overwatch_proxied = self
+            .app_rules
+            .get("overwatch2")
+            .is_some_and(|r| r.action == RoutingAction::Proxy);
         for sid in service_ids {
             let rule = &self.app_rules[sid];
+            // Forced-Full services (see `forced_full`; no catalog here, so
+            // the hardcoded ids) ride their assigned node even when a
+            // stored Custom mode says both protocols direct.
+            if rule.action == RoutingAction::Proxy
+                && forced_full(sid, None, overwatch_proxied)
+            {
+                push(rule.node_id.as_deref(), &mut out);
+                continue;
+            }
             match rule.action {
                 RoutingAction::Block => {}
                 RoutingAction::Direct => {

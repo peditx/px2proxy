@@ -122,9 +122,13 @@ const AppRoutingControls: React.FC<{
   rule: AppRuleState;
   nodes: ProxyNode[];
   activeNodeId: string;
+  /** Region-blocked/linked: Full is the only selectable mode. */
+  forceFull?: boolean;
   onPatch: (patch: Partial<AppRuleState>) => void;
-}> = ({ t, app, rule, nodes, activeNodeId, onPatch }) => {
-  const mode: AppRoutingMode = rule.routingMode ?? app.defaultRoutingMode ?? 'full';
+}> = ({ t, app, rule, nodes, activeNodeId, forceFull, onPatch }) => {
+  const mode: AppRoutingMode = forceFull
+    ? 'full'
+    : (rule.routingMode ?? app.defaultRoutingMode ?? 'full');
   const protoRow = (
     label: string,
     route: ProtocolRoute,
@@ -184,9 +188,15 @@ const AppRoutingControls: React.FC<{
             className={selectCls}
           >
             <option value="full">{t.apps.modeFull}</option>
-            <option value="gameplay-direct">{t.apps.modeGameplayDirect}</option>
-            <option value="shunt">{t.apps.modeShunt}</option>
-            <option value="custom">{t.apps.modeCustom}</option>
+            <option value="gameplay-direct" disabled={forceFull}>
+              {t.apps.modeGameplayDirect}
+            </option>
+            <option value="shunt" disabled={forceFull}>
+              {t.apps.modeShunt}
+            </option>
+            <option value="custom" disabled={forceFull}>
+              {t.apps.modeCustom}
+            </option>
           </select>
         </div>
       )}
@@ -200,7 +210,7 @@ const AppRoutingControls: React.FC<{
             (udpNodeId) => onPatch({ udpNodeId }))}
         </>
       )}
-      {app.regionBlocked && mode !== 'full' && (
+      {(app.regionBlocked || forceFull) && (
         <p className="text-[10px] leading-snug text-[#F59E0B]">{t.apps.regionBlockedHint}</p>
       )}
     </div>
@@ -606,6 +616,13 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     rule={rule}
                     nodes={nodes}
                     activeNodeId={activeNodeId}
+                    forceFull={
+                      app.regionBlocked ||
+                      app.id === 'overwatch2' ||
+                      (app.id === 'battlenet' &&
+                        appRules['overwatch2']?.action === 'proxy' &&
+                        rule.action === 'proxy')
+                    }
                     onPatch={(patch) => onSetAppRule(app.id, patch)}
                   />
                 )}
@@ -706,6 +723,13 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                             rule={rule}
                             nodes={nodes}
                             activeNodeId={activeNodeId}
+                            forceFull={
+                              app.regionBlocked ||
+                              app.id === 'overwatch2' ||
+                              (app.id === 'battlenet' &&
+                                appRules['overwatch2']?.action === 'proxy' &&
+                                rule.action === 'proxy')
+                            }
                             onPatch={(patch) => onSetAppRule(app.id, patch)}
                           />
                         </div>

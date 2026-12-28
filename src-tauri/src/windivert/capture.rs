@@ -69,7 +69,8 @@ use crate::models::{
 use crate::windivert::packet::{
     attribute_l4, build_tcp_rst_v4, build_udp, empty_dns_response, is_local_scope,
     parse_dns_question, parse_dns_response, parse_tcp_v4, parse_udp, rewrite_tcp_v4,
-    strip_dns_aaaa, tcp_payload_len, L4Attribution, DNS_TYPE_AAAA, PROTO_TCP, PROTO_UDP,
+    strip_dns_aaaa, strip_dns_client_subnet, tcp_payload_len, L4Attribution, DNS_TYPE_AAAA,
+    PROTO_TCP, PROTO_UDP,
 };
 use crate::windivert::procmap::{self, ProcessMap, TCP, UDP};
 use crate::windivert::pump::{self, Table};
@@ -77,7 +78,7 @@ use crate::windivert::socks::{self, Association};
 use crate::windivert::wd::{self, Address, Handle};
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,12 +86,18 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 
-/// Packets queued per UDP flow while its SOCKS association is being set up.
-const PROXY_QUEUE: usize = 512;
-/// A UDP flow that stays quiet this long is torn down.
-const FLOW_IDLE: Duration = Duration::from_secs(180);
+/// Packets queued per UDP flow while its SOCKS association is being set
+/// up (and while it drains). Small + drop-oldest (see [`FlowQueue`]):
+/// game/voice packets are worthless stale, so a deep queue only adds
+/// latency; the newest packet is the one that matters.
+const PROXY_QUEUE: usize = 64;
+/// A UDP flow that stays quiet this long is torn down. 900s, matching
+/// the Xray connIdle policy: voice/game associations idle through
+/// menus and queues, and tearing one down at 180s killed in-game voice
+/// (the re-opened association exits on a new port the peer rejects).
+const FLOW_IDLE: Duration = Duration::from_secs(900);
 /// Standard DNS port. Port-53 queries (UDP+TCP, IPv4+IPv6) of proxied
 /// programs are hijacked to a clean resolver through the tunnel
 /// (see [`RuleSet::dns_decision`] and `Shared::hijack_dns`).
@@ -582,6 +589,12 @@ pub struct RuleSet {
     /// `shunt_domain_ips` (the caller's DoH cache, refreshed by the
     /// caller) so expiry here cannot delete a DoH entry.
     pub shunt_domain_ips_ttl: HashMap<IpAddr, (String, Instant)>,
+    /// DNS-only routes for shunt services' own domains: svchost queries
+    /// for them resolve via the assigned node (see
+    /// [`RuleSet::dns_decision`]), but the domains claim no global
+    /// traffic route — the connection still follows the per-app shunt
+    /// verdict. Mirrors the sing-box shunt DNS rules.
+    pub shunt_dns_routes: HashMap<String, DomainRoute>,
     /// Drop proxied/blocked traffic instead of letting it go direct when
     /// the tunnel is unavailable. Proxy verdicts with no running node
     /// already block unconditionally ([`Decision::new`]); the kill switch
@@ -780,6 +793,21 @@ impl RuleSet {
             .map(|(domain, route)| (domain.as_str(), route))
     }
 
+    /// Longest-suffix shunt DNS-only route for a queried name, if any.
+    pub fn shunt_dns_route_for(&self, qname: &str) -> Option<&DomainRoute> {
+        let qname = qname.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.shunt_dns_routes
+            .iter()
+            .filter(|(domain, _)| {
+                qname == **domain
+                    || qname
+                        .strip_suffix(domain.as_str())
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+            .max_by_key(|(domain, _)| domain.len())
+            .map(|(_, route)| route)
+    }
+
     /// Learn DNS-answer IPs for `domain` (a queried name; suffix-matched
     /// to its route) with per-record TTLs, PassWall2-ipset style, so
     /// subsequent flows to those IPs match the domain route. Returns
@@ -976,6 +1004,23 @@ impl RuleSet {
                 return verdict(Decision::direct(), false);
             }
         }
+        // 3b. Shunt service domains (DNS-only): the query usually comes
+        //     from svchost.exe, which has no per-app rule, so without
+        //     this the name resolves direct and the shunt flow that
+        //     follows goes to a foreign-geo server. Explicit app/custom
+        //     verdicts above still win; traffic routing is unchanged.
+        if let Some(q) = qname {
+            if let Some(route) = self.shunt_dns_route_for(q) {
+                let socks = if udp && route.udp == Action::Proxy {
+                    route.socks_udp
+                } else if route.tcp == Action::Proxy {
+                    route.socks_tcp
+                } else {
+                    route.socks_udp
+                };
+                return verdict(Decision::new(Action::Proxy, socks), true);
+            }
+        }
         // 4. Custom CIDR rules on the resolver address (ordered).
         for (cidr, lt) in &self.cidrs {
             if cidr.matches(dst) {
@@ -1167,7 +1212,23 @@ fn expand_geosite(pattern: &str) -> Option<&'static [&'static str]> {
             "discordapp.net",
         ],
         "openai" => &["openai.com", "chatgpt.com"],
-        "blizzard" => &["battle.net", "blizzard.com", "blizzard.net"],
+        // Exact Blizzard/Battle.net + CDN hosts, mirroring
+        // crate::shunt's geosite:blizzard expansion (no broad Akamai).
+        "blizzard" => &[
+            "battle.net",
+            "blizzard.com",
+            "blizzard.net",
+            "battlenet.com",
+            "blz-contentstack.com",
+            "blzddist1-a.akamaihd.net",
+            "blzddistkr1-a.akamaihd.net",
+            "bnetcmsus-a.akamaihd.net",
+            "bnetproduct-a.akamaihd.net",
+            "bnetshopus.akamaized.net",
+            "blzmedia-a.akamaihd.net",
+            "blznav.akamaized.net",
+            "blizzcon-a.akamaihd.net",
+        ],
         "rockstar" | "take-two" => &[
             "rockstargames.com",
             "rockstarnorth.com",
@@ -1233,7 +1294,12 @@ pub fn build_rule_set(
     let active_socks = socks_of(active_node_id);
     let mut exes: HashMap<String, ExeRule> = HashMap::new();
     let mut domain_routes: HashMap<String, DomainRoute> = HashMap::new();
+    let mut shunt_dns_routes: HashMap<String, DomainRoute> = HashMap::new();
     let mut shunt_domain_names: HashSet<String> = HashSet::new();
+    let overwatch_proxied = store
+        .app_rules
+        .get("overwatch2")
+        .is_some_and(|r| r.action == RoutingAction::Proxy);
     for svc in catalog {
         let Some(rule) = store.app_rules.get(&svc.id) else {
             continue;
@@ -1241,9 +1307,12 @@ pub fn build_rule_set(
         // Per-protocol routes for proxied apps (presets + Custom). Most
         // games are region-blocked both sides -> Full; only a few enter
         // with direct UDP -> GameplayDirect; Custom picks each protocol.
+        // Forced-Full services enforce Full whatever selective mode is
+        // stored (see models::forced_full).
+        let effective_mode = rule.effective_routing_mode(svc, overwatch_proxied);
         let (tcp, udp) = match rule.action {
             RoutingAction::Block => (Action::Block, Action::Block),
-            RoutingAction::Proxy => match rule.routing_mode {
+            RoutingAction::Proxy => match effective_mode {
                 AppRoutingMode::Full | AppRoutingMode::Shunt => (Action::Proxy, Action::Proxy),
                 AppRoutingMode::GameplayDirect => (Action::Proxy, Action::Direct),
                 AppRoutingMode::Custom => (
@@ -1273,7 +1342,7 @@ pub fn build_rule_set(
         // Custom mode may route a protocol through a specific config;
         // a down override resolves to None -> Block, never a reroute.
         let custom =
-            rule.action == RoutingAction::Proxy && rule.routing_mode == AppRoutingMode::Custom;
+            rule.action == RoutingAction::Proxy && effective_mode == AppRoutingMode::Custom;
         let socks_tcp = if custom {
             rule.tcp_node_id.as_deref().map(socks_of).unwrap_or(socks)
         } else {
@@ -1285,10 +1354,24 @@ pub fn build_rule_set(
             socks
         };
         let shunt = rule.action == RoutingAction::Proxy
-            && rule.routing_mode == AppRoutingMode::Shunt
+            && effective_mode == AppRoutingMode::Shunt
             && !svc.executables.is_empty();
         if shunt {
             shunt_domain_names.extend(crate::shunt::SHUNT_DOMAINS.iter().map(|d| d.to_string()));
+            // DNS-only domain routes for this shunt service (svchost).
+            let route = DomainRoute {
+                tcp: Action::Proxy,
+                udp: Action::Proxy,
+                socks_tcp,
+                socks_udp,
+                node_id: rule.node_id.clone(),
+                service: Some(svc.id.clone()),
+            };
+            for d in &svc.domains {
+                if let Some(d) = normalize_domain(d) {
+                    insert_domain_route(&mut shunt_dns_routes, d, route.clone());
+                }
+            }
         }
         let exe_rule = ExeRule {
             tcp,
@@ -1420,6 +1503,7 @@ pub fn build_rule_set(
         domain_names,
         domain_routes,
         shunt_domain_names,
+        shunt_dns_routes,
         shunt_domain_ips: HashSet::new(),
         shunt_domain_ips_ttl: HashMap::new(),
         kill_switch: store.settings.kill_switch,
@@ -1485,10 +1569,97 @@ struct TcpOwner {
     excluded: bool,
 }
 
+/// Bounded per-flow packet queue with drop-oldest overflow: when the
+/// SOCKS association stalls, stale game/voice packets are discarded in
+/// favour of the newest instead of queueing 512 deep and adding
+/// seconds of latency (or dropping the fresh packet, mpsc-style).
+/// Closed explicitly when the owning [`FlowState`] is dropped
+/// (replaced, swept, rule update, engine stop); the flow task drains
+/// what is left and exits.
+struct FlowQueueInner {
+    queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    closed: bool,
+}
+
+#[derive(Clone)]
+struct FlowTx {
+    inner: Arc<(Mutex<FlowQueueInner>, Notify)>,
+}
+
+struct FlowRx {
+    inner: Arc<(Mutex<FlowQueueInner>, Notify)>,
+}
+
+fn flow_channel() -> (FlowTx, FlowRx) {
+    let inner = Arc::new((
+        Mutex::new(FlowQueueInner {
+            queue: VecDeque::new(),
+            closed: false,
+        }),
+        Notify::new(),
+    ));
+    (
+        FlowTx {
+            inner: inner.clone(),
+        },
+        FlowRx { inner },
+    )
+}
+
+impl FlowTx {
+    /// Queues one packet, dropping the oldest when full. Ok(true) =
+    /// an oldest packet was dropped; Err = queue closed (flow gone).
+    fn push(&self, item: (SocketAddr, Vec<u8>)) -> Result<bool, ()> {
+        let dropped = {
+            let mut inner = self.inner.0.lock();
+            if inner.closed {
+                return Err(());
+            }
+            let dropped = if inner.queue.len() >= PROXY_QUEUE {
+                inner.queue.pop_front();
+                true
+            } else {
+                false
+            };
+            inner.queue.push_back(item);
+            dropped
+        };
+        self.inner.1.notify_one();
+        Ok(dropped)
+    }
+
+    fn close(&self) {
+        self.inner.0.lock().closed = true;
+        self.inner.1.notify_waiters();
+    }
+}
+
+impl FlowRx {
+    async fn recv(&mut self) -> Option<(SocketAddr, Vec<u8>)> {
+        loop {
+            let notified = self.inner.1.notified();
+            tokio::pin!(notified);
+            // Register before checking, so a push racing the check
+            // cannot be missed.
+            let _ = notified.as_mut().enable();
+            {
+                let mut inner = self.inner.0.lock();
+                if let Some(item) = inner.queue.pop_front() {
+                    return Some(item);
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 struct FlowState {
     if_idx: u32,
     sub_if_idx: u32,
-    tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    tx: FlowTx,
     last_active: Instant,
     /// Owning exe, empty when the owner could not be identified (Full mode).
     exe: String,
@@ -1503,6 +1674,13 @@ struct FlowState {
     /// DNS flows only: strip AAAA answers (see [`DnsVerdict::strip_aaaa`]).
     /// Refreshed on every hijacked query on this socket.
     dns_strip_aaaa: bool,
+}
+
+impl Drop for FlowState {
+    fn drop(&mut self) {
+        // End the flow task (it drains, then recv returns None).
+        self.tx.close();
+    }
 }
 
 /// An established direct TCP flow, remembered so a rule update can tear
@@ -1556,6 +1734,10 @@ struct Shared {
     /// Rate limiter for DNS failure/event logs: (last logged, suppressed).
     dns_log: Mutex<(Option<Instant>, u64)>,
     flow_log: Mutex<(Option<Instant>, u64)>,
+    /// First-entry region flows already logged for this rule generation.
+    /// Cleared by `update_rules`, so connect/rule/node changes log the
+    /// first Overwatch/Battle.net verdicts again without per-packet spam.
+    region_first: Mutex<HashSet<String>>,
     /// Self-reference so capture threads (which own the Arc) can hand it to
     /// spawned UDP flow tasks. Set once in [`start`].
     me: std::sync::OnceLock<std::sync::Weak<Shared>>,
@@ -1644,6 +1826,7 @@ pub async fn start(cfg: StartConfig) -> Result<WdEngine> {
         tcp_redirected: AtomicU64::new(0),
         dns_log: Mutex::new((None, 0)),
         flow_log: Mutex::new((None, 0)),
+        region_first: Mutex::new(HashSet::new()),
         me: std::sync::OnceLock::new(),
     });
     let _ = shared.me.set(std::sync::Arc::downgrade(&shared));
@@ -1765,6 +1948,7 @@ impl WdEngine {
         rules.absorb_learned(&self.shared.rules.read());
         *self.shared.rules.write() = rules.clone();
         let generation = self.shared.rules_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.region_first.lock().clear();
         // TCP: cut connections whose owner no longer proxies through the
         // same endpoint the connection was opened with.
         let still = |port: u16| -> bool {
@@ -1784,6 +1968,12 @@ impl WdEngine {
                 if self.shared.excluded_name(name) {
                     return false;
                 }
+            } else {
+                // Pin the live flow's verdict: owner attribution was
+                // lost, but this connection was proxied — cutting it
+                // (or letting its next incarnation go direct) is the
+                // region-split leak. It ends with the connection.
+                return true;
             }
             let decision =
                 self.shared
@@ -1824,6 +2014,11 @@ impl WdEngine {
         // UDP: drop flows whose program no longer proxies, or moved node.
         let mut flows = self.shared.flows.lock();
         flows.retain(|_key, f| {
+            // Pin unknown-owner live flows (see the TCP pin above).
+            if f.exe.is_empty() && f.pid.is_none() {
+                f.last_active = Instant::now();
+                return true;
+            }
             let name = (!f.exe.is_empty()).then_some(f.exe.as_str());
             let decision = self
                 .shared
@@ -2023,7 +2218,10 @@ impl Shared {
         }
     }
 
-    fn log_flow(&self, msg: String) {
+    /// Rate-limited flow log; the message is formatted lazily, only
+    /// when a line is actually emitted — this runs per UDP packet, so
+    /// formatting suppressed lines is pure hot-path waste.
+    fn log_flow(&self, msg: impl FnOnce() -> String) {
         let now = Instant::now();
         let mut state = self.flow_log.lock();
         match state.0 {
@@ -2032,6 +2230,7 @@ impl Shared {
                 let suppressed = std::mem::take(&mut state.1);
                 state.0 = Some(now);
                 drop(state);
+                let msg = msg();
                 if suppressed > 0 {
                     logs::record(LogLevel::Info, "flow", format!("{msg} (+{suppressed} flow decision(s) suppressed)"));
                 } else {
@@ -2039,6 +2238,91 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Pinned verdict for a UDP socket that already has a live proxied
+    /// flow: when owner attribution is lost mid-flow (bind event
+    /// missed, table race), the socket keeps proxying through the
+    /// flow's node instead of falling to the Split direct default —
+    /// a direct packet from a game/voice socket region-splits it.
+    fn pinned_udp(&self, src: SocketAddr, dst: SocketAddr) -> Option<(Decision, String, Option<u32>)> {
+        let flows = self.flows.lock();
+        let flow = flows
+            .get(&flow_key(src, dst))
+            .or_else(|| {
+                flows.get(&FlowKey {
+                    local: src,
+                    remote: dst,
+                })
+            })?;
+        Some((
+            Decision::new(Action::Proxy, Some(flow.socks)),
+            flow.exe.clone(),
+            flow.pid,
+        ))
+    }
+
+    /// Region-relevant warning: an Overwatch/Battle.net flow judged
+    /// direct should not happen while proxied (forced Full + linked
+    /// Battle.net); when it does (explicit direct, attribution loss
+    /// before any flow existed), say so loudly — that is the
+    /// far-server / dead-voice shape. Rate-limited via log_dns.
+    fn is_region_exe(exe: &str) -> bool {
+        matches!(
+            exe.to_ascii_lowercase().as_str(),
+            "overwatch.exe"
+                | "battle.net.exe"
+                | "battle.net helper.exe"
+                | "battle.net launcher.exe"
+                | "blizzarderror.exe"
+        )
+    }
+
+    fn warn_region_direct(&self, exe: &str, proto: &str, dst: SocketAddr) {
+        if Self::is_region_exe(exe) {
+            self.log_dns(format!(
+                "region: {exe} {proto} -> {dst} verdict=direct (Overwatch/Battle.net must exit via the config; expect far servers / dead voice)"
+            ));
+        }
+    }
+
+    /// Log the first verdict for each Overwatch/Battle.net destination
+    /// in this rule generation. This is the first-entry evidence trail:
+    /// it shows whether region/login/voice flows left through the
+    /// assigned SOCKS endpoint or leaked direct before caches warmed.
+    fn log_region_first(
+        &self,
+        exe: &str,
+        proto: &str,
+        dst: SocketAddr,
+        decision: Decision,
+        detail: Option<&str>,
+    ) {
+        if !Self::is_region_exe(exe) {
+            return;
+        }
+        let key = format!(
+            "{}|{proto}|{dst}|{}",
+            exe.to_ascii_lowercase(),
+            detail.unwrap_or_default()
+        );
+        {
+            let mut seen = self.region_first.lock();
+            if seen.contains(&key) || seen.len() >= 512 {
+                return;
+            }
+            seen.insert(key);
+        }
+        logs::record(
+            LogLevel::Info,
+            "region",
+            format!(
+                "first-entry: {exe} {proto} -> {dst}{} verdict={} socks={:?}",
+                detail.map(|d| format!(" qname={d}")).unwrap_or_default(),
+                decision.action.as_str(),
+                decision.socks
+            ),
+        );
     }
 
     /// Kill-switch gate while the engine is stopping (see
@@ -2264,6 +2548,28 @@ impl Shared {
                     self.stopping_guard(&rules, d)
                 }
                 Owner::Unknown(pid) => {
+                    // Pin: a live proxied flow on this socket (UDP) or
+                    // a live redirected connection on this port (TCP)
+                    // means proxy/drop, never a direct reinject.
+                    if udp {
+                        if let Some(src) = src_ip.map(|ip| SocketAddr::new(ip, port)) {
+                            let dst = SocketAddr::new(attr.dst, attr.dst_port.unwrap_or(0));
+                            if let Some((d, _, _)) = self.pinned_udp(src, dst) {
+                                let rules = self.rules.read();
+                                return match self.stopping_guard(&rules, d).action {
+                                    Action::Direct => false,
+                                    _ => {
+                                        self.blocked_packets
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        true
+                                    }
+                                };
+                            }
+                        }
+                    } else if self.table.original(port).is_some() {
+                        self.blocked_packets.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
                     let rules = self.rules.read();
                     let d = self.decide_owner(
                         &rules,
@@ -2367,9 +2673,16 @@ impl Shared {
                 (self.stopping_guard(&rules, d), name, Some(pid))
             }
             Owner::Unknown(pid) => {
-                let rules = self.rules.read();
-                let d = self.decide_owner(&rules, pid, None, udp.dst.ip(), udp.dst.port(), true);
-                (self.stopping_guard(&rules, d), String::new(), pid)
+                // Pin the live flow's verdict (see pinned_udp).
+                if let Some((d, exe, flow_pid)) = self.pinned_udp(udp.src, udp.dst) {
+                    let rules = self.rules.read();
+                    (self.stopping_guard(&rules, d), exe, flow_pid.or(pid))
+                } else {
+                    let rules = self.rules.read();
+                    let d =
+                        self.decide_owner(&rules, pid, None, udp.dst.ip(), udp.dst.port(), true);
+                    (self.stopping_guard(&rules, d), String::new(), pid)
+                }
             }
         };
         if decision.action != Action::Direct && is_doh_endpoint(udp.dst.ip(), udp.dst.port()) {
@@ -2388,12 +2701,20 @@ impl Shared {
                 }
             ));
         }
-        self.log_flow(format!(
-            "udp {} -> {} verdict={:?} socks={:?} pid={:?}",
-            if name.is_empty() { "unknown" } else { &name }, udp.dst, decision.action, decision.socks, pid
-        ));
+        self.log_flow(|| {
+            format!(
+                "udp {} -> {} verdict={:?} socks={:?} pid={:?}",
+                if name.is_empty() { "unknown" } else { &name },
+                udp.dst,
+                decision.action,
+                decision.socks,
+                pid
+            )
+        });
+        self.log_region_first(&name, "udp", udp.dst, decision, None);
         match decision.action {
             Action::Direct => {
+                self.warn_region_direct(&name, "udp", udp.dst);
                 self.direct_packets.fetch_add(1, Ordering::Relaxed);
                 false
             }
@@ -2424,7 +2745,7 @@ impl Shared {
         dst: SocketAddr,
         addr: &Address,
         dns_strip_aaaa: bool,
-    ) -> mpsc::Sender<(SocketAddr, Vec<u8>)> {
+    ) -> FlowTx {
         let now = Instant::now();
         let mut flows = self.flows.lock();
         if let Some(f) = flows.get_mut(&key) {
@@ -2448,7 +2769,7 @@ impl Shared {
                 return f.tx.clone();
             }
         }
-        let (tx, rx) = mpsc::channel(PROXY_QUEUE);
+        let (tx, rx) = flow_channel();
         self.rt.spawn(udp_flow_task(
             self.shared_arc(),
             key,
@@ -2481,22 +2802,23 @@ impl Shared {
     fn queue_flow_packet(
         &self,
         key: &FlowKey,
-        tx: &mpsc::Sender<(SocketAddr, Vec<u8>)>,
+        tx: &FlowTx,
         dst: SocketAddr,
         payload: &[u8],
         exe: &str,
     ) -> bool {
-        match tx.try_send((dst, payload.to_vec())) {
-            Ok(()) => {
+        match tx.push((dst, payload.to_vec())) {
+            Ok(dropped_oldest) => {
+                if dropped_oldest {
+                    self.queue_drops.fetch_add(1, Ordering::Relaxed);
+                }
                 let n = payload.len() as u64;
                 self.proxied_up.fetch_add(n, Ordering::Relaxed);
                 self.count_traffic(exe, n, 0);
             }
-            Err(e) => {
-                if matches!(e, mpsc::error::TrySendError::Closed(_)) {
-                    // The flow task ended; forget it so the next packet retries.
-                    self.flows.lock().remove(key);
-                }
+            Err(()) => {
+                // The flow task ended; forget it so the next packet retries.
+                self.flows.lock().remove(key);
                 self.queue_drops.fetch_add(1, Ordering::Relaxed);
                 self.blocked_packets.fetch_add(1, Ordering::Relaxed);
             }
@@ -2539,19 +2861,57 @@ impl Shared {
             // else. Split: unattributed stays direct (documented mode
             // default), unless the name has a domain route.
             Owner::Unknown(pid) => {
-                let rules = self.rules.read();
-                let (d, v) =
-                    self.decide_owner_qname(&rules, pid, None, dst.ip(), dst.port(), true, qname);
-                (self.stopping_guard(&rules, d), v, String::new(), pid)
+                // Pin: this socket already has a live proxied flow, so
+                // its DNS relays through that flow's node too.
+                if let Some((d, exe, flow_pid)) = self.pinned_udp(src, dst) {
+                    let rules = self.rules.read();
+                    let record = qname.and_then(|q| {
+                        if let Some((key, _)) = rules.domain_route_for(q) {
+                            Some(DnsRecord::Domain(key.to_string()))
+                        } else if !rules.shunt_domain_names.is_empty()
+                            && crate::shunt::domain_matches(q)
+                        {
+                            Some(DnsRecord::Shunt)
+                        } else {
+                            None
+                        }
+                    });
+                    let verdict = DnsVerdict {
+                        decision: d,
+                        strip_aaaa: true,
+                        record,
+                    };
+                    (self.stopping_guard(&rules, d), Some(verdict), exe, flow_pid.or(pid))
+                } else {
+                    let rules = self.rules.read();
+                    let (d, v) = self.decide_owner_qname(
+                        &rules,
+                        pid,
+                        None,
+                        dst.ip(),
+                        dst.port(),
+                        true,
+                        qname,
+                    );
+                    (self.stopping_guard(&rules, d), v, String::new(), pid)
+                }
             }
         };
         let verdict = verdict.expect("port 53 yields a DNS verdict");
-        self.log_flow(format!(
-            "dns {} qname={} -> {} verdict={:?} socks={:?}",
-            if name.is_empty() { "unknown" } else { &name }, qname.unwrap_or("?"), dst, decision.action, decision.socks
-        ));
+        self.log_flow(|| {
+            format!(
+                "dns {} qname={} -> {} verdict={:?} socks={:?}",
+                if name.is_empty() { "unknown" } else { &name },
+                qname.unwrap_or("?"),
+                dst,
+                decision.action,
+                decision.socks
+            )
+        });
+        self.log_region_first(&name, "dns", dst, decision, qname);
         match decision.action {
             Action::Direct => {
+                self.warn_region_direct(&name, "dns", dst);
                 self.direct_packets.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -2588,9 +2948,12 @@ impl Shared {
             }
         }
         // Relay the query to the clean resolver through the program's
-        // node. A full/closed queue drops the query (queue_flow_packet)
-        // instead of leaking it.
+        // node, ECS stripped so the answer is geolocated by the tunnel
+        // exit, not the real client subnet. A full/closed queue drops
+        // the query (queue_flow_packet) instead of leaking it.
         let clean = SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT);
+        let stripped = strip_dns_client_subnet(payload);
+        let payload = stripped.as_deref().unwrap_or(payload);
         self.queue_flow_packet(&key, &tx, clean, payload, &name)
     }
 
@@ -2685,12 +3048,47 @@ impl Shared {
                     .get(&(t.src, t.dst))
                     .is_some_and(|f| f.generation == generation);
             if !cached_direct {
+                // Pin: this local port already carries a live proxied
+                // connection (to another destination) and the owner
+                // cannot be attributed — never let it go direct in
+                // Split mode. RST a SYN so the program retries on a
+                // fresh port; drop established packets silently.
+                if self.table.original(t.src.port()).is_some()
+                    && matches!(
+                        self.owner_of(TCP, Some(IpAddr::V4(*t.src.ip())), t.src.port(), is_syn),
+                        Owner::Unknown(_)
+                    )
+                {
+                    self.blocked_packets.fetch_add(1, Ordering::Relaxed);
+                    if is_syn {
+                        self.rst_tcp_v4(pkt, addr);
+                    }
+                    return true;
+                }
                 let owner = self.tcp_owner_decision(t.src, t.dst, is_syn);
                 if is_syn {
-                    self.log_flow(format!(
-                        "tcp {} -> {} verdict={:?} socks={:?} pid={:?}",
-                        owner.name.as_deref().unwrap_or("unknown"), t.dst, owner.decision.action, owner.decision.socks, owner.pid
-                    ));
+                    self.log_flow(|| {
+                        format!(
+                            "tcp {} -> {} verdict={:?} socks={:?} pid={:?}",
+                            owner.name.as_deref().unwrap_or("unknown"),
+                            t.dst,
+                            owner.decision.action,
+                            owner.decision.socks,
+                            owner.pid
+                        )
+                    });
+                    if let Some(name) = &owner.name {
+                        self.log_region_first(
+                            name,
+                            "tcp",
+                            SocketAddr::V4(t.dst),
+                            owner.decision,
+                            None,
+                        );
+                        if owner.decision.action == Action::Direct {
+                            self.warn_region_direct(name, "tcp", SocketAddr::V4(t.dst));
+                        }
+                    }
                 }
                 match owner.decision.action {
                     Action::Proxy if is_syn => {
@@ -3025,7 +3423,7 @@ async fn dns_tcp_flow(
     key: FlowKey,
     socks: SocketAddr,
     exe: String,
-    mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    mut rx: FlowRx,
 ) {
     // Parallel per-query relay: svchost shares one socket for many
     // programs, so a serial relay head-of-line blocks every query
@@ -3083,7 +3481,7 @@ async fn udp_flow_task(
     key: FlowKey,
     socks: SocketAddr,
     exe: String,
-    mut rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    mut rx: FlowRx,
 ) {
     if key.remote.port() == DNS_PORT {
         dns_tcp_flow(shared, key, socks, exe, rx).await;
@@ -3869,6 +4267,107 @@ mod tests {
         rules.record_shunt_ip("gateway.discord.com", stale, Duration::ZERO);
         assert!(!rules.shunt_ip_known(stale));
         assert!(rules.sweep_expired() >= 1);
+    }
+
+    #[test]
+    fn shunt_service_dns_only_and_forced_full() {
+        let mut store = Store::default();
+        let mut shunt = rule(RoutingAction::Proxy, Some("node-b"));
+        shunt.routing_mode = AppRoutingMode::Shunt;
+        store.app_rules.insert("steam".into(), shunt);
+        store
+            .app_rules
+            .insert("direct".into(), rule(RoutingAction::Direct, None));
+        // Stored shunt for Overwatch + gameplay-direct for linked
+        // Battle.net: both must enforce Full.
+        let mut ow = rule(RoutingAction::Proxy, Some("node-b"));
+        ow.routing_mode = AppRoutingMode::Shunt;
+        store.app_rules.insert("overwatch2".into(), ow);
+        let mut bn = rule(RoutingAction::Proxy, Some("node-b"));
+        bn.routing_mode = AppRoutingMode::GameplayDirect;
+        store.app_rules.insert("battlenet".into(), bn);
+        let mut steam = app("steam", "steam.exe");
+        steam.domains = vec!["steampowered.com".into()];
+        let mut ow_svc = app("overwatch2", "Overwatch.exe");
+        ow_svc.domains = vec!["battle.net".into()];
+        let catalog = vec![
+            steam,
+            app("direct", "Direct.exe"),
+            ow_svc,
+            app("battlenet", "Battle.net.exe"),
+        ];
+        let node_socks = HashMap::from([
+            ("node-a".to_string(), 1081u16),
+            ("node-b".to_string(), 1082u16),
+        ]);
+        let rules = build_rule_set(&store, &catalog, &node_socks, "node-a");
+        let resolver: IpAddr = "192.168.1.1".parse().unwrap();
+        let node_b: SocketAddr = "127.0.0.1:1082".parse().unwrap();
+        // svchost (no rule) resolving a shunt service domain: via the
+        // assigned node, AAAA stripped.
+        let v = rules.dns_decision(Some("svchost.exe"), Some("store.steampowered.com"), resolver, true);
+        assert_eq!(v.decision, Decision::new(Action::Proxy, Some(node_b)));
+        assert!(v.strip_aaaa);
+        // DNS-only: no global domain route for the shunt domain.
+        assert!(!rules.domain_routes.contains_key("steampowered.com"));
+        assert!(rules.shunt_dns_routes.contains_key("steampowered.com"));
+        // Explicit direct app still wins over the shunt DNS route.
+        assert_eq!(
+            rules
+                .dns_decision(Some("direct.exe"), Some("steampowered.com"), resolver, true)
+                .decision,
+            Decision::direct()
+        );
+        // Forced Full: gameplay UDP (shunt-excluded port) proxies, and
+        // Battle.net UDP proxies instead of gameplay-direct.
+        let dst: IpAddr = "8.8.8.8".parse().unwrap();
+        assert_eq!(
+            rules.decide_port(Some("overwatch.exe"), dst, 5795, true),
+            Decision::new(Action::Proxy, Some(node_b))
+        );
+        assert!(!rules.exes["overwatch.exe"].shunt);
+        assert_eq!(
+            rules.decide(Some("battle.net.exe"), dst, true),
+            Decision::new(Action::Proxy, Some(node_b))
+        );
+        // Overwatch domains claim a global route (Full), not DNS-only.
+        assert!(rules.domain_routes.contains_key("battle.net"));
+        // geosite:blizzard expansion carries the exact CDN hosts.
+        let blizzard = expand_geosite("geosite:blizzard").unwrap();
+        for host in [
+            "battlenet.com",
+            "blzddist1-a.akamaihd.net",
+            "bnetshopus.akamaized.net",
+            "blizzcon-a.akamaihd.net",
+        ] {
+            assert!(blizzard.contains(&host), "{host}");
+        }
+        assert!(!blizzard.contains(&"akamaihd.net"));
+    }
+
+    #[test]
+    fn flow_queue_drops_oldest_at_cap() {
+        let (tx, mut rx) = flow_channel();
+        let dst: SocketAddr = "8.8.8.8:3478".parse().unwrap();
+        for i in 0..(PROXY_QUEUE + 6) {
+            let dropped = tx.push((dst, vec![i as u8])).unwrap();
+            assert_eq!(dropped, i >= PROXY_QUEUE, "{i}");
+        }
+        tx.close();
+        assert!(tx.push((dst, vec![0])).is_err());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let got = rt.block_on(async {
+            let mut out = Vec::new();
+            while let Some((_, payload)) = rx.recv().await {
+                out.push(payload[0]);
+            }
+            out
+        });
+        // The 6 oldest were dropped; the newest PROXY_QUEUE survive.
+        assert_eq!(got.len(), PROXY_QUEUE);
+        assert_eq!(got[0], 6);
+        assert_eq!(*got.last().unwrap(), (PROXY_QUEUE + 5) as u8);
+        assert_eq!(FLOW_IDLE, Duration::from_secs(900));
     }
 
     #[test]

@@ -1212,6 +1212,7 @@ fn domain_verdict(
     has_exes: bool,
     tag_map: &std::collections::HashMap<String, String>,
     active_tag: Option<&str>,
+    overwatch_proxied: bool,
 ) -> Option<DomainVerdict> {
     if svc.domains.is_empty() {
         return None;
@@ -1219,7 +1220,9 @@ fn domain_verdict(
     match rule.action {
         RoutingAction::Block => (!has_exes).then_some(DomainVerdict::Block),
         RoutingAction::Direct => (!has_exes).then_some(DomainVerdict::Direct),
-        RoutingAction::Proxy => match rule.routing_mode {
+        // Forced-Full services claim their domains even when a stored
+        // selective mode says shunt/custom (see models::forced_full).
+        RoutingAction::Proxy => match rule.effective_routing_mode(svc, overwatch_proxied) {
             AppRoutingMode::Shunt => {
                 if !has_exes {
                     log_warn(format!(
@@ -1517,7 +1520,13 @@ fn tun_rules(
         let Some(rule) = store.app_rules.get(&svc.id) else {
             continue;
         };
-        let Some(verdict) = domain_verdict(svc, rule, !exes.is_empty(), tag_map, active_tag) else {
+        let overwatch_proxied = store
+            .app_rules
+            .get("overwatch2")
+            .is_some_and(|r| r.action == RoutingAction::Proxy);
+        let Some(verdict) =
+            domain_verdict(svc, rule, !exes.is_empty(), tag_map, active_tag, overwatch_proxied)
+        else {
             continue;
         };
         for raw in &svc.domains {
@@ -1656,7 +1665,12 @@ fn tun_rules(
             continue;
         }
         // (network, outbound) pairs this app's DoH must follow.
-        let pairs: Vec<(Option<&str>, Option<String>)> = match rule.routing_mode {
+        let overwatch_proxied = store
+            .app_rules
+            .get("overwatch2")
+            .is_some_and(|r| r.action == RoutingAction::Proxy);
+        let pairs: Vec<(Option<&str>, Option<String>)> =
+            match rule.effective_routing_mode(svc, overwatch_proxied) {
             AppRoutingMode::Full | AppRoutingMode::GameplayDirect | AppRoutingMode::Shunt => {
                 vec![(None, assigned_outbound(rule, tag_map, active_tag))]
             }
@@ -1715,7 +1729,15 @@ fn tun_rules(
         }
         match rule.action {
             RoutingAction::Block => {} // already emitted above
-            RoutingAction::Proxy if rule.routing_mode == AppRoutingMode::Shunt => {
+            RoutingAction::Proxy
+                if rule.effective_routing_mode(
+                    svc,
+                    store
+                        .app_rules
+                        .get("overwatch2")
+                        .is_some_and(|r| r.action == RoutingAction::Proxy),
+                ) == AppRoutingMode::Shunt =>
+            {
                 // PC-Shunt selective routing for this app (crate::shunt):
                 // gameplay UDP ranges direct, other UDP + game TCP ports +
                 // listed domains via the assigned config, rest direct.
@@ -1756,7 +1778,14 @@ fn tun_rules(
             RoutingAction::Proxy => {
                 // Per-protocol routes. A config-routed protocol rejects
                 // when its node is down; a direct protocol stays direct.
-                let (tcp_cfg, udp_cfg) = match rule.routing_mode {
+                let effective_mode = rule.effective_routing_mode(
+                    svc,
+                    store
+                        .app_rules
+                        .get("overwatch2")
+                        .is_some_and(|r| r.action == RoutingAction::Proxy),
+                );
+                let (tcp_cfg, udp_cfg) = match effective_mode {
                     AppRoutingMode::Full => (true, true),
                     AppRoutingMode::GameplayDirect => (true, false),
                     AppRoutingMode::Custom => (
@@ -1765,7 +1794,7 @@ fn tun_rules(
                     ),
                     AppRoutingMode::Shunt => unreachable!("handled above"),
                 };
-                let custom = rule.routing_mode == AppRoutingMode::Custom;
+                let custom = effective_mode == AppRoutingMode::Custom;
                 let tcp_out = if custom {
                     proto_outbound(rule, &rule.tcp_node_id, tag_map, active_tag)
                 } else {
@@ -1927,10 +1956,20 @@ fn remote_dns_tag(outbound: Option<&str>, active_tag: Option<&str>) -> String {
 /// DNS Client service (svchost.exe), not in the originating app, so
 /// `process_name` DNS rules often match nothing. They are kept for apps
 /// that resolve in-process, and the domain rules below are the practical
-/// fallback — but a proxied app resolving an unlisted domain in SplitDns
-/// mode can still get a direct-dns answer (the connection itself still
-/// follows the per-app route rule). RemoteDns mode avoids that by sending
-/// every query through the tunnel.
+/// fallback — including DNS-only domain rules for shunt services (their
+/// domains get no global route rule, but svchost queries for them still
+/// resolve via the assigned node). A proxied app resolving an unlisted
+/// domain in SplitDns mode can still get a direct-dns answer (the
+/// connection itself still follows the per-app route rule). RemoteDns
+/// mode avoids that by sending every query through the tunnel.
+///
+/// Every remote DNS rule carries `remove_client_subnet: true` (a DNS
+/// *rule* field; validated on the pinned extended + stock cores): an
+/// EDNS Client Subnet option naming the real client network would make
+/// the resolver geolocate answers by the direct origin instead of the
+/// tunnel exit — the region-split shape (far-away game servers, dead
+/// voice) this exists to prevent. When the final server is `remote`, a
+/// catch-all remote rule applies the same stripping to unmatched names.
 #[allow(clippy::too_many_arguments)]
 fn dns_config(
     settings: &ProxySettings,
@@ -2032,8 +2071,12 @@ fn dns_config(
             let Some(rule) = store.app_rules.get(&svc.id) else {
                 continue;
             };
+            let overwatch_proxied = store
+                .app_rules
+                .get("overwatch2")
+                .is_some_and(|r| r.action == RoutingAction::Proxy);
             let outbound = match rule.action {
-                RoutingAction::Proxy => match rule.routing_mode {
+                RoutingAction::Proxy => match rule.effective_routing_mode(svc, overwatch_proxied) {
                     AppRoutingMode::Custom => {
                         if rule.tcp_route == ProtocolRoute::Config {
                             Some(proto_outbound(rule, &rule.tcp_node_id, tag_map, active_tag))
@@ -2065,7 +2108,11 @@ fn dns_config(
             exes.sort();
             exes.dedup();
             let server = remote_dns_tag(outbound.as_deref(), active_tag);
-            dns_rules.push(json!({"process_name": exes, "server": server}));
+            dns_rules.push(json!({
+                "process_name": exes,
+                "server": server,
+                "remove_client_subnet": true,
+            }));
         }
 
         // Service domains via their assigned node, most specific
@@ -2076,6 +2123,10 @@ fn dns_config(
             .flat_map(|g| g.domains.iter().map(move |d| (d.as_str(), &g.verdict)))
             .collect();
         domain_entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        let mut claimed_dns_domains: std::collections::HashSet<String> = domain_groups
+            .iter()
+            .flat_map(|g| g.domains.iter().cloned())
+            .collect();
         for (domain, verdict) in domain_entries {
             let server = match verdict {
                 DomainVerdict::Direct => "direct-dns".to_string(),
@@ -2085,7 +2136,55 @@ fn dns_config(
                 }
                 DomainVerdict::Block => unreachable!("filtered above"),
             };
-            dns_rules.push(json!({"domain_suffix": [domain], "server": server}));
+            let mut rule = json!({"domain_suffix": [domain], "server": server});
+            if server.starts_with("remote") {
+                rule["remove_client_subnet"] = json!(true);
+            }
+            dns_rules.push(rule);
+        }
+
+        // Shunt services: DNS-only domain rules. Their domains claim no
+        // global route rule (shunt is per-app), but on Windows the query
+        // usually comes from svchost.exe, so the process rule above
+        // matches nothing and the name would resolve direct (foreign-geo
+        // answer, then a direct-category flow to a far server). Resolve
+        // the service's own domains via its assigned node instead; the
+        // connection itself still follows the per-app shunt verdict.
+        let overwatch_proxied = store
+            .app_rules
+            .get("overwatch2")
+            .is_some_and(|r| r.action == RoutingAction::Proxy);
+        let mut shunt_dns: Vec<(String, Option<String>)> = Vec::new();
+        for svc in catalog {
+            let Some(rule) = store.app_rules.get(&svc.id) else {
+                continue;
+            };
+            if rule.action != RoutingAction::Proxy
+                || rule.effective_routing_mode(svc, overwatch_proxied)
+                    != AppRoutingMode::Shunt
+                || valid_executables(svc, false).is_empty()
+            {
+                continue;
+            }
+            let outbound = assigned_outbound(rule, tag_map, active_tag);
+            for raw in &svc.domains {
+                let Some(DomainPattern::Suffix(domain)) = parse_domain_pattern(raw) else {
+                    continue;
+                };
+                if claimed_dns_domains.insert(domain.clone()) {
+                    shunt_dns.push((domain, outbound.clone()));
+                }
+            }
+        }
+        shunt_dns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        for (domain, outbound) in shunt_dns {
+            reference(&outbound, &mut referenced);
+            let server = remote_dns_tag(outbound.as_deref(), active_tag);
+            dns_rules.push(json!({
+                "domain_suffix": [domain],
+                "server": server,
+                "remove_client_subnet": true,
+            }));
         }
 
         // Custom Include DNS last, via the active node (sink when
@@ -2204,6 +2303,11 @@ fn dns_config(
             }
         }
     };
+    if final_server == "remote" {
+        // Catch-all so unmatched names resolving via the remote final
+        // also get ECS stripped (see the remove_client_subnet note).
+        dns_rules.push(json!({"server": "remote", "remove_client_subnet": true}));
+    }
     let mut dns = json!({
         "servers": servers,
         // See the AAAA/strategy note above: ipv4_only exactly when the
@@ -2233,14 +2337,19 @@ fn process_dns_rule(pattern: &ProcessPattern, server: Option<&str>) -> Value {
         ProcessPattern::PathRegex(regex) => json!({"process_path_regex": [regex]}),
     };
     match server {
-        Some(server) => rule["server"] = json!(server),
+        Some(server) => {
+            rule["server"] = json!(server);
+            if server.starts_with("remote") {
+                rule["remove_client_subnet"] = json!(true);
+            }
+        }
         None => rule["action"] = json!("reject"),
     }
     rule
 }
 
 fn domain_dns_rule(pattern: &DomainPattern, server: &str) -> Value {
-    match pattern {
+    let mut rule = match pattern {
         DomainPattern::Suffix(domain) => {
             json!({"domain_suffix": [domain], "server": server})
         }
@@ -2248,7 +2357,11 @@ fn domain_dns_rule(pattern: &DomainPattern, server: &str) -> Value {
         DomainPattern::Keyword(keyword) => {
             json!({"domain_keyword": [keyword], "server": server})
         }
+    };
+    if server.starts_with("remote") {
+        rule["remove_client_subnet"] = json!(true);
     }
+    rule
 }
 
 /// Split "https://1.1.1.1/dns-query" into ("1.1.1.1", None, "/dns-query"),
@@ -2633,17 +2746,16 @@ fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
     }
 }
 
-/// UDP over a stream transport (ws/grpc/xhttp/h2) needs XUDP packet
-/// encoding, otherwise game/Discord UDP silently dies on those nodes
-/// while TCP works — the exact "connected but game won't enter" shape.
-fn add_packet_encoding(o: &mut Value, f: &ManualProtocolFields) {
-    use crate::models::TransportKind;
-    if matches!(
-        f.transport,
-        Some(TransportKind::Ws | TransportKind::Grpc | TransportKind::Xhttp | TransportKind::H2)
-    ) {
-        o["packet_encoding"] = json!("xudp");
-    }
+/// XUDP packet encoding on every VLESS/VMess outbound, all transports
+/// (plain TCP and Vision included): without it UDP over a stream
+/// transport (ws/grpc/xhttp/h2) silently dies while TCP works — the
+/// exact "connected but game won't enter / voice dead" shape — and on
+/// plain TCP it keeps one stable UDP association identity per socket
+/// instead of per-destination packet-addr sessions. Validated on the
+/// pinned extended + stock sing-box (`sing-box check`, 2026-12-28),
+/// Vision flow included.
+fn add_packet_encoding(o: &mut Value, _f: &ManualProtocolFields) {
+    o["packet_encoding"] = json!("xudp");
 }
 
 fn vless_outbound(f: &ManualProtocolFields, server: &str, port: u16, tag: &str) -> Result<Value> {
@@ -3522,15 +3634,23 @@ mod tests {
             domain_rule(cfg, "battle.net").unwrap()["outbound"],
             node_tag("node-b")
         );
-        // Shunt domains stay per-app only.
+        // Shunt domains claim no global route rule (per-app only)...
         assert!(domain_rule(cfg, "shunt-only.example.com").is_none());
         let dns = &cfg["dns"];
         let assigned_dns = format!("remote-{}", node_tag("node-b"));
+        // ...but get a DNS-only rule via the assigned node, so svchost
+        // queries resolve through the tunnel exit, ECS stripped.
+        assert!(dns["rules"].as_array().unwrap().iter().any(|r| {
+            r["domain_suffix"][0] == "shunt-only.example.com"
+                && r["server"] == assigned_dns
+                && r["remove_client_subnet"] == true
+        }));
         assert!(dns["rules"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| { r["domain_suffix"][0] == "youtube.com" && r["server"] == assigned_dns }));
+            .any(|r| { r["domain_suffix"][0] == "youtube.com" && r["server"] == assigned_dns
+                && r["remove_client_subnet"] == true }));
         assert!(dns["servers"]
             .as_array()
             .unwrap()
@@ -3562,6 +3682,103 @@ mod tests {
             .unwrap()
             .iter()
             .any(|s| s["tag"] == "remote-block" && s["detour"] == "block"));
+    }
+
+    #[test]
+    fn forced_full_and_xudp_packet_encoding() {
+        // Stored selective modes for Overwatch (shunt) and linked
+        // Battle.net (gameplay-direct) must not leak: both enforce
+        // Full in TUN route + domain + DNS rules.
+        let catalog = vec![
+            svc_domains("overwatch2", &["Overwatch.exe"], &["battle.net"]),
+            svc_domains(
+                "battlenet",
+                &["Battle.net.exe", "Battle.net Helper.exe"],
+                &["battlenet.com"],
+            ),
+        ];
+        let mut store = Store::default();
+        store.app_rules.insert(
+            "overwatch2".into(),
+            app_rule(RoutingAction::Proxy, None, AppRoutingMode::Shunt),
+        );
+        store.app_rules.insert(
+            "battlenet".into(),
+            app_rule(RoutingAction::Proxy, None, AppRoutingMode::GameplayDirect),
+        );
+        let node = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M&sid=abcd&fp=chrome&flow=xtls-rprx-vision#X",
+        )
+        .unwrap()
+        .unwrap();
+        let cfg = config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            true,
+            &store,
+            &catalog,
+        )
+        .unwrap();
+        // Plain-TCP Vision VLESS still carries XUDP packet encoding.
+        assert_eq!(cfg["outbounds"][0]["packet_encoding"], "xudp");
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        for exe in ["Overwatch.exe", "Battle.net.exe"] {
+            let app: Vec<_> = rules
+                .iter()
+                .filter(|r| {
+                    r["process_name"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == exe))
+                        && !r["port"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|v| v == 853))
+                })
+                .collect();
+            assert_eq!(app.len(), 1, "{exe}: {app:?}");
+            assert_eq!(app[0]["outbound"], "user-out", "{exe}");
+            assert!(app[0].get("network").is_none(), "{exe} must be Full");
+        }
+        // Domains claimed globally (not shunt DNS-only), ECS stripped.
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        for domain in ["battle.net", "battlenet.com"] {
+            assert!(
+                rules.iter().any(|r| {
+                    r["domain_suffix"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v == domain))
+                        && r.get("process_name").is_none()
+                        && r["outbound"] == "user-out"
+                }),
+                "{domain} route"
+            );
+            assert!(
+                dns_rules.iter().any(|r| {
+                    r["domain_suffix"][0] == domain
+                        && r["server"] == "remote"
+                        && r["remove_client_subnet"] == true
+                }),
+                "{domain} dns"
+            );
+        }
+        // VMess plain TCP also gets XUDP.
+        let mut vmess = node.clone();
+        vmess.protocol = ProtocolType::Vmess;
+        if let Some(f) = vmess.manual_fields.as_mut() {
+            f.flow = None;
+            f.tls = Some(TlsKind::Tls);
+        }
+        let cfg = config(
+            &vmess,
+            &ProxySettings::default(),
+            2080,
+            false,
+            &Store::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cfg["outbounds"][0]["type"], "vmess");
+        assert_eq!(cfg["outbounds"][0]["packet_encoding"], "xudp");
     }
 
     #[test]

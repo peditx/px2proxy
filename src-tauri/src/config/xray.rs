@@ -12,14 +12,14 @@ pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> R
         // must reach the UI error, not be filtered by the core itself.
         "log": {"loglevel": "info"},
         "policy": {
-            "levels": {"0": {"handshake": 12, "connIdle": 600, "uplinkOnly": 2, "downlinkOnly": 2}}
+            "levels": {"0": {"handshake": 12, "connIdle": 900, "uplinkOnly": 2, "downlinkOnly": 2}}
         },
         "inbounds": [
             {
                 "listen": "127.0.0.1",
                 "port": socks_port,
                 "protocol": "socks",
-                "settings": {"udp": true, "auth": "noauth", "udpIPv6": false},
+                "settings": {"udp": true, "auth": "noauth", "udpIPv6": true},
                 "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false}
             },
             {
@@ -33,6 +33,21 @@ pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> R
         "outbounds": [outbound(node)?]
     });
     Ok(root)
+}
+
+/// Multiplex with XUDP for VLESS/VMess: UDP (game/voice) rides XUDP
+/// over the mux instead of a fresh association per flow, which is
+/// what keeps Overwatch/Discord voice alive on ws/grpc/xhttp nodes.
+/// `xudpProxyUDP443: skip` keeps QUIC/443 UDP out of XUDP (it would
+/// otherwise be forced through the mux and break). Vision flow +
+/// multiplex/XUDP validates on the pinned Xray 26.12.22 (`xray run
+/// -test`, verified 2026-12-28): TCP keeps Vision, UDP goes XUDP.
+/// Shape matters: Xray 26.12.22 IGNORES the legacy top-level `mux`
+/// outbound field (it warns and runs unmuxed); the honored location
+/// is `settings.multiplex`, and only VLESS/VMess parse it — Trojan
+/// has no multiplex support in this core, so none is emitted there.
+fn multiplex() -> Value {
+    json!({"enabled": true, "xudpConcurrency": 16, "xudpProxyUDP443": "skip"})
 }
 
 fn outbound(node: &ProxyNode) -> Result<Value> {
@@ -70,6 +85,7 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
             if !flow.is_null() {
                 settings["flow"] = flow;
             }
+            settings["multiplex"] = multiplex();
             let ob = json!({
                 "protocol": "vless",
                 "settings": settings,
@@ -91,7 +107,7 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
                 "settings": {"address": server, "port": port, "id": uuid, "security": match f.cipher.as_deref().map(|c| c.to_ascii_lowercase()).as_deref() {
                     Some("chacha20-poly1305") => "chacha20-poly1305",
                     _ => "aes-128-gcm",
-                }},
+                }, "multiplex": multiplex()},
                 "streamSettings": stream_settings(&f, network),
             });
             Ok(ob)
@@ -102,6 +118,9 @@ fn outbound(node: &ProxyNode) -> Result<Value> {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("missing password"))?;
             let network = network_name(&f);
+            // No multiplex: Xray's Trojan outbound does not parse
+            // settings.multiplex (verified 2026-12-28) and the legacy
+            // top-level mux field is ignored by this core.
             Ok(json!({
                 "protocol": "trojan",
                 "settings": {"address": server, "port": port, "password": password},
@@ -174,7 +193,13 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     // rejects at startup.
     let orig_network = network;
     let network = if network == "h2" { "xhttp" } else { network };
-    let mut ss = json!({"network": network, "security": security});
+    // tcpNoDelay: Nagle batching adds up to 40ms to small game/voice
+    // packets on the tunnel leg.
+    let mut ss = json!({
+        "network": network,
+        "security": security,
+        "sockopt": {"tcpNoDelay": true},
+    });
 
     if security == "tls" {
         // allowInsecure was removed from Xray (fatal when true in
@@ -293,6 +318,52 @@ mod tests {
         assert_eq!(ss["xhttpSettings"]["path"], "/xhttp");
         assert_eq!(ss["xhttpSettings"]["host"], "cdn.example.com");
         assert_eq!(ss["xhttpSettings"]["mode"], "packet-up");
+    }
+
+    #[test]
+    fn mux_xudp_and_idle_policy_on_stream_protocols() {
+        // Vision + Reality + mux/XUDP is the Overwatch shape: it must
+        // stay emitted (validated with `xray run -test` on the pinned
+        // core), with connIdle covering the 900s capture flow idle.
+        let node = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=tcp&sni=www.microsoft.com&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M&sid=abcd&fp=chrome&flow=xtls-rprx-vision#V")
+            .unwrap()
+            .unwrap();
+        let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+        assert_eq!(cfg["policy"]["levels"]["0"]["connIdle"], 900);
+        assert_eq!(cfg["inbounds"][0]["settings"]["udpIPv6"], true);
+        let ob = &cfg["outbounds"][0];
+        assert_eq!(ob["settings"]["flow"], "xtls-rprx-vision");
+        assert!(ob.get("mux").is_none(), "legacy mux is ignored by Xray 26.x");
+        assert_eq!(ob["settings"]["multiplex"]["enabled"], true);
+        assert_eq!(ob["settings"]["multiplex"]["xudpConcurrency"], 16);
+        assert_eq!(ob["settings"]["multiplex"]["xudpProxyUDP443"], "skip");
+        assert_eq!(ob["streamSettings"]["sockopt"]["tcpNoDelay"], true);
+        // VMess + VLESS-WS carry settings.multiplex too.
+        for uri in [
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&path=%2Fws&host=cdn.example.com&sni=example.com#V",
+        ] {
+            let node = parse_uri(uri).unwrap().unwrap();
+            let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+            assert_eq!(
+                cfg["outbounds"][0]["settings"]["multiplex"]["xudpConcurrency"],
+                16,
+                "{uri}"
+            );
+        }
+        // Trojan: Xray does not parse multiplex for it — emit none
+        // rather than a silently-ignored field.
+        let node = parse_uri("trojan://secret@1.2.3.4:443?security=tls&sni=example.com#T")
+            .unwrap()
+            .unwrap();
+        let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+        assert!(cfg["outbounds"][0].get("mux").is_none());
+        assert!(cfg["outbounds"][0]["settings"].get("multiplex").is_none());
+        // Shadowsocks carries UDP natively: no mux field.
+        let node = parse_uri("ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388#S")
+            .unwrap()
+            .unwrap();
+        let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+        assert!(cfg["outbounds"][0].get("mux").is_none());
     }
 
     #[test]

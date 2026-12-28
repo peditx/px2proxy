@@ -109,10 +109,21 @@ pub const SHUNT_DOMAINS: &[&str] = &[
     "youtube.com",
     "ytimg.com",
     // --- geosite: expansions (approximate apexes, see module docs) ---
-    // geosite:blizzard
+    // geosite:blizzard (exact Blizzard/Battle.net + CDN hosts; no broad
+    // akamaihd.net/akamaized.net suffix)
     "battle.net",
     "blizzard.com",
     "blizzard.net",
+    "battlenet.com",
+    "blz-contentstack.com",
+    "blzddist1-a.akamaihd.net",
+    "blzddistkr1-a.akamaihd.net",
+    "bnetcmsus-a.akamaihd.net",
+    "bnetproduct-a.akamaihd.net",
+    "bnetshopus.akamaized.net",
+    "blzmedia-a.akamaihd.net",
+    "blznav.akamaized.net",
+    "blizzcon-a.akamaihd.net",
     // geosite:discord — discord.com/.gg/.media + discordapp.com/.net above.
     // geosite:rockstar / geosite:take-two — rockstargames.com /
     // rockstarnorth.com above, plus:
@@ -194,6 +205,24 @@ mod tests {
             assert!(shunt_proxies(false, p, None), "{p}");
         }
         assert!(shunt_proxies(false, 443, Some("eu.battle.net")));
+        for h in [
+            "battlenet.com",
+            "blz-contentstack.com",
+            "blzddist1-a.akamaihd.net",
+            "blzddistkr1-a.akamaihd.net",
+            "bnetcmsus-a.akamaihd.net",
+            "bnetproduct-a.akamaihd.net",
+            "bnetshopus.akamaized.net",
+            "blzmedia-a.akamaihd.net",
+            "blznav.akamaized.net",
+            "blizzcon-a.akamaihd.net",
+        ] {
+            assert!(domain_matches(h), "{h}");
+        }
+        // Exact CDN hosts only: the shared Akamai suffixes stay unlisted.
+        assert!(!domain_matches("akamaihd.net"));
+        assert!(!domain_matches("other-a.akamaihd.net"));
+        assert!(!domain_matches("akamaized.net"));
         assert!(shunt_proxies(false, 443, Some("discord.com")));
         assert!(shunt_proxies(false, 443, Some("gateway.discord.gg")));
         assert!(!shunt_proxies(false, 443, Some("example.com")));

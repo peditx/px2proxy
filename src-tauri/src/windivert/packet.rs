@@ -716,6 +716,55 @@ pub fn strip_dns_aaaa(msg: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Removes the EDNS Client Subnet option (code 8) from a DNS query's
+/// OPT record, returning the rewritten query — or None when there is
+/// no ECS option (or the query does not parse), so the caller forwards
+/// the original. A hijacked query relayed through the tunnel must not
+/// carry the real client subnet: the clean resolver would geolocate
+/// the answer by the direct origin instead of the tunnel exit (the
+/// region-split shape). Other EDNS options are kept verbatim; the
+/// splice only shrinks the OPT rdata, so earlier compression pointers
+/// stay valid.
+pub fn strip_dns_client_subnet(msg: &[u8]) -> Option<Vec<u8>> {
+    let counts = dns_counts(msg)?;
+    if msg[2] & 0x80 != 0 {
+        return None; // response, not a query
+    }
+    let (_, _, mut off) = skip_dns_questions(msg, counts[0])?;
+    for _ in 0..counts[1] + counts[2] + counts[3] {
+        let rr = read_dns_rr(msg, off)?;
+        if rr.rtype == 41 {
+            // OPT: rdata is a sequence of (code, length, data) options.
+            let mut kept: Vec<u8> = Vec::with_capacity(rr.rdata.len());
+            let mut rest = rr.rdata;
+            let mut stripped = false;
+            while rest.len() >= 4 {
+                let code = u16::from_be_bytes([rest[0], rest[1]]);
+                let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
+                let opt = rest.get(..4 + len)?;
+                if code == 8 {
+                    stripped = true;
+                } else {
+                    kept.extend_from_slice(opt);
+                }
+                rest = &rest[4 + len..];
+            }
+            if !rest.is_empty() || !stripped {
+                return None;
+            }
+            // rdlen sits 2 bytes before rdata.
+            let mut out = Vec::with_capacity(msg.len() - (rr.rdata.len() - kept.len()));
+            out.extend_from_slice(&msg[..rr.rdata_off - 2]);
+            out.extend_from_slice(&(kept.len() as u16).to_be_bytes());
+            out.extend_from_slice(&kept);
+            out.extend_from_slice(&msg[rr.next..]);
+            return Some(out);
+        }
+        off = rr.next;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,6 +1083,38 @@ mod tests {
         assert_eq!(dns_counts(&empty), Some([1, 0, 0, 0]));
         let r = parse_dns_response(&empty).unwrap();
         assert_eq!((r.qname.as_str(), r.qtype), ("example.com", DNS_TYPE_AAAA));
+    }
+
+    #[test]
+    fn dns_strip_client_subnet_keeps_other_options() {
+        // Query + OPT carrying ECS (8) and a cookie option (10).
+        let mut q = dns_query("eu.battle.net", DNS_TYPE_A);
+        q[11] = 1; // arcount
+        q.push(0); // root name
+        q.extend_from_slice(&41u16.to_be_bytes());
+        q.extend_from_slice(&1232u16.to_be_bytes());
+        q.extend_from_slice(&0u32.to_be_bytes());
+        let mut opts = Vec::new();
+        opts.extend_from_slice(&8u16.to_be_bytes());
+        opts.extend_from_slice(&7u16.to_be_bytes());
+        opts.extend_from_slice(&[0, 1, 24, 0, 203, 0, 113]); // ECS 203.0.113.0/24
+        opts.extend_from_slice(&10u16.to_be_bytes());
+        opts.extend_from_slice(&4u16.to_be_bytes());
+        opts.extend_from_slice(&[1, 2, 3, 4]);
+        q.extend_from_slice(&(opts.len() as u16).to_be_bytes());
+        q.extend_from_slice(&opts);
+
+        let stripped = strip_dns_client_subnet(&q).unwrap();
+        assert_eq!(dns_counts(&stripped), Some([1, 0, 0, 1]));
+        assert_eq!(
+            parse_dns_question(&stripped).unwrap().qname,
+            "eu.battle.net"
+        );
+        // ECS gone, cookie kept, no second strip.
+        assert!(!stripped.windows(3).any(|w| w == [203, 0, 113]));
+        assert!(stripped.windows(4).any(|w| w == [1, 2, 3, 4]));
+        assert!(strip_dns_client_subnet(&stripped).is_none());
+        assert!(strip_dns_client_subnet(&dns_query("example.com", DNS_TYPE_A)).is_none());
     }
 
     #[test]

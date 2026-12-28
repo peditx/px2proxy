@@ -629,7 +629,15 @@ async fn maybe_reconnect(
     });
     let active_changed = !active_id.is_empty() && active_id != before.active_id;
     if !(force || running_touched || needed_gained_or_changed || active_changed) {
-        refresh_engine_rules(state).await;
+        // Connected rule refresh: answers cached under the old rules
+        // (direct/poisoned/foreign-geo) must not outlive the change —
+        // apps re-resolve through the new path, and domain IPs are
+        // re-pre-warmed via their assigned nodes (refresh_engine_rules
+        // flushes after a WinDivert update; other modes flush here).
+        // A reconnect flushes + pre-warms in the connect gate instead.
+        if !refresh_engine_rules(state).await {
+            flush_dns_cache("rule refresh while connected").await;
+        }
         return Ok(false);
     }
     if nodes_empty || active_id.is_empty() {
@@ -825,7 +833,7 @@ async fn maybe_start_wd_engine(
         return Ok(());
     }
 
-    let (mut rules, baseline) = {
+    let (mut rules, baseline, store_snapshot) = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
         let rules = capture::build_rule_set(&store, &catalog, node_socks, active_node_id);
@@ -834,16 +842,15 @@ async fn maybe_start_wd_engine(
             .iter()
             .map(|(id, r)| (id.clone(), (r.bytes_up, r.bytes_down)))
             .collect();
-        (rules, baseline)
+        (rules, baseline, store.clone())
     };
 
-    // The cores are already up here, so resolve the domain-based services
-    // to real IPs through the tunnel before the engine starts.
-    inject_domain_ips(
-        &mut rules,
-        &format!("http://127.0.0.1:{}", settings.local_port),
-    )
-    .await;
+    // Pre-warm before the engine starts: resolve domain-based services
+    // (Blizzard/Battle.net included) through each service's ASSIGNED
+    // node — not the active node — so first-entry answers already carry
+    // the right region. The gate re-runs this after verification, in
+    // case the tunnel was not carrying traffic yet here.
+    inject_domain_ips(&mut rules, &store_snapshot).await;
 
     // Fallback SOCKS for unassigned/full-mode traffic: the active node's
     // own port. Per-app rules carry their assigned node's address.
@@ -965,24 +972,135 @@ async fn maybe_start_wd_engine(
     Ok(())
 }
 
-/// Resolves the domains of selected proxy services to real IPs through the
-/// tunnel (DNS-over-HTTPS via the mixed proxy) and injects them as Proxy rules.
-/// Domain-based services (YouTube, Instagram, AI sites) have no executable, so
-/// their traffic can only be matched by destination IP. No-op — and never
-/// panics or stalls the caller — when there are no domain services or
-/// resolution fails; the engine then simply falls back to exe/CIDR rules.
+/// HTTP proxy URL for resolving through one specific node: sing-box
+/// family nodes serve HTTP on their mixed (SOCKS) port; external cores
+/// (Xray/PattN/Aether) serve HTTP on the reserved socks+1 neighbour.
+/// Unassigned/custom traffic resolves via the internal mixed proxy
+/// (active node). Resolving a service's domains through the wrong node
+/// geolocates the answers to that node's region — the first-entry
+/// far-server shape — so pre-warm always goes through the assigned one.
+fn node_http_proxy_url(
+    store: &Store,
+    node_id: Option<&str>,
+    socks: Option<std::net::SocketAddr>,
+) -> String {
+    if let (Some(id), Some(socks)) = (node_id, socks) {
+        if let Some(node) = store.nodes.iter().find(|n| n.id == id) {
+            let port = if crate::config::is_singbox_family(node) {
+                socks.port()
+            } else {
+                socks.port().saturating_add(1)
+            };
+            return format!("http://127.0.0.1:{port}");
+        }
+    }
+    format!("http://127.0.0.1:{}", store.settings.local_port)
+}
+
+/// True for Blizzard/Battle.net region domains (first-entry logging).
+fn is_region_domain(domain: &str) -> bool {
+    domain.contains("battle.net")
+        || domain.contains("blizzard")
+        || domain.contains("battlenet")
+        || domain.starts_with("blz")
+        || domain.starts_with("bnet")
+}
+
+/// Resolves the domains of selected proxy services to real IPs through
+/// the tunnel (DNS-over-HTTPS via each domain route's assigned node)
+/// and injects them as Proxy rules. Domain-based services (YouTube,
+/// Instagram, AI sites) have no executable, so their traffic can only
+/// be matched by destination IP; Blizzard/Battle.net domains are
+/// pre-warmed the same way so the first game entry already has
+/// assigned-node answers pinned. No-op — and never panics or stalls
+/// the caller — when there are no domain services or resolution
+/// fails; the engine then simply falls back to exe/CIDR rules.
 #[cfg(windows)]
-async fn inject_domain_ips(rules: &mut crate::windivert::capture::RuleSet, proxy: &str) {
-    // Domain-service IPs proxy for everyone; shunt-domain IPs only feed
-    // shunt apps' selective verdicts — keep the two sets apart.
-    let mut domains: Vec<String> = rules.domain_names.iter().cloned().collect();
-    domains.extend(rules.shunt_domain_names.iter().cloned());
-    if domains.is_empty() {
+async fn inject_domain_ips(
+    rules: &mut crate::windivert::capture::RuleSet,
+    store: &Store,
+) {
+    use std::collections::HashMap;
+    // Group domains by the node that must answer for them.
+    // (label, proxy url) -> domains. Shunt-list domains not claimed by
+    // a domain route resolve via the active node (they only feed shunt
+    // apps' selective verdicts); a claimed domain resolves once, via
+    // its route, and the answer is reused for the shunt set.
+    let mut groups: Vec<((String, String), Vec<String>)> = Vec::new();
+    let mut push_group = |label: String, proxy: String, domain: String,
+                          groups: &mut Vec<((String, String), Vec<String>)>| {
+        match groups.iter_mut().find(|(k, _)| k.0 == label && k.1 == proxy) {
+            Some((_, ds)) => ds.push(domain),
+            None => groups.push(((label, proxy), vec![domain])),
+        }
+    };
+    for (domain, route) in &rules.domain_routes {
+        let label = route
+            .node_id
+            .clone()
+            .unwrap_or_else(|| "active".to_string());
+        let proxy = node_http_proxy_url(store, route.node_id.as_deref(), route.socks_tcp);
+        push_group(label, proxy, domain.clone(), &mut groups);
+    }
+    for domain in &rules.shunt_domain_names {
+        if !rules.domain_names.contains(domain) {
+            push_group(
+                "shunt/active".to_string(),
+                format!("http://127.0.0.1:{}", store.settings.local_port),
+                domain.clone(),
+                &mut groups,
+            );
+        }
+    }
+    if groups.is_empty() {
         return;
     }
+    let mut domains: Vec<String> = groups.iter().flat_map(|(_, ds)| ds.iter().cloned()).collect();
     domains.sort();
     domains.dedup();
-    let resolved = crate::doh::resolve_all_detailed(proxy, &domains).await;
+    let mut resolved: HashMap<String, Vec<crate::doh::DohRecord>> = HashMap::new();
+    for ((label, proxy), mut group_domains) in groups {
+        group_domains.sort();
+        group_domains.dedup();
+        let got = crate::doh::resolve_all_detailed(&proxy, &group_domains).await;
+        // First-entry region log: which node answered for Blizzard
+        // domains, and with what IPs.
+        for domain in &group_domains {
+            if is_region_domain(domain) {
+                match got.get(domain) {
+                    Some(records) => logs::record(
+                        LogLevel::Info,
+                        "dns",
+                        format!(
+                            "region pre-warm: {domain} via node {label} -> {}",
+                            records
+                                .iter()
+                                .map(|r| r.ip.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ),
+                    None => logs::record(
+                        LogLevel::Warn,
+                        "dns",
+                        format!(
+                            "region pre-warm: {domain} via node {label} FAILED — first entry may region-split"
+                        ),
+                    ),
+                }
+            }
+        }
+        logs::record(
+            LogLevel::Info,
+            "dns",
+            format!(
+                "pre-warm: resolved {}/{} domain(s) via node {label}",
+                got.len(),
+                group_domains.len()
+            ),
+        );
+        resolved.extend(got);
+    }
     // Log DNS failures explicitly: an unresolved domain service silently
     // falling back to exe/CIDR rules is exactly the kind of invisible
     // DNS breakage that looks like "the tunnel does not work".
@@ -1046,42 +1164,145 @@ async fn inject_domain_ips(rules: &mut crate::windivert::capture::RuleSet, proxy
     }
 }
 
-/// Rebuilds the engine's rule set from the current store + catalog. Call
-/// after every command that changes what the engine enforces. The store
-/// guard must NOT be held by the caller: the lock order everywhere is
-/// engine → store (the flush task relies on it).
+/// Rebuilds the engine's rule set from the current store + catalog,
+/// re-pre-warms domain IPs via their assigned nodes, then flushes the
+/// Windows DNS cache so no pre-change answer survives. Returns true
+/// when the WinDivert engine was running and updated (flush included).
+/// Call after every command that changes what the engine enforces.
+/// The store guard must NOT be held by the caller: the lock order
+/// everywhere is engine → store (the flush task relies on it).
 #[cfg(windows)]
-async fn refresh_engine_rules(state: &State<'_, AppState>) {
+async fn refresh_engine_rules(state: &State<'_, AppState>) -> bool {
     use crate::windivert::capture;
     // Bail early when the engine isn't running (avoids a pointless DoH round).
     {
         let guard = state.engine.lock().await;
         if guard.is_none() {
-            return;
+            return false;
         }
     }
     // Read the running node map before taking the engine lock (lock order).
     let (node_socks, active_id) = state.running_node_socks().await;
-    let mut rules = {
+    let (mut rules, store_snapshot) = {
         let store = state.store.read().await;
         let catalog = state.catalog.read().await;
-        capture::build_rule_set(&store, &catalog, &node_socks, &active_id)
+        (
+            capture::build_rule_set(&store, &catalog, &node_socks, &active_id),
+            store.clone(),
+        )
     };
-    // Resolve domain-based services through the tunnel WITHOUT holding the
-    // engine lock: the flush task locks it every 2s and DoH can take seconds.
-    let proxy = {
-        let store = state.store.read().await;
-        format!("http://127.0.0.1:{}", store.settings.local_port)
+    // Resolve domain-based services through their assigned nodes
+    // WITHOUT holding the engine lock: the flush task locks it every
+    // 2s and DoH can take seconds.
+    inject_domain_ips(&mut rules, &store_snapshot).await;
+    let updated = {
+        let guard = state.engine.lock().await;
+        match guard.as_ref() {
+            Some(session) => {
+                session.engine.update_rules(rules);
+                true
+            }
+            None => false,
+        }
     };
-    inject_domain_ips(&mut rules, &proxy).await;
-    let guard = state.engine.lock().await;
-    if let Some(session) = guard.as_ref() {
-        session.engine.update_rules(rules);
+    if updated {
+        // Flush AFTER the new rules + pre-warmed IPs are live, so the
+        // next query re-resolves through the new path instead of
+        // reusing a direct/foreign-geo cached answer.
+        flush_dns_cache("engine rules refreshed").await;
     }
+    updated
 }
 
 #[cfg(not(windows))]
-async fn refresh_engine_rules(_state: &State<'_, AppState>) {}
+async fn refresh_engine_rules(_state: &State<'_, AppState>) -> bool {
+    false
+}
+
+/// First-entry region pre-warm, run by the connect gate after the
+/// tunnel is verified and BEFORE status flips to Connected — so
+/// "Connected" means Blizzard/Battle.net names already resolve via
+/// their assigned node and the Windows DNS cache holds no stale
+/// direct/foreign answer. WinDivert: refresh_engine_rules re-resolves
+/// and pins domain IPs via assigned nodes + flushes. Wintun/
+/// SystemProxy: sing-box DNS rules already point region domains at
+/// the assigned node's remote DNS (ECS stripped); resolve them here
+/// through that node anyway to warm the upstream and log the answers,
+/// then flush.
+async fn prewarm_region_domains(state: &State<'_, AppState>) {
+    if refresh_engine_rules(state).await {
+        return;
+    }
+    let (store, catalog) = {
+        let store = state.store.read().await.clone();
+        let catalog = state.catalog.read().await.clone();
+        (store, catalog)
+    };
+    let (node_socks, active_id) = state.running_node_socks().await;
+    // Group region domains by assigned node (active when unassigned).
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for svc in catalog
+        .iter()
+        .filter(|svc| svc.id == "overwatch2" || svc.id == "battlenet")
+    {
+        let Some(rule) = store.app_rules.get(&svc.id) else {
+            continue;
+        };
+        if rule.action != RoutingAction::Proxy {
+            continue;
+        }
+        let node_id = rule.node_id.clone().unwrap_or_else(|| active_id.clone());
+        match groups.iter_mut().find(|(id, _)| *id == node_id) {
+            Some((_, ds)) => ds.extend(svc.domains.iter().cloned()),
+            None => groups.push((node_id, svc.domains.clone())),
+        }
+    }
+    if groups.is_empty() {
+        flush_dns_cache("connected").await;
+        return;
+    }
+    for (node_id, mut domains) in groups {
+        domains.sort();
+        domains.dedup();
+        let Some(&socks_port) = node_socks.get(&node_id) else {
+            logs::record(
+                LogLevel::Warn,
+                "dns",
+                format!(
+                    "region pre-warm: assigned node {node_id} is not running — Blizzard domains not pre-warmed"
+                ),
+            );
+            continue;
+        };
+        let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
+        let proxy = node_http_proxy_url(&store, Some(&node_id), Some(socks));
+        let got = crate::doh::resolve_all_detailed(&proxy, &domains).await;
+        for domain in &domains {
+            match got.get(domain) {
+                Some(records) => logs::record(
+                    LogLevel::Info,
+                    "dns",
+                    format!(
+                        "region pre-warm: {domain} via node {node_id} -> {}",
+                        records
+                            .iter()
+                            .map(|r| r.ip.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ),
+                None => logs::record(
+                    LogLevel::Warn,
+                    "dns",
+                    format!(
+                        "region pre-warm: {domain} via node {node_id} FAILED — first entry may region-split"
+                    ),
+                ),
+            }
+        }
+    }
+    flush_dns_cache("connected: region pre-warm").await;
+}
 
 /// The UI pushes its catalog (built-in + custom services) so the engine can
 /// map exe names back to service ids for rules and traffic counters.
@@ -2307,6 +2528,11 @@ async fn connect_inner(
                     state.status.write().await.error = Some("kill switch could not unblock proxied apps — disconnect to remove its firewall rules".into());
                 }
             }
+            // First-entry correctness: pre-warm region domains via
+            // their assigned nodes + flush the Windows DNS cache
+            // BEFORE Connected, so launching the game the moment the
+            // UI says Connected cannot race a stale/foreign answer.
+            prewarm_region_domains(&state).await;
             // Flip to Connected only if this is still the same session.
             {
                 let mut st = state.status.write().await;
@@ -3015,6 +3241,78 @@ pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, S
 // App rules / catalog
 // ---------------------------------------------------------------------------
 
+/// Coerce a forced-Full service's rule (see `models::forced_full`) to
+/// Full + both protocols via config, logging when that changes anything.
+/// Battle.net is only coerced while Overwatch is proxied and Battle.net
+/// itself is proxied — an explicit Battle.net direct/block is the user's
+/// choice and is never overridden here.
+fn coerce_forced_full(
+    store: &mut Store,
+    catalog: &[ServiceApp],
+    id: &str,
+) {
+    let overwatch_proxied = store
+        .app_rules
+        .get("overwatch2")
+        .is_some_and(|r| r.action == RoutingAction::Proxy);
+    let region_blocked = catalog
+        .iter()
+        .find(|svc| svc.id == id)
+        .and_then(|svc| svc.region_blocked);
+    if !forced_full(id, region_blocked, overwatch_proxied) {
+        return;
+    }
+    let Some(rule) = store.app_rules.get_mut(id) else {
+        return;
+    };
+    if id == "battlenet" && rule.action != RoutingAction::Proxy {
+        return;
+    }
+    if rule.routing_mode != AppRoutingMode::Full
+        || rule.tcp_route != ProtocolRoute::Config
+        || rule.udp_route != ProtocolRoute::Config
+    {
+        logs::record(
+            LogLevel::Warn,
+            "routing",
+            format!(
+                "{id} is region-blocked/linked: routing coerced to Full \
+                 (shunt/gameplay-direct/custom-direct would leak gameplay or voice)"
+            ),
+        );
+    }
+    rule.routing_mode = AppRoutingMode::Full;
+    rule.tcp_route = ProtocolRoute::Config;
+    rule.udp_route = ProtocolRoute::Config;
+}
+
+/// Linked enable: Overwatch proxied => Battle.net proxied Full on the
+/// same node, so login/voice exit where gameplay does. Called only on
+/// the enable transition (or an Overwatch node change while proxied) —
+/// never on disable, and a later explicit Battle.net direct stands
+/// until the next Overwatch enable/node change.
+fn link_battlenet_to_overwatch(store: &mut Store) {
+    let node_id = store
+        .app_rules
+        .get("overwatch2")
+        .and_then(|r| r.node_id.clone());
+    let mut rule = store.app_rules.get("battlenet").cloned().unwrap_or_default();
+    rule.action = RoutingAction::Proxy;
+    rule.udp_boost = true;
+    rule.node_id = node_id;
+    rule.routing_mode = AppRoutingMode::Full;
+    rule.tcp_route = ProtocolRoute::Config;
+    rule.udp_route = ProtocolRoute::Config;
+    rule.tcp_node_id = None;
+    rule.udp_node_id = None;
+    store.app_rules.insert("battlenet".to_string(), rule);
+    logs::record(
+        LogLevel::Info,
+        "routing",
+        "Battle.net linked to Overwatch: proxied Full on the same node (login/voice)".to_string(),
+    );
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn set_app_rule(
@@ -3045,7 +3343,6 @@ pub async fn set_app_rule(
         if !catalog.is_empty() && !is_custom && !catalog.iter().any(|svc| svc.id == id) {
             return Err(format!("unknown app/service: {id}"));
         }
-        drop(catalog);
         let mut store = state.store.write().await;
         // Start from the existing rule so byte counters and any field the
         // caller did not mention survive. Node ids: Some(id) assigns that
@@ -3058,7 +3355,8 @@ pub async fn set_app_rule(
         let node_id = valid(node_id, &store);
         let tcp_node_id = valid(tcp_node_id, &store);
         let udp_node_id = valid(udp_node_id, &store);
-        let mut rule = store.app_rules.get(&id).cloned().unwrap_or_default();
+        let prev = store.app_rules.get(&id).cloned();
+        let mut rule = prev.clone().unwrap_or_default();
         rule.action = action;
         if let Some(v) = udp_boost {
             rule.udp_boost = v;
@@ -3078,7 +3376,18 @@ pub async fn set_app_rule(
         }
         rule.tcp_node_id = tcp_node_id;
         rule.udp_node_id = udp_node_id;
-        store.app_rules.insert(id, rule);
+        // Linked-enable trigger, judged against the pre-change rule so
+        // an explicit Battle.net direct set afterwards is not undone by
+        // unrelated Overwatch saves (UDP toggle, mode re-pick, ...).
+        let link_battlenet = id == "overwatch2"
+            && action == RoutingAction::Proxy
+            && (prev.as_ref().is_none_or(|p| p.action != RoutingAction::Proxy)
+                || prev.as_ref().and_then(|p| p.node_id.clone()) != rule.node_id);
+        store.app_rules.insert(id.clone(), rule);
+        coerce_forced_full(&mut store, &catalog, &id);
+        if link_battlenet {
+            link_battlenet_to_overwatch(&mut store);
+        }
     }
     state.save_store().await.map_err(err)?;
     // Assigning an app to a node that is not running starts it via a safe
@@ -3105,7 +3414,16 @@ pub async fn bulk_app_rule(
             }
         }
         let mut store = state.store.write().await;
-        for id in ids {
+        // Linked enable in bulk too: proxying Overwatch pulls Battle.net
+        // in (same node, Full); bulk direct never touches Battle.net.
+        let link_battlenet =
+            action == RoutingAction::Proxy && ids.iter().any(|id| id == "overwatch2");
+        let mut ids = ids;
+        if link_battlenet && !ids.iter().any(|id| id == "battlenet") {
+            ids.push("battlenet".to_string());
+        }
+        for id in &ids {
+            let id = id.clone();
             // Bulk action changes preserve assignment and routing mode; a
             // brand-new rule takes the service preset (Overwatch full,
             // Fortnite/CS2/Dota 2/GTA V gameplay-direct).
@@ -3125,7 +3443,21 @@ pub async fn bulk_app_rule(
             if action != RoutingAction::Proxy {
                 rule.udp_boost = false;
             }
+            if action == RoutingAction::Proxy
+                && catalog
+                    .iter()
+                    .find(|svc| svc.id == id)
+                    .is_some_and(|svc| svc.udp_recommended == Some(true))
+            {
+                rule.udp_boost = true;
+            }
             store.app_rules.insert(id, rule);
+        }
+        for id in &ids {
+            coerce_forced_full(&mut store, &catalog, id);
+        }
+        if link_battlenet {
+            link_battlenet_to_overwatch(&mut store);
         }
     }
     state.save_store().await.map_err(err)?;

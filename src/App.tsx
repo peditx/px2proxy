@@ -522,6 +522,36 @@ export default function App() {
         patch,
       );
       if (merged.action !== 'proxy' && patch.udpBoost === undefined) merged.udpBoost = false;
+      // Region-blocked/linked services are Full-only: shunt,
+      // gameplay-direct and custom-UDP-direct leak gameplay/voice
+      // direct (Overwatch region-splits to far servers, voice dead).
+      // Battle.net is forced only while Overwatch is proxied and
+      // Battle.net itself is proxied — an explicit Battle.net direct
+      // is the user's choice and stands. Backend coerces the same way.
+      const overwatchProxied =
+        id === 'overwatch2'
+          ? merged.action === 'proxy'
+          : appRulesRef.current['overwatch2']?.action === 'proxy';
+      const forceFull =
+        svc?.regionBlocked ||
+        id === 'overwatch2' ||
+        (id === 'battlenet' && overwatchProxied && merged.action === 'proxy');
+      if (forceFull) {
+        merged.routingMode = 'full';
+        merged.tcpRoute = 'config';
+        merged.udpRoute = 'config';
+      }
+      // Linked enable only: turning Overwatch on (or moving it to
+      // another node while proxied) pulls Battle.net onto the same
+      // node Full, so login/voice exit where gameplay does. Turning
+      // Overwatch off never touches Battle.net, and a Battle.net
+      // direct set afterwards stands until the next Overwatch
+      // enable/node change.
+      const linkBattleNet =
+        id === 'overwatch2' &&
+        merged.action === 'proxy' &&
+        (prev?.action !== 'proxy' ||
+          (patch.nodeId !== undefined && (patch.nodeId ?? null) !== (prev?.nodeId ?? null)));
       appRulesRef.current = { ...appRulesRef.current, [id]: merged };
       setAppRules(appRulesRef.current);
       await enqueueMutation(async () => {
@@ -540,6 +570,18 @@ export default function App() {
           ),
         );
       });
+      if (linkBattleNet) {
+        await saveAppRule('battlenet', {
+          action: 'proxy',
+          udpBoost: true,
+          nodeId: merged.nodeId ?? null,
+          routingMode: 'full',
+          tcpRoute: 'config',
+          udpRoute: 'config',
+          tcpNodeId: null,
+          udpNodeId: null,
+        });
+      }
     },
     [applyFull, allServices, enqueueMutation],
   );
@@ -658,8 +700,14 @@ export default function App() {
 
   const handleBulkAction = useCallback(
     async (ids: string[], action: RoutingAction) => {
+      // Linked enable in bulk too (proxy only; bulk direct never
+      // touches Battle.net): Overwatch on => Battle.net on, same
+      // node, Full. Backend expands/coerces identically.
+      const linkBattleNet = action === 'proxy' && ids.includes('overwatch2');
+      const bulkIds =
+        linkBattleNet && !ids.includes('battlenet') ? [...ids, 'battlenet'] : ids;
       const next = { ...appRulesRef.current };
-      for (const id of ids) {
+      for (const id of bulkIds) {
         const svc = allServices.find((x) => x.id === id);
         next[id] = {
           action,
@@ -673,11 +721,33 @@ export default function App() {
           tcpNodeId: next[id]?.tcpNodeId ?? null,
           udpNodeId: next[id]?.udpNodeId ?? null,
         };
+        // Forced-Full coercion, optimistic mirror of the backend.
+        if (
+          action === 'proxy' &&
+          (svc?.regionBlocked || id === 'overwatch2' || (linkBattleNet && id === 'battlenet'))
+        ) {
+          next[id].routingMode = 'full';
+          next[id].tcpRoute = 'config';
+          next[id].udpRoute = 'config';
+        }
+      }
+      if (linkBattleNet) {
+        next['battlenet'] = {
+          ...next['battlenet'],
+          action: 'proxy',
+          udpBoost: true,
+          nodeId: next['overwatch2']?.nodeId ?? null,
+          routingMode: 'full',
+          tcpRoute: 'config',
+          udpRoute: 'config',
+          tcpNodeId: null,
+          udpNodeId: null,
+        };
       }
       appRulesRef.current = next;
       setAppRules(next);
       try {
-        await enqueueMutation(async () => applyFull(await api.bulkAppRule(ids, action)));
+        await enqueueMutation(async () => applyFull(await api.bulkAppRule(bulkIds, action)));
       } catch (e) {
         showActionError(e);
         void reload();
