@@ -89,13 +89,7 @@ px2proxy یا نسخه‌ی مشتق آن، پول گرفتن از مردم با
 تحت لایسنس خودشان باقی می‌مانند. برای لایسنس تجاری از طریق
 https://peditx.ir با صاحب کپی‌رایت تماس بگیرید.
 
-**English summary:** px2proxy is the original project of PeDitX
-(PeDram), licensed under the PolyForm Noncommercial License 1.0.0.
-Personal/noncommercial use, modification, and sharing are permitted
-with notices kept; selling it, charging people for it, bundling it
-into paid products/services, or any other monetization without prior
-written permission is prohibited and may be reported for takedown
-(DMCA). The official English text in [LICENSE](LICENSE) controls.
+برای نسخه‌ی انگلیسی، فایل‌های [README.md](README.md) و [NOTICE](NOTICE) را ببینید.
 
 ## سلب مسئولیت
 

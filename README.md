@@ -114,12 +114,7 @@ Third-party components (sing-box, Xray-core, Aether, WinDivert, Wintun, …)
 remain under their own licenses. For a commercial license, contact the
 copyright holder through https://peditx.ir.
 
-**خلاصه‌ی فارسی:** px2proxy پروژه‌ی اصلی PeDitX (پدرام) است و تحت
-PolyForm Noncommercial License 1.0.0 منتشر می‌شود. استفاده‌ی شخصی و
-غیرتجاری، تغییر و اشتراک‌گذاری با حفظ نوتیس‌ها مجاز است؛ فروش، پول
-گرفتن از مردم، گنجاندن در محصول یا سرویس پولی و هر کسب درآمد از این
-کد بدون اجازه‌ی کتبی قبلی ممنوع است و می‌تواند برای حذف (DMCA)
-گزارش شود. متن رسمی انگلیسی در [LICENSE](LICENSE) حاکم است.
+For the Persian version, see [README-fa.md](README-fa.md) and [NOTICE-fa.md](NOTICE-fa.md).
 
 ## Disclaimer
 
