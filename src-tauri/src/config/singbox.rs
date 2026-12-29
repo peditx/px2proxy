@@ -1344,7 +1344,7 @@ fn custom_route_rule(
     };
     let base = match rule.rule_type {
         RuleType::Process => match parse_process_pattern(&rule.pattern) {
-            Some(ProcessPattern::Name(name)) => json!({"process_name": process_name_variants(name)}),
+            Some(ProcessPattern::Name(name)) => json!({"process_name": process_name_variants(&name)}),
             Some(ProcessPattern::PathRegex(regex)) => {
                 json!({"process_path_regex": [regex]})
             }
