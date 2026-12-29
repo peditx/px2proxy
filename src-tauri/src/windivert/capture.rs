@@ -2052,9 +2052,6 @@ impl WdEngine {
         }
     }
 
-    pub fn add_exclude_pid(&self, pid: u32) {
-        self.shared.exclude_pids.write().insert(pid);
-    }
 }
 
 impl Drop for WdEngine {
@@ -2107,9 +2104,12 @@ impl Shared {
             return;
         }
         let mut t = self.traffic.lock();
-        let e = t.entry(exe.to_string()).or_default();
-        e.0 += up;
-        e.1 += down;
+        if let Some(e) = t.get_mut(exe) {
+            e.0 += up;
+            e.1 += down;
+            return;
+        }
+        t.insert(exe.to_string(), (up, down));
     }
 
     /// Owner (exe name) of a local TCP port, if it is a tracked, non-excluded program.

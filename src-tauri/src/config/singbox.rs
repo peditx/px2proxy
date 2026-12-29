@@ -1149,42 +1149,28 @@ fn proto_outbound(
 }
 
 
-/// Case variants of an executable name for sing-box `process_name`, which
-/// matches case-sensitively while Windows file names are case-insensitive:
-/// a catalog entry `Overwatch.exe` must also match a process sing-box
-/// reports as `overwatch.exe` / `OVERWATCH.EXE`. Original first (tests and
-/// readability), then stem x extension case combinations, deduped.
-fn process_name_variants(name: &str) -> Vec<String> {
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
-        _ => (name, None),
-    };
-    let mut stems = vec![stem.to_string(), stem.to_ascii_lowercase(), stem.to_ascii_uppercase()];
-    let mut cap = stem.to_ascii_lowercase();
-    if let Some(first) = cap.get_mut(..1) { first.make_ascii_uppercase(); }
-    stems.push(cap);
-    let exts: Vec<Option<String>> = match ext {
-        Some(e) => vec![Some(e.to_string()), Some(e.to_ascii_lowercase()), Some(e.to_ascii_uppercase())],
-        None => vec![None],
-    };
-    let mut out: Vec<String> = Vec::new();
-    // Original spelling first, exactly as catalogued.
-    out.push(name.to_string());
-    for st in &stems {
-        for ex in &exts {
-            let v = match ex { Some(e) => format!("{st}.{e}"), None => st.clone() };
-            if !out.contains(&v) { out.push(v); }
-        }
-    }
-    out
+/// Case-insensitive process match for sing-box: `process_name` is
+/// case-sensitive and variant lists miss arbitrary mixed case
+/// (OverWatch.exe), so match the basename via (?i) process_path_regex.
+fn process_path_regex(name: &str) -> String {
+    let esc: String = name
+        .chars()
+        .flat_map(|c| {
+            if ".+()|[]{}^$#&-~".contains(c) {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
+    format!(r"(?i)(^|[\\/]){esc}$")
 }
 
 fn expand_process_names(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for n in names {
-        for v in process_name_variants(n) {
-            if !out.contains(&v) { out.push(v); }
-        }
+        let v = process_path_regex(n);
+        if !out.contains(&v) { out.push(v); }
     }
     out
 }
@@ -1279,15 +1265,24 @@ fn domain_verdict(
                 None
             }
             AppRoutingMode::Custom => {
-                if rule.tcp_route != ProtocolRoute::Config {
-                    None
-                } else {
+                // Claim domains when either protocol routes via config
+                // (WinDivert parity); prefer the TCP node, else UDP node.
+                if rule.tcp_route == ProtocolRoute::Config {
                     Some(DomainVerdict::Proxy(proto_outbound(
                         rule,
                         &rule.tcp_node_id,
                         tag_map,
                         active_tag,
                     )))
+                } else if rule.udp_route == ProtocolRoute::Config {
+                    Some(DomainVerdict::Proxy(proto_outbound(
+                        rule,
+                        &rule.udp_node_id,
+                        tag_map,
+                        active_tag,
+                    )))
+                } else {
+                    None
                 }
             }
             AppRoutingMode::Full | AppRoutingMode::GameplayDirect => Some(DomainVerdict::Proxy(
@@ -1344,7 +1339,7 @@ fn custom_route_rule(
     };
     let base = match rule.rule_type {
         RuleType::Process => match parse_process_pattern(&rule.pattern) {
-            Some(ProcessPattern::Name(name)) => json!({"process_name": process_name_variants(&name)}),
+            Some(ProcessPattern::Name(name)) => json!({"process_path_regex": [process_path_regex(&name)]}),
             Some(ProcessPattern::PathRegex(regex)) => {
                 json!({"process_path_regex": [regex]})
             }
@@ -1445,8 +1440,8 @@ fn hardcoded_doh_rules(
         "port": [443, 853],
     });
     if let Some(processes) = processes {
-        domain_rule["process_name"] = json!(processes);
-        ip_rule["process_name"] = json!(processes);
+        domain_rule["process_path_regex"] = json!(processes);
+        ip_rule["process_path_regex"] = json!(processes);
     }
     if let Some(network) = network {
         domain_rule["network"] = json!(network);
@@ -1526,7 +1521,7 @@ fn tun_rules(
     // node server must never be sniffed, hijacked or routed into the
     // tunnel it feeds (the dial-timeout loop). find_process (route
     // level) makes process_name match at all.
-    rules.push(json!({"process_name": expand_process_names(&self_names), "outbound": "direct"}));
+    rules.push(json!({"process_path_regex": expand_process_names(&self_names), "outbound": "direct"}));
     // Explicit domain/protocol sniffers (all sniffers are on by
     // default; naming them makes the requirement testable and stops
     // unrelated sniffing): dns for the hijack + blocked-domain match,
@@ -1619,7 +1614,7 @@ fn tun_rules(
                 .cloned()
                 .collect();
             if !fresh.is_empty() {
-                rules.push(json!({"process_name": fresh, "action": "reject"}));
+                rules.push(json!({"process_path_regex": fresh, "action": "reject"}));
             }
         }
     }
@@ -1794,28 +1789,28 @@ fn tun_rules(
                     .map(|(lo, hi)| format!("{lo}:{hi}"))
                     .collect();
                 rules.push(json!({
-                    "process_name": exes, "network": "udp",
+                    "process_path_regex": exes, "network": "udp",
                     "port_range": direct_ranges, "outbound": "direct",
                 }));
                 rules.push(verdict(
-                    json!({"process_name": exes, "network": "udp"}),
+                    json!({"process_path_regex": exes, "network": "udp"}),
                     out.as_deref(),
                 ));
                 rules.push(verdict(
                     json!({
-                        "process_name": exes, "network": "tcp",
+                        "process_path_regex": exes, "network": "tcp",
                         "port": crate::shunt::SHUNT_TCP_PROXY_PORTS,
                     }),
                     out.as_deref(),
                 ));
                 rules.push(verdict(
                     json!({
-                        "process_name": exes, "network": "tcp",
+                        "process_path_regex": exes, "network": "tcp",
                         "domain_suffix": crate::shunt::SHUNT_DOMAINS,
                     }),
                     out.as_deref(),
                 ));
-                rules.push(json!({"process_name": exes, "outbound": "direct"}));
+                rules.push(json!({"process_path_regex": exes, "outbound": "direct"}));
                 // Shunt domains are per-app only: svc.domains were not
                 // added to the global domain rules (that would proxy
                 // other programs).
@@ -1851,10 +1846,10 @@ fn tun_rules(
                     assigned_outbound(rule, tag_map, active_tag)
                 };
                 if tcp_cfg && udp_cfg && tcp_out == udp_out {
-                    rules.push(verdict(json!({"process_name": exes}), tcp_out.as_deref()));
+                    rules.push(verdict(json!({"process_path_regex": exes}), tcp_out.as_deref()));
                 } else {
                     rules.push(verdict(
-                        json!({"process_name": exes, "network": "tcp"}),
+                        json!({"process_path_regex": exes, "network": "tcp"}),
                         if tcp_cfg {
                             tcp_out.as_deref()
                         } else {
@@ -1862,7 +1857,7 @@ fn tun_rules(
                         },
                     ));
                     rules.push(verdict(
-                        json!({"process_name": exes, "network": "udp"}),
+                        json!({"process_path_regex": exes, "network": "udp"}),
                         if udp_cfg {
                             udp_out.as_deref()
                         } else {
@@ -1875,11 +1870,11 @@ fn tun_rules(
                 if rule.udp_boost {
                     let out = assigned_outbound(rule, tag_map, active_tag);
                     rules.push(verdict(
-                        json!({"process_name": exes, "network": "udp"}),
+                        json!({"process_path_regex": exes, "network": "udp"}),
                         out.as_deref(),
                     ));
                 }
-                rules.push(json!({"process_name": exes, "outbound": "direct"}));
+                rules.push(json!({"process_path_regex": exes, "outbound": "direct"}));
             }
         }
     }
@@ -2154,7 +2149,7 @@ fn dns_config(
             exes.dedup();
             let server = remote_dns_tag(outbound.as_deref(), active_tag);
             dns_rules.push(json!({
-                "process_name": exes,
+                "process_path_regex": exes,
                 "server": server,
                 "remove_client_subnet": true,
             }));
@@ -2378,7 +2373,7 @@ fn dns_config(
 
 fn process_dns_rule(pattern: &ProcessPattern, server: Option<&str>) -> Value {
     let mut rule = match pattern {
-        ProcessPattern::Name(name) => json!({"process_name": process_name_variants(name)}),
+        ProcessPattern::Name(name) => json!({"process_path_regex": [process_path_regex(name)]}),
         ProcessPattern::PathRegex(regex) => json!({"process_path_regex": [regex]}),
     };
     match server {
@@ -3052,15 +3047,11 @@ mod tests {
 
 
     #[test]
-    fn process_name_variants_cover_case_insensitive_windows_names() {
-        let v = process_name_variants("Overwatch.exe");
-        assert_eq!(v[0], "Overwatch.exe");
-        for want in ["overwatch.exe", "OVERWATCH.EXE", "Overwatch.EXE", "overwatch.EXE"] {
-            assert!(v.iter().any(|x| x == want), "missing {want} in {v:?}");
-        }
-        let mut dedup = v.clone(); dedup.sort(); dedup.dedup();
-        assert_eq!(dedup.len(), v.len());
-        assert_eq!(process_name_variants("xray.exe")[0], "xray.exe");
+    fn process_path_regex_is_case_insensitive() {
+        let v = process_path_regex("Overwatch.exe");
+        assert!(v.starts_with("(?i)"), "{v}");
+        assert!(v.contains("Overwatch"), "{v}");
+        assert!(v.contains(r"\.exe"), "{v}");
     }
 
     #[test]
@@ -3155,9 +3146,9 @@ mod tests {
         let rules = cfg["route"]["rules"].as_array().unwrap();
         let has = |exe: &str, network: Option<&str>, outbound: &str| {
             rules.iter().any(|r| {
-                r["process_name"]
+                r["process_path_regex"]
                     .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == exe))
+                    .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|x| x.contains(exe.trim_end_matches(".exe")))))
                     && r["outbound"] == outbound
                     && network.map_or(r.get("network").is_none(), |n| r["network"] == n)
             })
@@ -3240,7 +3231,7 @@ mod tests {
                 "{uri}"
             );
             assert!(
-                rules.iter().any(|r| r["process_name"][0] == "Overwatch.exe"
+                rules.iter().any(|r| r["process_path_regex"][0].as_str().is_some_and(|v| v.contains("Overwatch"))
                     && r.get("network").is_none()
                     && r["outbound"] == "user-out"),
                 "{uri}"
@@ -3407,10 +3398,10 @@ mod tests {
             && o["server_port"] == 2286));
         // Per-app assigned node wins over the active node.
         assert!(rules.iter().any(
-            |r| r["process_name"][0] == "Overwatch.exe" && r["outbound"] == node_tag("node-fi")
+            |r| r["process_path_regex"][0].as_str().is_some_and(|v| v.contains("Overwatch")) && r["outbound"] == node_tag("node-fi")
         ));
         // Assigned-but-not-running node blocks instead of leaking.
-        assert!(rules.iter().any(|r| r["process_name"][0] == "Discord.exe"
+        assert!(rules.iter().any(|r| r["process_path_regex"][0].as_str().is_some_and(|v| v.contains("Discord"))
             && r["network"] == "udp"
             && r["action"] == "reject"));
         // Split final stays direct.
@@ -3501,9 +3492,9 @@ mod tests {
             rules
                 .iter()
                 .filter(|r| {
-                    r["process_name"]
+                    r["process_path_regex"]
                         .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == exe))
+                        .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|x| x.contains(exe.trim_end_matches(".exe")))))
                         && !r["port"]
                             .as_array()
                             .is_some_and(|a| a.iter().any(|v| v == 853))
@@ -3668,7 +3659,7 @@ mod tests {
                     r["domain_suffix"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|v| v == domain))
-                        && r.get("process_name").is_none()
+                        && r.get("process_path_regex").is_none()
                 })
                 .cloned()
         };
@@ -3786,9 +3777,9 @@ mod tests {
             let app: Vec<_> = rules
                 .iter()
                 .filter(|r| {
-                    r["process_name"]
+                    r["process_path_regex"]
                         .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == exe))
+                        .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|x| x.contains(exe.trim_end_matches(".exe")))))
                         && !r["port"]
                             .as_array()
                             .is_some_and(|a| a.iter().any(|v| v == 853))
@@ -3806,7 +3797,7 @@ mod tests {
                     r["domain_suffix"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|v| v == domain))
-                        && r.get("process_name").is_none()
+                        && r.get("process_path_regex").is_none()
                         && r["outbound"] == "user-out"
                 }),
                 "{domain} route"
@@ -3923,9 +3914,9 @@ mod tests {
             rules
                 .iter()
                 .find(|r| {
-                    r["process_name"]
+                    r["process_path_regex"]
                         .as_array()
-                        .is_some_and(|a| a.iter().any(|v| v == exe))
+                        .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|x| x.contains(exe.trim_end_matches(".exe")))))
                 })
                 .unwrap()
                 .clone()
@@ -3935,7 +3926,7 @@ mod tests {
         assert_eq!(first_process("Game.exe")["outbound"], node_tag("node-b"));
         let domain_rules: Vec<&Value> = rules
             .iter()
-            .filter(|r| r.get("domain_suffix").is_some() && r.get("process_name").is_none())
+            .filter(|r| r.get("domain_suffix").is_some() && r.get("process_path_regex").is_none())
             .collect();
         let first_domain = |domain: &str| {
             domain_rules
@@ -4249,9 +4240,9 @@ mod tests {
         let rules = cfg["route"]["rules"].as_array().unwrap();
         let pos = |pred: &dyn Fn(&Value) -> bool| rules.iter().position(|r| pred(r)).unwrap();
         let has_exe = |r: &Value, exe: &str| {
-            r["process_name"]
+            r["process_path_regex"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == exe))
+                .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|x| x.contains(exe.trim_end_matches(".exe")))))
         };
 
         // Sniff enables domain/protocol detection for the TUN.
@@ -4361,7 +4352,7 @@ mod tests {
         assert!(doh_for("Direct.exe").is_empty());
         assert!(doh_for("Blocked.exe").is_empty());
         assert!(rules.iter().all(|r| {
-            !(r.get("process_name").is_none()
+            !(r.get("process_path_regex").is_none()
                 && r["domain_suffix"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v == "dns.google")))
@@ -4411,7 +4402,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|r| {
-                    r.get("process_name").is_none()
+                    r.get("process_path_regex").is_none()
                         && r["domain_suffix"]
                             .as_array()
                             .is_some_and(|a| a.iter().any(|v| v == "cloudflare-dns.com"))
@@ -4430,12 +4421,12 @@ mod tests {
         let rules = cfg["route"]["rules"].as_array().unwrap();
         let direct_idx = rules
             .iter()
-            .position(|r| r["process_name"][0] == "Direct.exe" && r["outbound"] == "direct")
+            .position(|r| r["process_path_regex"][0].as_str().is_some_and(|v| v.contains("Direct")) && r["outbound"] == "direct")
             .unwrap();
         let global_idx = rules
             .iter()
             .position(|r| {
-                r.get("process_name").is_none()
+                r.get("process_path_regex").is_none()
                     && r["domain_suffix"]
                         .as_array()
                         .is_some_and(|a| a.iter().any(|v| v == "cloudflare-dns.com"))
@@ -4547,9 +4538,9 @@ mod tests {
         );
         let rules = multi.value["route"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| {
-            r["process_name"]
+            r["process_path_regex"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "DownGame.exe"))
+                .is_some_and(|a| a.iter().any(|v| v.as_str().is_some_and(|x| x.contains("DownGame"))))
                 && r["domain_suffix"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v == "dns.google"))
@@ -4756,7 +4747,7 @@ mod tests {
         let self_pos = rules
             .iter()
             .position(|r| {
-                r["process_name"]
+                r["process_path_regex"]
                     .as_array()
                     .is_some_and(|names| names.iter().any(|n| n == "sing-box-extended.exe"))
             })

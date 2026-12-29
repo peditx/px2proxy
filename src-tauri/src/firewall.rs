@@ -465,11 +465,17 @@ pub async fn apply(data_dir: &Path, programs: &[String]) -> ApplyOutcome {
                 None => false,
             };
             if exists {
-                set_blocking(data_dir, true).await;
+                if set_blocking(data_dir, true).await {
+                    return ApplyOutcome {
+                        armed: true,
+                        programs: programs.len(),
+                        note: None,
+                    };
+                }
                 return ApplyOutcome {
-                    armed: true,
-                    programs: programs.len(),
-                    note: None,
+                    armed: false,
+                    programs: 0,
+                    note: Some("could not enable kill-switch blocking rules".into()),
                 };
             }
             logs::record(

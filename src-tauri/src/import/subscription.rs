@@ -23,8 +23,22 @@ fn is_transient_status(s: reqwest::StatusCode) -> bool {
     s.is_server_error() || s.as_u16() == 408 || s.as_u16() == 429
 }
 fn error_chain(e: &anyhow::Error) -> String {
+    // Defence in depth: subscription URLs carry tokens; never let a
+    // URL reach logs/UI even if some error embeds one.
     e.chain()
-        .map(|c| c.to_string())
+        .map(|c| {
+            c.to_string()
+                .split_whitespace()
+                .map(|w| {
+                    if w.contains("://") {
+                        "<url-redacted>"
+                    } else {
+                        w
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .collect::<Vec<_>>()
         .join(": ")
 }
@@ -100,7 +114,7 @@ async fn fetch_once(
         .map_err(|e| {
             let t = e.is_timeout() || e.is_connect() || e.is_request();
             (
-                anyhow::Error::new(e).context(format!("connect to {host}")),
+                anyhow::Error::new(e.without_url()).context(format!("connect to {host}")),
                 t,
             )
         })?;
@@ -187,7 +201,7 @@ async fn fetch_once(
             Err(e) => {
                 let t = e.is_timeout() || e.is_body() || e.is_decode() || e.is_connect();
                 return Err((
-                    anyhow::Error::new(e)
+                    anyhow::Error::new(e.without_url())
                         .context(format!(
                     "read subscription body from {host} after {} bytes (encoding {encoding})",
                     buf.len())),

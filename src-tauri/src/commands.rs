@@ -417,7 +417,7 @@ async fn ensure_proxy(state: &State<'_, AppState>) -> Result<(), String> {
     *cfg_guard = None;
     let mk = |port: u16| proxy::ProxyConfig {
         host: host.clone(), port, username: None, password: None,
-        udp_enabled: udp, udp_idle_secs: 120,
+        udp_enabled: udp,
     };
     // Fast path + short retry for restart races.
     let mut last_err: Option<anyhow::Error> = None;
@@ -3066,7 +3066,10 @@ async fn gate_fail(
         .kill_switch_active
         .load(std::sync::atomic::Ordering::SeqCst)
     {
-        firewall::set_blocking(&state.data_dir, true).await;
+        if !firewall::set_blocking(&state.data_dir, true).await {
+            *state.kill_switch_error.write().await =
+                Some("could not re-enable kill-switch blocking".into());
+        }
     }
     teardown_session(state, "connection failed").await;
     let prev = state.status.read().await.clone();
@@ -3147,7 +3150,10 @@ async fn handle_drop(
         .kill_switch_active
         .load(std::sync::atomic::Ordering::SeqCst)
     {
-        firewall::set_blocking(&state.data_dir, true).await;
+        if !firewall::set_blocking(&state.data_dir, true).await {
+            *state.kill_switch_error.write().await =
+                Some("could not re-enable kill-switch blocking".into());
+        }
     }
     teardown_session(state, "connection lost").await;
 
@@ -3318,7 +3324,10 @@ async fn handle_drop(
         .kill_switch_active
         .load(std::sync::atomic::Ordering::SeqCst)
     {
-        firewall::set_blocking(&state.data_dir, true).await;
+        if !firewall::set_blocking(&state.data_dir, true).await {
+            *state.kill_switch_error.write().await =
+                Some("could not re-enable kill-switch blocking".into());
+        }
     }
     let msg = format!(
         "auto-reconnect failed after {attempts_done} attempt(s): {last_reason}"

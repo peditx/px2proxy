@@ -233,9 +233,6 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
             tls["alpn"] = json!(alpn);
         }
         if f.allow_insecure == Some(true) {
-            if let Some(sni) = f.sni.as_deref().filter(|s| !s.is_empty()) {
-                tls["verifyPeerCertByName"] = json!(sni);
-            }
         }
         ss["tlsSettings"] = tls;
     }

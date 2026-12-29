@@ -179,6 +179,16 @@ pub async fn sync_subscription(
         // Never apply an empty/invalid response over a good one.
         anyhow::bail!("subscription returned no valid configs — keeping existing nodes");
     }
+    // Partial-sync guard: a truncated/filtered response (e.g. 3 of 50
+    // nodes) must not delete the rest. Require at least half when the
+    // existing set is large enough for the ratio to be meaningful.
+    if existing.len() >= 10 && merged.len() * 2 < existing.len() {
+        anyhow::bail!(
+            "subscription sync looks partial ({} of {} existing nodes) — keeping existing nodes",
+            merged.len(),
+            existing.len()
+        );
+    }
 
     Ok(SyncOutcome {
         nodes: merged,

@@ -114,6 +114,16 @@
 
 !macro NSIS_HOOK_PREINSTALL
   SetRebootFlag false
+  ; Warn before closing a running px2proxy (silent force-kill surprised
+  ; users and dropped live tunnels without notice). /SD IDOK keeps
+  ; silent installs non-interactive.
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /C tasklist /FI "IMAGENAME eq px2proxy.exe" /NH | findstr /I /C:"px2proxy.exe"'
+  Pop $1
+  Pop $2
+  IntCmp $1 0 0 px2_not_running_install px2_not_running_install
+  MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "px2proxy is currently running and will be closed to install the update. Your tunnel will disconnect. Continue?" /SD IDOK IDOK px2_not_running_install
+  Abort
+  px2_not_running_install:
   !insertmacro PX2_RELEASE_LOCKS install
 !macroend
 

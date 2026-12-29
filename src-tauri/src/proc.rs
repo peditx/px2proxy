@@ -27,6 +27,8 @@ pub fn std_command<S: AsRef<OsStr>>(program: S) -> std::process::Command {
 pub fn tokio_command<S: AsRef<OsStr>>(program: S) -> tokio::process::Command {
     #[allow(unused_mut)]
     let mut cmd = tokio::process::Command::new(program);
+    // Timeout-dropped output() futures must not leave zombie children.
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         // tokio::process::Command::creation_flags is inherent on Windows.

@@ -13,7 +13,7 @@
 // v3: purge the previous shell/manifest from installed PWAs (the
 // manifest is served cache-first below, so without a version bump an
 // installed app keeps the old theme/background and viewport behaviour).
-const CACHE = 'px2proxy-remote-v3';
+const CACHE = 'px2proxy-remote-v4';
 const SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -48,7 +48,8 @@ self.addEventListener('fetch', (event) => {
       (cached) =>
         cached ||
         fetch(event.request).then((response) => {
-          if (response.ok) {
+          const ct = response.headers.get('content-type') || '';
+          if (response.ok && !ct.includes('text/html')) {
             const copy = response.clone();
             caches.open(CACHE).then((cache) => cache.put(event.request, copy));
           }

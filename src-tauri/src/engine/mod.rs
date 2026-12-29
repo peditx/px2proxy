@@ -1732,6 +1732,24 @@ fn spawn_drain<R>(
             if line.is_empty() {
                 return;
             }
+            // Throttle identical repeated core lines (inject spam).
+            {
+                use std::sync::Mutex as StdMutex;
+                static LAST: StdMutex<Option<(String, std::time::Instant, u32)>> =
+                    StdMutex::new(None);
+                if let Ok(mut g) = LAST.lock() {
+                    match g.as_mut() {
+                        Some((prev, at, n)) if *prev == line => {
+                            *n += 1;
+                            if at.elapsed() < std::time::Duration::from_secs(5) {
+                                return;
+                            }
+                            *at = std::time::Instant::now();
+                        }
+                        _ => *g = Some((line.clone(), std::time::Instant::now(), 1)),
+                    }
+                }
+            }
             let lower = line.to_ascii_lowercase();
             if lower.contains("error") || lower.contains("fatal") || lower.contains("failed") {
                 log::error!("core: {line}");
@@ -1952,7 +1970,7 @@ pub fn kill_orphan_cores(data_dir: &Path) {
     };
 
     let cores = cores_dir(data_dir);
-    let cores_prefix: String = cores.to_string_lossy().to_lowercase();
+    let cores_prefix: String = format!("{}\\", cores.to_string_lossy().trim_end_matches('\\').to_lowercase());
     let own_pid = std::process::id();
 
     // SAFETY: standard ToolHelp iteration; handles closed on every path.

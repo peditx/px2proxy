@@ -907,15 +907,35 @@ struct ParsedUdp<'a> {
     data: &'a [u8],
 }
 
-/// Tiny blocking resolver for UDP domain targets (rare; DNS itself is 0x01).
+/// Resolver for UDP domain targets (rare; DNS itself is 0x01), cached
+/// for 60s so per-datagram lookups do not hit getaddrinfo every time.
 fn resolve_cached(domain: &str) -> Result<IpAddr> {
+    use std::collections::HashMap;
     use std::net::ToSocketAddrs;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (IpAddr, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some((ip, at)) = map.get(domain) {
+            if at.elapsed() < Duration::from_secs(60) {
+                return Ok(*ip);
+            }
+        }
+    }
     let addrs: Vec<SocketAddr> = (domain, 0).to_socket_addrs()?.collect();
-    addrs
+    let ip = addrs
         .into_iter()
         .next()
         .map(|a| a.ip())
-        .context("cannot resolve udp domain")
+        .context("cannot resolve udp domain")?;
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert(domain.to_string(), (ip, Instant::now()));
+    }
+    Ok(ip)
 }
 
 // ---------------------------------------------------------------------------

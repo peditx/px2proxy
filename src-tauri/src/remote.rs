@@ -225,6 +225,24 @@ fn build_diagnostics(st: &RemoteStatus) -> Vec<String> {
 /// `<hostname>.local` (mDNS/Bonjour/LLMNR where available) and the bare
 /// Windows hostname (NetBIOS/LLMNR on the LAN).
 pub fn candidate_hosts() -> Vec<String> {
+    // Memoized: status() polls every ~2s and ipconfig/hostname spawns
+    // are blocking; 10s staleness is fine for DHCP/interface changes.
+    static CACHE: Mutex<Option<(std::time::Instant, Vec<String>)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, hosts)) = guard.as_ref() {
+            if at.elapsed() < std::time::Duration::from_secs(10) {
+                return hosts.clone();
+            }
+        }
+    }
+    let hosts = candidate_hosts_uncached();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((std::time::Instant::now(), hosts.clone()));
+    }
+    hosts
+}
+
+fn candidate_hosts_uncached() -> Vec<String> {
     let mut hosts: Vec<String> = lan_ipv4s().iter().map(|ip| ip.to_string()).collect();
     if let Some(name) = machine_hostname() {
         hosts.push(format!("{name}.local"));
@@ -315,6 +333,7 @@ async fn sync_inner(app: tauri::AppHandle) {
         (store.settings.clone(), state.data_dir.clone())
     };
     if !settings.remote_enabled {
+        cleanup_firewall_rules(None).await;
         set_status(
             RemoteStatus {
                 port: settings.remote_port,
@@ -479,12 +498,20 @@ async fn sync_inner(app: tauri::AppHandle) {
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+                    if ACTIVE.load(Ordering::SeqCst) >= 32 {
+                        drop(stream);
+                        continue;
+                    }
+                    ACTIVE.fetch_add(1, Ordering::SeqCst);
                     *LAST_CLIENT.lock().unwrap() = peer.to_string();
                     let app = app2.clone();
                     let acceptor = acceptor.clone();
                     let ca_pem = ca_pem.clone();
                     tokio::spawn(async move {
                         handle_stream(app, stream, acceptor, ca_pem).await;
+                        ACTIVE.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
                 Err(e) => {
@@ -562,7 +589,46 @@ async fn self_test(port: u16) -> Result<(), String> {
 /// Windows: allow inbound TCP on the chosen port, Private profile,
 /// local subnet only, scoped to this exe. Best-effort — the app runs
 /// elevated, so this normally succeeds; failure is reported, not hidden.
+/// Delete px2proxy-remote-* firewall rules except `keep_port`
+/// (None = all). Prevents accumulation on port change / disable.
+async fn cleanup_firewall_rules(keep_port: Option<u16>) {
+    #[cfg(windows)]
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            let run = |args: &[String]| crate::proc::std_command("netsh").args(args).output();
+            if let Ok(out) = run(&[
+                "advfirewall".into(), "firewall".into(), "show".into(),
+                "rule".into(), "name=all".into(),
+            ]) {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut names: Vec<String> = Vec::new();
+                for line in text.lines() {
+                    if let Some((_, v)) = line.split_once(':') {
+                        let v = v.trim();
+                        if v.starts_with("px2proxy-remote-") && !names.iter().any(|n| n == v) {
+                            names.push(v.to_string());
+                        }
+                    }
+                }
+                for name in names {
+                    let p: Option<u16> = name.rsplit('-').next().and_then(|s| s.parse().ok());
+                    if p != keep_port {
+                        let _ = run(&[
+                            "advfirewall".into(), "firewall".into(), "delete".into(),
+                            "rule".into(), format!("name={name}"),
+                        ]);
+                    }
+                }
+            }
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    let _ = keep_port;
+}
+
 async fn ensure_firewall_rule(port: u16) -> Option<String> {
+    cleanup_firewall_rules(Some(port)).await;
     #[cfg(windows)]
     {
         let exe = std::env::current_exe()
@@ -1062,7 +1128,7 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Request> {
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request, u16> {
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -1070,20 +1136,20 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Request> {
             break pos + 4;
         }
         if buf.len() > 65_536 {
-            return None;
+            return Err(400);
         }
-        let n = stream.read(&mut chunk).await.ok()?;
+        let n = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
         if n == 0 {
-            return None;
+            return Err(400);
         }
         buf.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
     let mut lines = head.lines();
-    let first = lines.next()?;
+    let first = lines.next().ok_or(400u16)?;
     let mut parts = first.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let method = parts.next().ok_or(400u16)?.to_string();
+    let target = parts.next().ok_or(400u16)?.to_string();
     let mut headers = HashMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -1095,11 +1161,11 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Request> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     if content_len > 8 * 1024 * 1024 {
-        return None;
+        return Err(413);
     }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_len {
-        let n = stream.read(&mut chunk).await.ok()?;
+        let n = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
         if n == 0 {
             break;
         }
@@ -1110,7 +1176,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> Option<Request> {
         Some((p, q)) => (p.to_string(), parse_query(q)),
         None => (target, HashMap::new()),
     };
-    Some(Request {
+    Ok(Request {
         method,
         path: percent_decode(&path),
         query,
@@ -1173,6 +1239,7 @@ async fn respond_ex<S: AsyncWrite + Unpin>(
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let head = format!(
@@ -1262,8 +1329,28 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ca_pem: Option<Arc<str>>,
 ) {
-    let Some(req) = read_request(&mut stream).await else {
-        return;
+    let req = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        read_request(&mut stream),
+    )
+    .await
+    {
+        Ok(Ok(req)) => req,
+        Ok(Err(code)) => {
+            respond(
+                &mut stream,
+                code,
+                "application/json",
+                if code == 413 {
+                    b"{\"error\":\"request body too large (max 8 MB)\"}".as_slice()
+                } else {
+                    b"{\"error\":\"bad request\"}".as_slice()
+                },
+            )
+            .await;
+            return;
+        }
+        Err(_) => return,
     };
     // CA bootstrap download: intentionally reachable over plain HTTP
     // (that is the point — the phone does not trust the CA yet) and

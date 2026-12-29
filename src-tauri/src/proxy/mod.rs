@@ -62,8 +62,6 @@ pub struct ProxyConfig {
     pub password: Option<String>,
     /// Allow SOCKS5 UDP ASSOCIATE (games/QUIC/DNS). Keep on for UDP forwarding.
     pub udp_enabled: bool,
-    /// Idle seconds before a UDP association is torn down.
-    pub udp_idle_secs: u64,
 }
 
 impl Default for ProxyConfig {
@@ -74,7 +72,6 @@ impl Default for ProxyConfig {
             username: None,
             password: None,
             udp_enabled: true,
-            udp_idle_secs: 120,
         }
     }
 }
