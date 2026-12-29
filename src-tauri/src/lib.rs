@@ -66,6 +66,9 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            // Capture the handle up front: `app` is a &mut App and later
+            // setup steps (tray) borrow it, so spawned tasks clone this.
+            let app_handle = app.handle().clone();
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             std::fs::create_dir_all(data_dir.join("cores"))?;
@@ -95,11 +98,11 @@ pub fn run() {
             // Window close: honor minimize-to-tray; otherwise shut down
             // cleanly (kill the core, stop the engine) so nothing is orphaned.
             if let Some(w) = app.get_webview_window("main") {
-                install_close_handler(app.handle().clone(), w);
+                install_close_handler(app_handle.clone(), w);
             }
 
             // System tray (best-effort; non-fatal on headless/dev).
-            if let Err(e) = build_tray(app) {
+            if let Err(e) = build_tray(&*app) {
                 logs::record(
                     models::LogLevel::Warn,
                     "tray",
@@ -110,18 +113,18 @@ pub fn run() {
             logs::record(models::LogLevel::Info, "app", "px2proxy started");
             // Isolated console core: sync is a no-op while disabled
             // (the default); it only spawns its child when enabled.
-            let console_handle = app.handle().clone();
+            let console_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 console::sync(console_handle).await;
             });
             // LAN Remote web UI, if the user left it enabled.
-            let remote_handle = app.handle().clone();
+            let remote_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 remote::sync(remote_handle).await;
             });
             // Subscription auto-update scheduler: check every 5 minutes
             // (first pass shortly after startup for overdue/legacy subs).
-            let sched_handle = app.handle().clone();
+            let sched_handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 loop {
