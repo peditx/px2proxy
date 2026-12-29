@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { DEFAULT_SERVICES } from './services';
 
 test('Claude Windows app processes and domains are routed', () => {
@@ -40,4 +41,17 @@ test('Discord update/gateway domains route with the app', () => {
   for (const d of ['discord.com','updates.discord.com','gateway.discord.gg','discordapp.com']) assert.ok(discord.domains.includes(d), d);
   assert.ok(discord.executables.includes('Discord.exe'));
   assert.equal(discord.defaultRoutingMode, 'full');
+});
+
+test('frontend and backend service categories stay in sync', () => {
+  const frontend = readFileSync(new URL('../types/proxy.ts', import.meta.url), 'utf8');
+  const union = frontend.match(/export type ServiceCategory =([\s\S]*?);/)?.[1] ?? '';
+  const frontendCategories = [...union.matchAll(/'([a-z0-9]+)'/g)].map((m) => m[1]).sort();
+  const backend = readFileSync(new URL('../../src-tauri/src/models.rs', import.meta.url), 'utf8');
+  const enumBody = backend.match(/pub enum ServiceCategory \{([\s\S]*?)\n\}/)?.[1] ?? '';
+  const backendCategories = [...enumBody.matchAll(/^\s+([A-Z][A-Za-z0-9]*),/gm)]
+    .map((m) => m[1].toLowerCase())
+    .sort();
+  assert.deepEqual(backendCategories, frontendCategories);
+  assert.ok(frontendCategories.includes('cs2markets'));
 });

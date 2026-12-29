@@ -16,6 +16,7 @@ pub enum ServiceCategory {
     Daw,
     Video,
     Financial,
+    Cs2markets,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1727,6 +1728,29 @@ mod tests {
         ok.direct_dns = "1.1.1.1:5353".into();
         assert!(ok.validate().is_ok());
     }
+
+    #[test]
+    fn service_categories_match_frontend_wire_names() {
+        let expected = [
+            (ServiceCategory::Games, "games"),
+            (ServiceCategory::Discord, "discord"),
+            (ServiceCategory::Launchers, "launchers"),
+            (ServiceCategory::Ai, "ai"),
+            (ServiceCategory::Music, "music"),
+            (ServiceCategory::Social, "social"),
+            (ServiceCategory::Consoles, "consoles"),
+            (ServiceCategory::Nvidia, "nvidia"),
+            (ServiceCategory::Daw, "daw"),
+            (ServiceCategory::Video, "video"),
+            (ServiceCategory::Financial, "financial"),
+            (ServiceCategory::Cs2markets, "cs2markets"),
+        ];
+        for (category, wire) in expected {
+            assert_eq!(serde_json::to_value(category).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<ServiceCategory>(wire.into()).unwrap(), category);
+        }
+    }
+
     #[test]
     fn favorites_dedupe_toggle_and_bulk_add() {
         let mut store = Store::default();
