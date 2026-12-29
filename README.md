@@ -105,6 +105,23 @@ Made by [PeDitX](https://peditx.ir)
 - System tray, minimize-to-tray, single instance, backup export / import, reset to defaults.
 - Windows 11-styled custom title bar, NSIS installer (per-user, no admin required for install).
 
+## Known limitations
+
+- **The kill switch is fail-open if px2proxy itself crashes while
+  connected.** While the tunnel is verified, the kill switch's firewall
+  block rules are disabled (left enabled, they would block proxied apps
+  even through the tunnel) and traffic capture is held by the running
+  px2proxy process. If px2proxy crashes or is force-killed in that state,
+  nothing remains to re-enable the blocking rules or keep capturing
+  traffic, so proxied apps can fall back to a direct connection and send
+  traffic outside the tunnel until px2proxy is restarted and reconnected.
+  Crash-recovery cleanup on the next launch removes leftover rules, but
+  it cannot block traffic retroactively during that gap. The kill switch
+  protects against tunnel drops and failures while px2proxy itself stays
+  running; it is not crash-proof. (A crash while the tunnel is *not*
+  verified leaves the blocking rules enabled until that next-launch
+  cleanup, so that case stays blocked.)
+
 ## Roadmap
 
 - WinDivert-based per-app split-tunnel enforcement (rules UI is ready; driver enforcement is landing next).

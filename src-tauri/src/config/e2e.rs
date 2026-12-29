@@ -50,7 +50,9 @@ async fn port_echo() -> SocketAddr {
 }
 
 /// app -> our mixed proxy -> client core -> node (server core) -> echo.
-/// `tun` uses the Wintun config with the adapter itself removed.
+/// `tun` keeps the real TUN inbound in the config handed to the core
+/// (adapter created and validated by sing-box itself); only host route
+/// capture is disabled, see below.
 #[tokio::test]
 async fn real_core_carries_tcp_and_udp_through_the_node() {
     let Ok(bin) = std::env::var("SINGBOX_BIN") else { return };
@@ -98,10 +100,26 @@ async fn real_core_carries_tcp_and_udp_through_the_node() {
                 node.manual_fields.as_mut().unwrap().allow_insecure = Some(true);
             }
             let mut cfg = singbox::config(&node, &ProxySettings::default(), core_port, tun, &Store::default(), &[]).unwrap();
-            cfg["inbounds"].as_array_mut().unwrap().retain(|i| i["type"] != "tun");
+            // Do NOT strip the TUN inbound: the tun=true cases must prove
+            // the real core accepts and starts the generated Wintun
+            // config (address/mtu/stack/interface_name), not a mutilated
+            // one. Only auto_route/strict_route are turned off so the
+            // test host's routes and firewall are not hijacked — the
+            // traffic under test enters via the mixed inbound either
+            // way, and the booleans themselves are unit-asserted.
+            let inbounds = cfg["inbounds"].as_array_mut().unwrap();
+            assert_eq!(
+                inbounds.iter().any(|i| i["type"] == "tun"),
+                tun,
+                "{case}: TUN inbound presence"
+            );
+            for inbound in inbounds.iter_mut().filter(|i| i["type"] == "tun") {
+                inbound["auto_route"] = json!(false);
+                inbound["strict_route"] = json!(false);
+            }
             // The node is on loopback here; binding to the real NIC cannot reach it.
             cfg["route"]["auto_detect_interface"] = json!(false);
-            let _client = run(&bin, "client", &cfg, core_port).await;
+            let mut client = run(&bin, "client", &cfg, core_port).await;
 
             let up = crate::proxy::Upstream::Core { host: "127.0.0.1".into(), port: core_port };
             let pcfg = crate::proxy::ProxyConfig { port: 0, ..Default::default() };
@@ -139,6 +157,10 @@ async fn real_core_carries_tcp_and_udp_through_the_node() {
             })
             .await;
             assert!(!matches!(leaked, Ok(Some(_))), "{case}: traffic bypassed the node");
+            // Kill AND wait (tokio kill() waits for exit) so the TUN
+            // adapter is released before the next case recreates it
+            // under the same interface_name.
+            client.kill().await.unwrap();
         }
     }
 }

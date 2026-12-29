@@ -1,7 +1,9 @@
 mod commands;
 mod config;
 mod diagnostics;
-#[cfg(windows)]
+// Not windows-gated: doh.rs is platform-independent and the ungated
+// prewarm_region_domains in commands.rs calls it on every OS (gating
+// this broke the Linux build).
 mod doh;
 mod engine;
 mod health;
