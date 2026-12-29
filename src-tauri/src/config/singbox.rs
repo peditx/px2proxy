@@ -2644,7 +2644,13 @@ fn tls_block(f: &ManualProtocolFields, server: &str) -> Value {
     // keeps the SNI-obscuring benefit without the delay. Reality
     // handshakes are uTLS-shaped already; fragmenting them is not part
     // of the Reality protocol and can break strict servers.
-    let mut tls = if f.tls == Some(TlsKind::Reality) {
+    // WS nodes are almost always CDN-fronted (Cloudflare): record
+    // fragmentation there makes the edge hang the TLS/WS handshake
+    // (Berlin-CF: established TCP, then wsarecv timeout, while Xray
+    // without fragmentation works). Keep it for direct TCP TLS only.
+    let mut tls = if f.tls == Some(TlsKind::Reality)
+        || f.transport == Some(crate::models::TransportKind::Ws)
+    {
         json!({"enabled": true})
     } else {
         json!({"enabled": true, "record_fragment": true})
@@ -4597,6 +4603,8 @@ mod tests {
         let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.com&sni=example.com&alpn=h2,http/1.1#X");
         let ob = &cfg["outbounds"][0];
         assert_eq!(ob["tls"]["alpn"], json!(["http/1.1"]));
+        // CDN-fronted WS must not record-fragment (edge hangs handshake).
+        assert!(ob["tls"].get("record_fragment").is_none());
         assert_eq!(ob["transport"]["path"], "/ws");
         assert_eq!(ob["transport"]["max_early_data"], 2048);
         assert_eq!(
