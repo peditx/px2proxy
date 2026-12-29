@@ -1218,6 +1218,8 @@ fn expand_geosite(pattern: &str) -> Option<&'static [&'static str]> {
             "discord.media",
             "discordapp.com",
             "discordapp.net",
+            "updates.discord.com",
+            "gateway.discord.gg",
         ],
         "openai" => &["openai.com", "chatgpt.com"],
         // Exact Blizzard/Battle.net + CDN hosts, mirroring

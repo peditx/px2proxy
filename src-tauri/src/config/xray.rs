@@ -237,7 +237,6 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         if !alpn.is_empty() {
             tls["alpn"] = json!(alpn);
         }
-        if f.allow_insecure == Some(true) {}
         ss["tlsSettings"] = tls;
     }
     if security == "reality" {

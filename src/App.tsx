@@ -35,6 +35,7 @@ import type {
   ViewTab,
 } from './types/proxy';
 import { DEFAULT_SERVICES } from './data/services';
+import { dedupeServices, serviceIdentity } from './data/favorites';
 import { TRANSLATIONS } from './data/i18n';
 import { applyProbeResult, formatPing, normalizePing } from './data/ping';
 import { api, downloadText, isRemote, type ConnStatusPayload, type FullState, type WdStats } from './api';
@@ -46,6 +47,7 @@ import { LogsView } from './components/LogsView';
 import { DiagnosticsView } from './components/DiagnosticsView';
 import { SettingsView } from './components/SettingsView';
 import { RemoteView } from './components/RemoteView';
+import { ConsoleView } from './components/ConsoleView';
 import { HelpView } from './components/HelpView';
 import { ImportProfileModal } from './components/ImportProfileModal';
 import { ScannerView } from './components/ScannerView';
@@ -87,6 +89,10 @@ const DEFAULT_SETTINGS: ProxySettings = {
   remoteHttps: false,
   remoteHost: '',
   remoteToken: '',
+  consoleEnabled: false,
+  consolePort: 9292,
+  consoleDnsPort: 53,
+  consoleNodeId: '',
 };
 
 const IDLE_STATUS: ConnStatusPayload = {
@@ -134,6 +140,7 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [globalImportOpen, setGlobalImportOpen] = useState(false);
   const [favorites, setFavorites] = useState<string[]>([]);
+  const [nodeFavorites, setNodeFavorites] = useState<string[]>([]);
   const [iconCache, setIconCache] = useState<Record<string, string>>({});
   const [iconLoading, setIconLoading] = useState(false);
   const iconsInitialized = useRef(false);
@@ -219,6 +226,7 @@ export default function App() {
       const dedupedFavorites = [...new Set((fs.store.favorites ?? []).filter(Boolean))];
       favoritesRef.current = dedupedFavorites;
       setFavorites(dedupedFavorites);
+      setNodeFavorites([...new Set((fs.store.nodeFavorites ?? []).filter(Boolean))]);
     }
     setNodes(fs.store.nodes);
     setSubscriptions(fs.store.subscriptions);
@@ -273,10 +281,15 @@ export default function App() {
     };
   }, [reload]);
 
-  const allServices = useMemo(
-    () => [...customServices, ...DEFAULT_SERVICES],
-    [customServices],
-  );
+  const allServices = useMemo(() => {
+    // Built-ins first; a scanned custom duplicate (e.g. Discord.exe from a
+    // PC scan) must never shadow the built-in service/rule for that exe.
+    const builtinIds = new Set(DEFAULT_SERVICES.map((s) => s.id));
+    const builtinExe = new Set(DEFAULT_SERVICES.flatMap((s) => s.executables.map((e) => e.toLowerCase())));
+    const custom = customServices.filter((s) => !builtinIds.has(s.id)
+      && !s.executables.some((e) => builtinExe.has(e.toLowerCase())));
+    return [...DEFAULT_SERVICES, ...custom];
+  }, [customServices]);
 
   const activeNode = useMemo(
     () => nodes.find((n) => n.id === activeNodeId) ?? nodes[0] ?? PLACEHOLDER_NODE,
@@ -668,6 +681,11 @@ export default function App() {
     [applyFull, enqueueMutation, reload, showActionError],
   );
 
+  const handleToggleNodeFavorite = useCallback(async (id:string)=>{
+    setNodeFavorites(prev=>prev.includes(id)?prev.filter(x=>x!==id):[...prev,id]);
+    try{await enqueueMutation(async()=>applyFull(await api.toggleNodeFavorite(id)));}catch(e){showActionError(e);void reload();}
+  },[applyFull,enqueueMutation,reload,showActionError]);
+
   // Download/refresh app+game logos into the on-disk cache. `force` re-pulls
   // from the reference sources; otherwise cached copies are reused.
   const refreshIcons = useCallback(
@@ -822,10 +840,14 @@ export default function App() {
     async (existingIds: string[], newApps: ServiceApp[]) => {
       try {
         await enqueueMutation(async () => {
-          for (const app of newApps) {
-            applyFull(await api.addCustomApp(app));
+          const known = new Map(allServices.map(s=>[serviceIdentity(s),s.id]));
+          const resolvedIds=[...existingIds];
+          for (const app of dedupeServices(newApps)) {
+            const existing=known.get(serviceIdentity(app));
+            if(existing){resolvedIds.push(existing);continue;}
+            applyFull(await api.addCustomApp(app)); resolvedIds.push(app.id); known.set(serviceIdentity(app),app.id);
           }
-          const ids = [...new Set([...existingIds, ...newApps.map((a) => a.id)].filter(Boolean))];
+          const ids = [...new Set(resolvedIds.filter(Boolean))];
           // Scan only ORGANIZES: detected apps are added to the catalog and
           // starred into Favorites for categorization. Routing is
           // deliberately NOT applied here. Add-only + idempotent on the
@@ -841,7 +863,7 @@ export default function App() {
         void reload();
       }
     },
-    [applyFull, enqueueMutation, reload, showWindowHint],
+    [allServices, applyFull, enqueueMutation, reload, showWindowHint],
   );
 
   const handleProbeNodes = useCallback(async () => {
@@ -995,6 +1017,7 @@ export default function App() {
     { id: 'diagnostics', icon: Activity },
     { id: 'settings', icon: Settings },
     { id: 'remote', icon: Wifi },
+    { id: 'consoles', icon: Gamepad2 },
     { id: 'help', icon: HelpCircle },
   ];
 
@@ -1304,6 +1327,8 @@ export default function App() {
                 onDeleteNode={handleDeleteNode}
                 onSyncSubscription={handleSyncSubscription}
                 onDeleteSubscription={handleDeleteSubscription}
+                nodeFavorites={nodeFavorites}
+                onToggleNodeFavorite={handleToggleNodeFavorite}
                 onProbeAll={handleProbeNodes}
                 isProbing={isProbing}
               />
@@ -1351,6 +1376,15 @@ export default function App() {
 
             {activeTab === 'remote' && (
               <RemoteView settings={settings} onUpdateSettings={handleUpdateSettings} />
+            )}
+
+            {activeTab === 'consoles' && (
+              <ConsoleView
+                settings={settings}
+                nodes={nodes}
+                activeNodeId={activeNode.id}
+                onUpdateSettings={handleUpdateSettings}
+              />
             )}
 
             {activeTab === 'help' && (

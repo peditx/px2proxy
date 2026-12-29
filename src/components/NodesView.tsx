@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Activity, Check, Cloud, Copy, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react';
+import { Activity, Check, Cloud, Copy, Pencil, Plus, RefreshCw, Rss, Star, Trash2 } from 'lucide-react';
 import { effectiveCore, type AetherOptions, type CoreEngine, type ProxyNode, type SubscriptionSource } from '../types/proxy';
 import type { TranslationDict } from '../data/i18n';
 import { ImportProfileModal } from './ImportProfileModal';
@@ -22,6 +22,8 @@ interface NodesViewProps {
   onDeleteNode: (id: string) => void;
   onSyncSubscription: (id: string) => void;
   onDeleteSubscription: (id: string) => void;
+  nodeFavorites: string[];
+  onToggleNodeFavorite: (id:string)=>void;
   onProbeAll: () => void;
   isProbing: boolean;
 }
@@ -675,6 +677,8 @@ export const NodesView: React.FC<NodesViewProps> = ({
   onDeleteNode,
   onSyncSubscription,
   onDeleteSubscription,
+  nodeFavorites,
+  onToggleNodeFavorite,
   onProbeAll,
   isProbing,
 }) => {
@@ -684,6 +688,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   const [editingNode, setEditingNode] = useState<ProxyNode | null>(null);
   const [copiedSocksNodeId, setCopiedSocksNodeId] = useState<string | null>(null);
   const [groupPing, setGroupPing] = useState(true);
+  const [onlyFavorites,setOnlyFavorites]=useState(false);
 
   const handleCopySocks = async (nodeId: string, port: number) => {
     try {
@@ -698,13 +703,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
     );
   };
 
-  const visibleNodes = useMemo(
-    () =>
-      regionFilter === 'All'
-        ? nodes
-        : nodes.filter((node) => node.region === regionFilter),
-    [nodes, regionFilter],
-  );
+  const visibleNodes = useMemo(()=>nodes.filter(n=>(regionFilter==='All'||n.region===regionFilter)&&(!onlyFavorites||nodeFavorites.includes(n.id))).slice().sort((a,b)=>Number(nodeFavorites.includes(b.id))-Number(nodeFavorites.includes(a.id))),[nodes,regionFilter,onlyFavorites,nodeFavorites]);
 
   // Group by ping band (best first). The order is frozen while a probe
   // run is in flight or a node is being edited, so rows never jump
@@ -755,8 +754,8 @@ export const NodesView: React.FC<NodesViewProps> = ({
               return (
                 <tr key={node.id} className={selected ? 'bg-[#121A14]' : 'hover:bg-[#141B26]'}>
                   <td className="px-4 py-3">
-                    <div className="font-display text-sm font-semibold text-[#F1F5F9]">
-                      {node.name}
+                    <div className="flex items-center gap-1.5 font-display text-sm font-semibold text-[#F1F5F9]">
+                      <button onClick={()=>onToggleNodeFavorite(node.id)} aria-label="Toggle favorite config" title="Favorite" className="text-white/70 hover:text-[#FACC15]"><Star className={`h-4 w-4 ${nodeFavorites.includes(node.id)?'fill-[#FACC15] text-[#FACC15]':''}`}/></button>{node.name}
                     </div>
                     <div className="mt-0.5 font-mono text-[10px] text-[#6C7787]">
                       {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
@@ -882,6 +881,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
           >
             <span>{t.profiles.groupByPing}</span>
           </button>
+          <button onClick={()=>setOnlyFavorites(v=>!v)} aria-pressed={onlyFavorites} className={`inline-flex h-8.5 items-center gap-1.5 rounded-md border px-3 text-xs ${onlyFavorites?'border-[#FACC15]/60 text-[#FACC15]':'border-[#242E3F] text-[#F1F5F9]'}`}><Star className="h-3.5 w-3.5"/>Favorites</button>
           <button
             onClick={() => setShowAetherModal(true)}
             title="Add a Cloudflare WARP node (Aether) — no server needed"

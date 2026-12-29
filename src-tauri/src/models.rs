@@ -587,6 +587,18 @@ fn default_remote_https() -> bool {
     false
 }
 
+fn default_console_enabled() -> bool {
+    false
+}
+
+fn default_console_port() -> u16 {
+    9292
+}
+
+fn default_console_dns_port() -> u16 {
+    53
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySettings {
@@ -647,6 +659,20 @@ pub struct ProxySettings {
     pub remote_host: String,
     #[serde(default)]
     pub remote_token: String,
+    /// Isolated console core (separate child process). Off by default;
+    /// enabling it never changes the main engine or routes.
+    #[serde(default = "default_console_enabled")]
+    pub console_enabled: bool,
+    #[serde(default = "default_console_port")]
+    pub console_port: u16,
+    /// DNS listener port. Consoles cannot enter a DNS port, so 53 is the
+    /// useful default; it may require admin rights / a free port 53.
+    #[serde(default = "default_console_dns_port")]
+    pub console_dns_port: u16,
+    /// Selected config whose local SOCKS the console core dials.
+    /// Empty = follow the active config.
+    #[serde(default)]
+    pub console_node_id: String,
 }
 
 impl ProxySettings {
@@ -766,6 +792,33 @@ impl ProxySettings {
                 "remoteToken must be at most 256 characters without control characters".into(),
             );
         }
+        if self.console_port < 1024 {
+            return Err(format!(
+                "consolePort must be between 1024 and 65535 (got {})",
+                self.console_port
+            ));
+        }
+        if self.console_dns_port != 53 && self.console_dns_port < 1024 {
+            return Err(format!(
+                "consoleDnsPort must be 53 or between 1024 and 65535 (got {})",
+                self.console_dns_port
+            ));
+        }
+        if self.console_enabled
+            && (self.console_port == self.local_port
+                || (self.remote_enabled && self.console_port == self.remote_port)
+                || self.console_dns_port == self.console_port)
+        {
+            return Err(
+                "consolePort/consoleDnsPort must differ from localPort, remotePort and each other"
+                    .into(),
+            );
+        }
+        if self.console_node_id.len() > 256
+            || self.console_node_id.chars().any(|c| c.is_control())
+        {
+            return Err("consoleNodeId is invalid".into());
+        }
         if self.health_check_interval_sec == 0 || self.health_check_interval_sec > 3600 {
             return Err(format!(
                 "healthCheckIntervalSec must be between 1 and 3600 (got {})",
@@ -814,6 +867,10 @@ impl Default for ProxySettings {
             remote_https: default_remote_https(),
             remote_host: String::new(),
             remote_token: String::new(),
+            console_enabled: default_console_enabled(),
+            console_port: default_console_port(),
+            console_dns_port: default_console_dns_port(),
+            console_node_id: String::new(),
         }
     }
 }
@@ -833,6 +890,8 @@ pub struct Store {
     /// old store.json files loadable.
     #[serde(default)]
     pub favorites: Vec<String>,
+    #[serde(default)]
+    pub node_favorites: Vec<String>,
     /// Stable local SOCKS5 port per node id (see `ensure_node_socks_ports`).
     /// Persisted so a node's endpoint survives restarts and subscription
     /// syncs; pruned when its node is deleted.
@@ -858,6 +917,7 @@ impl Default for Store {
             settings: ProxySettings::default(),
             active_node_id: String::new(),
             favorites: Vec::new(),
+            node_favorites: Vec::new(),
             node_socks_ports: HashMap::new(),
             // A fresh/reset store already has the new Remote defaults;
             // only a persisted old store.json (field absent) migrates.
@@ -884,6 +944,9 @@ impl Store {
         let ids: Vec<String> = self.nodes.iter().map(|n| n.id.clone()).collect();
         let before = self.node_socks_ports.clone();
         self.node_socks_ports.retain(|id, _| ids.contains(id));
+        let fav_before=self.node_favorites.len();
+        self.node_favorites.retain(|id|ids.contains(id));
+        changed |= self.node_favorites.len()!=fav_before;
 
         // First pass: keep assignments that are still collision-free, in
         // node order so the outcome is deterministic.
@@ -964,6 +1027,42 @@ impl Store {
         }
     }
 
+    pub fn toggle_node_favorite(&mut self,id:&str){
+        let mut seen=std::collections::HashSet::new();
+        self.node_favorites.retain(|f|!f.trim().is_empty()&&seen.insert(f.clone()));
+        if self.node_favorites.iter().any(|f|f==id){self.node_favorites.retain(|f|f!=id);}
+        else if !id.trim().is_empty(){self.node_favorites.push(id.to_string());}
+    }
+    fn service_identity(s:&ServiceApp)->String{
+        if let Some(id)=s.steam_app_id{return format!("steam:{id}");}
+        let norm=|v:&str|v.to_lowercase().trim_end_matches(".exe").chars().filter(|c|c.is_ascii_alphanumeric()).collect::<String>();
+        let mut exes:Vec<String>=s.executables.iter().map(|e|norm(e)).filter(|e|!e.is_empty()).collect();exes.sort();
+        if let Some(e)=exes.first(){format!("exe:{e}")}else{format!("name:{}",norm(&s.name))}
+    }
+    /// Collapse duplicate custom services (repeated PC scans created
+    /// random ids for same exe/Steam app), remapping favorites/rules.
+    pub fn dedupe_custom_services(&mut self)->bool{
+        let mut canonical:std::collections::HashMap<String,String>=std::collections::HashMap::new();
+        let mut remap:std::collections::HashMap<String,String>=std::collections::HashMap::new();
+        let before=self.custom_services.len();
+        self.custom_services.retain(|s|{
+            let key=Self::service_identity(s);
+            if let Some(id)=canonical.get(&key){remap.insert(s.id.clone(),id.clone());false}
+            else{canonical.insert(key,s.id.clone());true}
+        });
+        if remap.is_empty(){return false;}
+        for f in self.favorites.iter_mut(){if let Some(id)=remap.get(f){*f=id.clone();}}
+        self.dedupe_favorites();
+        for (old,new) in remap{if let Some(rule)=self.app_rules.remove(&old){self.app_rules.entry(new).or_insert(rule);}}
+        self.custom_services.len()!=before
+    }
+    pub fn add_custom_service(&mut self,app:ServiceApp)->String{
+        self.dedupe_custom_services();
+        let key=Self::service_identity(&app);
+        if let Some(existing)=self.custom_services.iter().find(|s|Self::service_identity(s)==key){return existing.id.clone();}
+        self.custom_services.retain(|a|a.id!=app.id);
+        let id=app.id.clone();self.custom_services.push(app);id
+    }
     /// Merge retired catalog ids into their replacement. Discord used to be
     /// three services (discord / discord-voice / discord-media) sharing
     /// Discord.exe, so their rules fought: update/check TCP and voice UDP
@@ -1023,6 +1122,29 @@ impl Store {
         self.custom_services
             .retain(|svc| !RETIRED.contains(&svc.id.as_str()));
         changed |= self.custom_services.len() != cs_before;
+        // A PC scan could add a custom duplicate of Discord (same exe,
+        // random id) whose rule shadowed the built-in `discord` rule, so
+        // Discord silently went direct. Fold it into `discord`, keeping
+        // the strongest action.
+        let dup_ids: Vec<String> = self.custom_services.iter()
+            .filter(|svc| svc.id != "discord" && svc.executables.iter()
+                .any(|e| e.eq_ignore_ascii_case("Discord.exe")))
+            .map(|svc| svc.id.clone()).collect();
+        for dup in dup_ids {
+            self.custom_services.retain(|svc| svc.id != dup);
+            for f in self.favorites.iter_mut() { if *f == dup { *f = "discord".into(); } }
+            if let Some(rule) = self.app_rules.remove(&dup) {
+                let rank = |r: &AppRuleState| match r.action {
+                    RoutingAction::Block => 2, RoutingAction::Proxy => 1, RoutingAction::Direct => 0 };
+                match self.app_rules.get("discord") {
+                    Some(cur) if rank(cur) >= rank(&rule) => {}
+                    _ => { self.app_rules.insert("discord".into(), rule); }
+                }
+            }
+            changed = true;
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.favorites.retain(|f| seen.insert(f.clone()));
         changed
     }
 
@@ -1588,6 +1710,9 @@ mod tests {
         assert_eq!(back.direct_dns_strategy, DirectDnsStrategy::TcpUdp);
         assert!(d.remote_enabled);
         assert!(!d.remote_https);
+        assert!(!d.console_enabled);
+        assert_eq!(d.console_port, 9292);
+        assert_eq!(d.console_dns_port, 53);
         assert!(!back.remote_https);
         assert!(back.remote_enabled);
         // Validation rejects nonsense resolvers.
@@ -1623,5 +1748,10 @@ mod tests {
         assert!(store.add_favorites(&["steam".into(), "steam".into(), "discord".into()]));
         assert_eq!(store.favorites, vec!["discord".to_string(), "steam".into()]);
         assert!(!store.add_favorites(&["steam".into()]));
+        store.toggle_node_favorite("n1");store.toggle_node_favorite("n1");assert!(store.node_favorites.is_empty());
+        let mk=|id:&str|ServiceApp{id:id.into(),name:"Game".into(),category:ServiceCategory::Games,logo_key:"game".into(),brand_color:"#fff".into(),executables:vec!["Game.exe".into()],domains:vec![],steam_app_id:None,icon_url:None,icon_slug:None,udp_recommended:None,default_routing_mode:None,region_blocked:None,is_custom:Some(true),website_only:None};
+        assert_eq!(store.add_custom_service(mk("scan-1")),"scan-1");
+        assert_eq!(store.add_custom_service(mk("scan-2")),"scan-1");
+        assert_eq!(store.custom_services.len(),1);
     }
 }

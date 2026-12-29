@@ -105,6 +105,22 @@ export function downloadText(filename: string, text: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export interface ConsoleStatus {
+  enabled: boolean;
+  running: boolean;
+  pid: number | null;
+  httpPort: number;
+  dnsPort: number;
+  dnsRunning: boolean;
+  hosts: string[];
+  selectedNodeId: string;
+  selectedNodeName: string;
+  socksPort: number | null;
+  upstreamReady: boolean;
+  error: string | null;
+  firewall: string | null;
+}
+
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
 
 export interface ConnStatusPayload {
@@ -231,6 +247,7 @@ export interface StoreShape {
   settings: ProxySettings;
   activeNodeId: string;
   favorites: string[];
+  nodeFavorites?: string[];
   /** Persisted SOCKS5 port assignment per node id. */
   nodeSocksPorts: Record<string, number>;
 }
@@ -321,6 +338,7 @@ export const api = {
       ? Promise.resolve(window.open(url, '_blank', 'noreferrer')).then(() => undefined)
       : invoke<void>('open_external_url', { url }),
   getRemoteStatus: () => invoke<RemoteStatus>('get_remote_status'),
+  getConsoleStatus: () => invoke<ConsoleStatus>('get_console_status'),
 
   saveNode: (node: ProxyNode) => invoke<FullState>('save_node', { node }),
   deleteNode: (id: string) => invoke<FullState>('delete_node', { id }),
@@ -374,6 +392,7 @@ export const api = {
 
   toggleFavorite: (id: string) => invoke<FullState>('toggle_favorite', { id }),
   addFavorites: (ids: string[]) => invoke<FullState>('add_favorites', { ids }),
+  toggleNodeFavorite: (id: string) => invoke<FullState>('toggle_node_favorite', { id }),
 
   addRule: (rule: CustomRule) => invoke<FullState>('add_rule', { rule }),
   deleteRule: (id: string) => invoke<FullState>('delete_rule', { id }),

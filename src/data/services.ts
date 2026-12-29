@@ -737,6 +737,8 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
       'discordapp.net',
       'discord.media',
       'rtc.discord.gg',
+      'updates.discord.com',
+      'gateway.discord.gg',
       'cdn.discordapp.com',
       'media.discordapp.net',
     ],

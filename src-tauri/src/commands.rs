@@ -1786,6 +1786,7 @@ pub async fn save_node(
     // Editing a running/assigned node (or adding one that becomes needed)
     // reconnects so the new config is what actually serves traffic.
     if let Err(e) = maybe_reconnect(&app, &state, &before, false, "node change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
+    crate::console::sync(app.clone()).await;
     full_state(&state).await
 }
 
@@ -1814,6 +1815,7 @@ pub async fn delete_node(
     // without it (to the replacement active), or disconnect with a clear
     // error when no node is left. Status payload carries the outcome.
     if let Err(e) = maybe_reconnect(&app, &state, &before, false, "node deletion").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
+    crate::console::sync(app.clone()).await;
     full_state(&state).await
 }
 
@@ -1834,6 +1836,7 @@ pub async fn set_active_node(
     state.save_store().await.map_err(err)?;
     // Switching the active node while connected restarts the tunnel on it.
     if let Err(e) = maybe_reconnect(&app, &state, &before, false, "active node change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
+    crate::console::sync(app.clone()).await;
     full_state(&state).await
 }
 
@@ -3746,8 +3749,7 @@ pub async fn add_custom_app(
 ) -> Result<FullState, String> {
     {
         let mut store = state.store.write().await;
-        store.custom_services.retain(|a| a.id != app.id);
-        store.custom_services.push(app);
+        store.add_custom_service(app);
     }
     state.save_store().await.map_err(err)?;
     refresh_engine_rules(&state).await;
@@ -3802,6 +3804,11 @@ pub async fn toggle_favorite(state: State<'_, AppState>, id: String) -> Result<F
     full_state(&state).await
 }
 
+#[tauri::command]
+pub async fn toggle_node_favorite(state: State<'_, AppState>, id: String) -> Result<FullState, String> {
+    { let mut store=state.store.write().await; store.toggle_node_favorite(&id); }
+    state.save_store().await.map_err(err)?; full_state(&state).await
+}
 /// Add-only favorites for bulk organize (scanner): idempotent, so a
 /// repeated/already-starred id can never toggle off or duplicate.
 #[tauri::command]
@@ -3949,6 +3956,8 @@ pub async fn update_settings(
     }
     // Remote enable/port/token changes apply immediately.
     crate::remote::sync(app.clone()).await;
+    // Console changes apply immediately too, in its isolated child only.
+    crate::console::sync(app.clone()).await;
     full_state(&state).await
 }
 
@@ -3984,6 +3993,7 @@ pub async fn import_backup(
     // disconnect with a clear error if it has no node).
     if let Err(e) = maybe_reconnect(&app, &state, &before, true, "backup import").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     crate::remote::sync(app.clone()).await;
+    crate::console::sync(app.clone()).await;
     full_state(&state).await
 }
 
@@ -4002,6 +4012,7 @@ pub async fn reset_defaults(
     // instead of leaving the old tunnel serving deleted configs.
     if let Err(e) = maybe_reconnect(&app, &state, &before, true, "reset to defaults").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     crate::remote::sync(app.clone()).await;
+    crate::console::sync(app.clone()).await;
     full_state(&state).await
 }
 
@@ -4312,14 +4323,12 @@ pub async fn cache_icons(
 
 
 fn og_image(html: &str) -> Option<String> {
-    for needle in ["og:image\" content=\"", "og:image' content='", "content=\"", ] {
-        if needle.starts_with("og:image") {
-            if let Some(pos) = html.find(needle) {
-                let rest = &html[pos + needle.len()..];
-                let end = rest.find(['"', '\''])?;
-                let u = &rest[..end];
-                if u.starts_with("http") || u.starts_with("//") || u.starts_with('/') { return Some(u.to_string()); }
-            }
+    for needle in ["og:image\" content=\"", "og:image' content='"] {
+        if let Some(pos) = html.find(needle) {
+            let rest = &html[pos + needle.len()..];
+            let end = rest.find(['"', '\''])?;
+            let u = &rest[..end];
+            if u.starts_with("http") || u.starts_with("//") || u.starts_with('/') { return Some(u.to_string()); }
         }
     }
     // content-before-property ordering
@@ -4349,6 +4358,10 @@ pub async fn fetch_artwork(
     domain: Option<String>,
     steam_app_id: Option<u64>,
 ) -> Result<Option<String>, String> {
+    // Throttle: max 4 artwork fetches in flight (startup stampede guard).
+    static ART_SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _permit = ART_SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
+        .acquire().await.map_err(err)?;
     let dir = state.data_dir.join("banners");
     std::fs::create_dir_all(&dir).map_err(err)?;
     let cache_path = dir.join(format!("{}.img", safe_icon_key(&id)));

@@ -1513,6 +1513,9 @@ async fn dispatch(
     let state = app.state::<AppState>();
     match cmd {
         "get_remote_status" => to_value(status()),
+        "get_console_status" => {
+            to_value(crate::console::get_console_status(app.clone()).await)
+        }
         "get_state" => to_value(commands::get_state(state).await?),
         "get_status" => to_value(commands::get_status(state).await?),
         "get_logs" => to_value(commands::get_logs()),
@@ -1582,6 +1585,7 @@ async fn dispatch(
         "detect_apps" => to_value(commands::detect_apps(arg(args, "catalog")?).await?),
         "toggle_favorite" => to_value(commands::toggle_favorite(state, arg(args, "id")?).await?),
         "add_favorites" => to_value(commands::add_favorites(state, arg(args, "ids")?).await?),
+        "toggle_node_favorite" => to_value(commands::toggle_node_favorite(state, arg(args, "id")?).await?),
         "add_rule" => to_value(commands::add_rule(app.clone(), state, arg(args, "rule")?).await?),
         "delete_rule" => {
             to_value(commands::delete_rule(app.clone(), state, arg(args, "id")?).await?)

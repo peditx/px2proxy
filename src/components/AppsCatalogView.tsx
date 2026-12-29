@@ -17,6 +17,39 @@ import { ServiceLogo, guessDomainFromName, resolveAutoIconCandidates } from './S
 import { useIconCache } from '../iconCache';
 import { api, fileToBase64 } from '../api';
 
+
+// Artwork throttle: at most 4 backend/wiki fetches in flight, and a 24h
+// negative cache so missing posters are not refetched every startup
+// (that was hundreds of connections + log spam on launch).
+let artInFlight = 0;
+const artWaiters: Array<() => void> = [];
+export function throttledArtwork<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      artInFlight += 1;
+      fn().then(resolve, reject).finally(() => {
+        artInFlight -= 1;
+        artWaiters.shift()?.();
+      });
+    };
+    if (artInFlight < 4) run(); else artWaiters.push(run);
+  });
+}
+const ART_MISS_KEY = 'px2-art-miss';
+export function artworkMissed(id: string): boolean {
+  try {
+    const m = JSON.parse(localStorage.getItem(ART_MISS_KEY) ?? '{}') as Record<string, number>;
+    return Date.now() - (m[id] ?? 0) < 24 * 3600 * 1000;
+  } catch { return false; }
+}
+export function markArtworkMiss(id: string): void {
+  try {
+    const m = JSON.parse(localStorage.getItem(ART_MISS_KEY) ?? '{}') as Record<string, number>;
+    m[id] = Date.now();
+    localStorage.setItem(ART_MISS_KEY, JSON.stringify(m));
+  } catch { /* best-effort */ }
+}
+
 const QUICK_CUSTOM_PRESETS: Array<{
   name: string;
   exe: string;
@@ -138,7 +171,7 @@ const AppBanner: React.FC<{ app: ServiceApp; customIcon?: string; customPoster?:
   useEffect(() => {
     if (!exhausted || wikiTried) return;
     let live = true;
-    wikiArtwork(app.wikiTitle ?? app.name).then((u) => { if (live) { setWikiUrl(u); setWikiTried(true); } });
+    throttledArtwork(() => wikiArtwork(app.wikiTitle ?? app.name)).then((u) => { if (live) { setWikiUrl(u); setWikiTried(true); } });
     return () => { live = false; };
   }, [exhausted, wikiTried, app.wikiTitle, app.name]);
   const directUrl = candidates[idx] ?? (wikiTried ? wikiUrl ?? undefined : undefined);
@@ -148,9 +181,10 @@ const AppBanner: React.FC<{ app: ServiceApp; customIcon?: string; customPoster?:
   useEffect(() => {
     if (!allDirectFailed || backendTried) return;
     setBackendTried(true);
+    if (artworkMissed(app.id)) return;
     let live = true;
-    api.fetchArtwork(app.id, candidates, app.wikiTitle ?? app.name, app.name, app.domains[0], app.steamAppId)
-      .then((u) => { if (live && u) setBackendUrl(u); })
+    throttledArtwork(() => api.fetchArtwork(app.id, candidates, app.wikiTitle ?? app.name, app.name, app.domains[0], app.steamAppId))
+      .then((u) => { if (!u) markArtworkMiss(app.id); if (live && u) setBackendUrl(u); })
       .catch(() => { /* designed poster stays */ });
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps

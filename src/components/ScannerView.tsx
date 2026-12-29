@@ -12,6 +12,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import type { AppRuleState, ServiceApp } from '../types/proxy';
 import { ServiceLogo, guessDomainFromName } from './ServiceLogo';
 import { api, isRemote } from '../api';
+import { dedupeServices, scannedServiceId, serviceIdentity } from '../data/favorites';
 
 interface ScannerViewProps {
   services: ServiceApp[];
@@ -29,6 +30,7 @@ interface DetectedItem {
   selected: boolean;
 }
 
+const dedupeDetected=(items:DetectedItem[])=>{const seen=new Set<string>();return items.filter(i=>{const k=i.matchedService?`svc:${i.matchedService.id}`:serviceIdentity({name:i.name,executables:[i.exe],steamAppId:i.steamAppId});if(seen.has(k))return false;seen.add(k);return true;});};
 const POWERSHELL_CMD =
   'Get-Process | Where-Object { $_.Path } | Select-Object -Unique Name | Sort-Object Name';
 
@@ -91,7 +93,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           selected: true,
         };
       });
-      setDetected(list);
+      setDetected(dedupeDetected(list));
       setScanSummary(`Scanned ${path} · Found ${list.length} game(s) & app(s)`);
     } catch (e) {
       setErrorText(String(e));
@@ -157,12 +159,12 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
     const existingIds: string[] = [];
     const newApps: ServiceApp[] = [];
 
-    for (const item of picked) {
+    for (const item of dedupeDetected(picked)) {
       if (item.matchedService) {
         existingIds.push(item.matchedService.id);
       } else {
         newApps.push({
-          id: `scanned-${item.steamAppId || Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          id: scannedServiceId({name:item.name,executables:[item.exe],steamAppId:item.steamAppId}),
           name: item.name,
           category: 'games',
           logoKey: item.name.toLowerCase().replace(/[^a-z0-9]/g, ''),
@@ -176,7 +178,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
       }
     }
 
-    onOrganizeDetected(existingIds, newApps);
+    onOrganizeDetected([...new Set(existingIds)], dedupeServices(newApps));
     setAddedBanner(
       `Added ${existingIds.length + newApps.length} item(s) to Favorites & catalog — set routing per app in the Apps tab.`,
     );
@@ -200,7 +202,7 @@ export const ScannerView: React.FC<ScannerViewProps> = ({
           selected: true,
         };
       });
-      setDetected(list);
+      setDetected(dedupeDetected(list));
       setScanSummary(
         `Auto-scan: ${list.filter((d) => d.source === 'process').length} running · ${list.length} total known app(s) matched`,
       );

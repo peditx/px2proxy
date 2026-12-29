@@ -38,6 +38,7 @@ export type ViewTab =
   | 'diagnostics'
   | 'settings'
   | 'remote'
+  | 'consoles'
   | 'help';
 
 export type CoreEngine = 'sing-box' | 'xray' | 'wireguard' | 'hysteria2' | 'aether' | 'pattn';
@@ -299,4 +300,10 @@ export interface ProxySettings {
   remoteHost: string;
   /** Optional; empty = no token (LAN/router is the trust boundary). */
   remoteToken: string;
+  /** Isolated console core (separate child process). Default off. */
+  consoleEnabled: boolean;
+  consolePort: number;
+  consoleDnsPort: number;
+  /** Selected config id for consoles; '' follows the active config. */
+  consoleNodeId: string;
 }

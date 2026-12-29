@@ -1,4 +1,5 @@
 mod commands;
+mod console;
 mod config;
 mod diagnostics;
 // Not windows-gated: doh.rs is platform-independent and the ungated
@@ -21,6 +22,10 @@ mod store;
 mod windivert;
 
 use state::AppState;
+
+pub fn run_console_child_if_requested() -> Option<i32> {
+    console::run_child_if_requested()
+}
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -103,6 +108,12 @@ pub fn run() {
             }
 
             logs::record(models::LogLevel::Info, "app", "px2proxy started");
+            // Isolated console core: sync is a no-op while disabled
+            // (the default); it only spawns its child when enabled.
+            let console_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                console::sync(console_handle).await;
+            });
             // LAN Remote web UI, if the user left it enabled.
             let remote_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -147,6 +158,7 @@ pub fn run() {
             commands::scan_folder,
             commands::toggle_favorite,
             commands::add_favorites,
+            commands::toggle_node_favorite,
             commands::add_rule,
             commands::delete_rule,
             commands::update_settings,
@@ -175,6 +187,7 @@ pub fn run() {
             commands::export_diagnostics,
             commands::get_diagnostics_bundle,
             remote::get_remote_status,
+            console::get_console_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -250,6 +263,7 @@ fn install_close_handler(app: tauri::AppHandle, w: tauri::WebviewWindow) {
             } else {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    console::stop();
                     if let Some(state) = handle.try_state::<AppState>() {
                         let _ = commands::disconnect(state).await;
                     }
@@ -414,6 +428,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             "quit" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
+                    console::stop();
                     if let Some(state) = handle.try_state::<AppState>() {
                         let _ = commands::disconnect(state).await;
                     }

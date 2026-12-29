@@ -75,6 +75,7 @@ impl StoreFile {
         changed |= store.migrate_legacy_service_ids();
         // Clean duplicate favorites persisted by bulk-organize races.
         changed |= store.dedupe_favorites();
+        changed |= store.dedupe_custom_services();
         // Repair duplicate node ids persisted by the old subscription sync
         // (distinct configs collapsed onto one id): first keeps the id so
         // active/app assignments keep pointing at the same node.

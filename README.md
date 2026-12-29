@@ -96,6 +96,12 @@ Made by [PeDitX](https://peditx.ir)
   installable PWA support on Android/iOS. **HTTPS is optional** and explained in
   the app: turn it on (with the local CA) for a real PWA install, or keep plain
   HTTP on your trusted home network — no password/token is required on LAN.
+- **Isolated console core (PS/Xbox)**: off by default, in its own child
+  process and ports (HTTP proxy **9292**, DNS **53**). Only when enabled does
+  it dial the selected config's local SOCKS; it never changes the main
+  engine, routes, TUN or WinDivert rules. The Consoles tab gives manual-DNS
+  and PlayStation HTTP-proxy steps. HTTP is TCP-only and DNS only resolves
+  names — neither carries gameplay/voice UDP.
 - **No console-window flashes**: the installer and every background helper run
   fully hidden; opening Remote or Settings never pops CMD windows.
 - **Mixed-proxy port conflicts heal themselves**: an orphaned px2proxy core is
