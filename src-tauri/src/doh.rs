@@ -146,7 +146,7 @@ fn parse_records(body: DohBody, rtype: u16) -> Vec<DohRecord> {
 /// AAAA addresses too — the IP set must cover both families — despite
 /// the historical name of the map value.
 pub async fn resolve_all(proxy: &str, domains: &[String]) -> HashMap<String, Vec<IpAddr>> {
-    resolve_all_detailed(proxy, domains)
+    resolve_all_detailed(proxy, domains, "https://8.8.8.8/dns-query")
         .await
         .into_iter()
         .map(|(domain, records)| {
@@ -167,7 +167,24 @@ pub async fn resolve_all(proxy: &str, domains: &[String]) -> HashMap<String, Vec
 /// IP). A hostname endpoint (dns.google) forces a lookup of the
 /// resolver through the very tunnel being warmed — slow, and it floods
 /// the log with CONNECTs. Fallback is the secondary anycast address.
-const DOH_ENDPOINTS: [&str; 2] = ["https://8.8.8.8/resolve", "https://8.8.4.4/resolve"];
+/// JSON DoH endpoints for the configured remote DNS. Google's
+/// /dns-query is wireformat-only, its JSON API lives at /resolve;
+/// Cloudflare-style endpoints answer JSON on /dns-query itself.
+/// Previously this was hardcoded to Google, silently ignoring the
+/// user's Remote DNS setting in pre-warm.
+fn doh_endpoints(remote_dns: &str) -> Vec<String> {
+    let url = remote_dns.trim().trim_end_matches(['?', '&']);
+    if url.contains("8.8.8.8") || url.contains("8.8.4.4") {
+        return vec![
+            "https://8.8.8.8/resolve".to_string(),
+            "https://8.8.4.4/resolve".to_string(),
+        ];
+    }
+    if url.starts_with("https://") || url.starts_with("http://") {
+        return vec![url.to_string()];
+    }
+    vec!["https://8.8.8.8/resolve".to_string()]
+}
 const MAX_CONCURRENT: usize = 4;
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
 
@@ -215,7 +232,10 @@ fn cache_ttl(records: &[DohRecord]) -> Duration {
 pub async fn resolve_all_detailed(
     proxy: &str,
     domains: &[String],
+    remote_dns: &str,
 ) -> HashMap<String, Vec<DohRecord>> {
+    let endpoints = doh_endpoints(remote_dns);
+    let cache_scope = format!("{proxy}|{}", endpoints.join(","));
     let mut out = HashMap::new();
     // De-duplicate by normalised name first: callers pass overlapping
     // Blizzard/Discord sets from several services.
@@ -239,7 +259,7 @@ pub async fn resolve_all_detailed(
         let now = Instant::now();
         guard.retain(|_, e| now.duration_since(e.at) < e.ttl);
         for (passed, normalized) in wanted {
-            match guard.get(&(proxy.to_string(), normalized.clone())) {
+            match guard.get(&(cache_scope.clone(), normalized.clone())) {
                 Some(entry) if !entry.records.is_empty() => {
                     out.insert(passed, entry.records.clone());
                 }
@@ -258,15 +278,16 @@ pub async fn resolve_all_detailed(
     let mut set = tokio::task::JoinSet::new();
     for (passed, normalized) in misses {
         let client = client.clone();
+        let endpoints = endpoints.clone();
         let semaphore = semaphore.clone();
         set.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            let mut records = resolve_both(&client, &normalized).await;
+            let mut records = resolve_both(&client, &endpoints, &normalized).await;
             if records.is_empty() {
                 // One backed-off retry, not a flood: a cold tunnel
                 // often answers the second attempt.
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                records = resolve_both(&client, &normalized).await;
+                records = resolve_both(&client, &endpoints, &normalized).await;
             }
             (passed, normalized, records)
         });
@@ -275,7 +296,7 @@ pub async fn resolve_all_detailed(
         if let Ok((passed, normalized, records)) = joined {
             if let Ok(mut guard) = cache().lock() {
                 guard.insert(
-                    (proxy.to_string(), normalized),
+                    (cache_scope.clone(), normalized),
                     CacheEntry {
                         at: Instant::now(),
                         ttl: cache_ttl(&records),
@@ -291,10 +312,14 @@ pub async fn resolve_all_detailed(
     out
 }
 
-async fn resolve_both(client: &reqwest::Client, domain: &str) -> Vec<DohRecord> {
+async fn resolve_both(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    domain: &str,
+) -> Vec<DohRecord> {
     let (a, aaaa) = tokio::join!(
-        resolve_one(client, domain, 1),
-        resolve_one(client, domain, 28),
+        resolve_one(client, endpoints, domain, 1),
+        resolve_one(client, endpoints, domain, 28),
     );
     let mut records = a;
     records.extend(aaaa);
@@ -303,10 +328,16 @@ async fn resolve_both(client: &reqwest::Client, domain: &str) -> Vec<DohRecord> 
 
 /// One domain + record type via the IP-based DoH endpoint. Empty on any
 /// error. `domain` must already be `normalize_domain`d.
-async fn resolve_one(client: &reqwest::Client, domain: &str, rtype: u16) -> Vec<DohRecord> {
+async fn resolve_one(
+    client: &reqwest::Client,
+    endpoints: &[String],
+    domain: &str,
+    rtype: u16,
+) -> Vec<DohRecord> {
     let qtype = if rtype == 28 { "AAAA" } else { "A" };
-    for endpoint in DOH_ENDPOINTS {
-        let url = format!("{endpoint}?name={domain}&type={qtype}");
+    for endpoint in endpoints {
+        let sep = if endpoint.contains('?') { '&' } else { '?' };
+        let url = format!("{endpoint}{sep}name={domain}&type={qtype}");
         let Ok(resp) = client
             .get(&url)
             .header("accept", "application/dns-json")

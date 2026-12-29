@@ -1277,7 +1277,7 @@ async fn inject_domain_ips(
     for ((label, proxy), mut group_domains) in groups {
         group_domains.sort();
         group_domains.dedup();
-        let got = crate::doh::resolve_all_detailed(&proxy, &group_domains).await;
+        let got = crate::doh::resolve_all_detailed(&proxy, &group_domains, &store.settings.remote_dns).await;
         // First-entry region log: which node answered for Blizzard
         // domains, and with what IPs.
         for domain in &group_domains {
@@ -1491,7 +1491,7 @@ async fn prewarm_region_domains(state: &State<'_, AppState>) {
         };
         let socks = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, socks_port));
         let proxy = node_http_proxy_url(&store, Some(&node_id), Some(socks));
-        let got = crate::doh::resolve_all_detailed(&proxy, &domains).await;
+        let got = crate::doh::resolve_all_detailed(&proxy, &domains, &store.settings.remote_dns).await;
         for domain in &domains {
             match got.get(domain) {
                 Some(records) => logs::record(

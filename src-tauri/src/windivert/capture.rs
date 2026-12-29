@@ -33,7 +33,7 @@
 //! DNS is first-class, PassWall2-style (see [`RuleSet::dns_decision`]):
 //! UDP+TCP port 53, IPv4 and IPv6, is decided per program — a proxied
 //! program's query is relayed as DNS-over-TCP to a clean resolver
-//! (1.1.1.1:53) through its assigned node's SOCKS5 and the answer is
+//! (the configured remote DNS host, default 8.8.8.8:53) through its assigned node's SOCKS5 and the answer is
 //! injected back as if from the program's own resolver; a direct (or
 //! shunt-direct-domain) program's query goes direct untouched; a blocked
 //! program's query is dropped (TCP gets RST). Unattributed DNS follows
@@ -102,9 +102,33 @@ const FLOW_IDLE: Duration = Duration::from_secs(900);
 /// programs are hijacked to a clean resolver through the tunnel
 /// (see [`RuleSet::dns_decision`] and `Shared::hijack_dns`).
 const DNS_PORT: u16 = 53;
-/// Clean resolver hijacked DNS is relayed to, through the program's
-/// assigned node — never the program's own (possibly poisoned) resolver.
-const CLEAN_RESOLVER: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+/// Fallback clean resolver when the configured remote DoH host is a
+/// hostname (its IP cannot be known without resolving it first).
+/// The configured remote DNS host IP is used whenever it is a bare IP,
+/// which is the default and the recommended shape.
+const CLEAN_RESOLVER: Ipv4Addr = Ipv4Addr::new(8, 8, 8, 8);
+
+/// Resolver hijacked DNS is relayed to through the assigned node,
+/// derived from the user's remote DNS (DoH) setting. Previously this
+/// was hardcoded to 1.1.1.1, so the Remote DNS setting was silently
+/// ignored in WinDivert mode and answers came from a different
+/// resolver than the one shown in Settings / used by sing-box.
+pub fn remote_dns_resolver(remote_dns: &str) -> SocketAddr {
+    let host = remote_dns
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| remote_dns.trim().strip_prefix("http://"))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.split(']').next())
+        .unwrap_or_else(|| host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host));
+    let ip = host
+        .parse::<IpAddr>()
+        .unwrap_or(IpAddr::V4(CLEAN_RESOLVER));
+    SocketAddr::new(ip, DNS_PORT)
+}
 /// Well-known hardcoded DoH/DoT resolver IPs (Google, Cloudflare, Quad9).
 /// Traffic to these on 443 (DoH/DoQ) or 853 (DoT/DoQ) from a
 /// proxied/blocked/shunt program is forced through its config (or
@@ -613,6 +637,16 @@ pub struct RuleSet {
     /// outbound (or a probe of it): always direct, never proxied into
     /// itself, and not logged as an unknown flow.
     pub core_server_ips: HashSet<IpAddr>,
+    /// Remote resolver (from Settings remote DNS) hijacked queries are
+    /// relayed to through the assigned node. None = fallback resolver.
+    pub remote_dns: Option<SocketAddr>,
+}
+
+impl RuleSet {
+    pub fn remote_dns_resolver(&self) -> SocketAddr {
+        self.remote_dns
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT))
+    }
 }
 
 /// Where a hijacked DNS answer's IPs should be learned.
@@ -1592,6 +1626,7 @@ pub fn build_rule_set(
             .filter(|n| node_socks.contains_key(&n.id))
             .filter_map(|n| n.host.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok())
             .collect(),
+        remote_dns: Some(remote_dns_resolver(&store.settings.remote_dns)),
     }
 }
 
@@ -3040,7 +3075,7 @@ impl Shared {
         // node, ECS stripped so the answer is geolocated by the tunnel
         // exit, not the real client subnet. A full/closed queue drops
         // the query (queue_flow_packet) instead of leaking it.
-        let clean = SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT);
+        let clean = self.rules.read().remote_dns_resolver();
         let stripped = strip_dns_client_subnet(payload);
         let payload = stripped.as_deref().unwrap_or(payload);
         self.queue_flow_packet(&key, &tx, clean, payload, &name)
@@ -3190,7 +3225,7 @@ impl Shared {
                         // program's own resolver; answers are rewritten
                         // back as from that resolver (same port).
                         let orig = if t.dst.port() == DNS_PORT {
-                            SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT)
+                            self.rules.read().remote_dns_resolver()
                         } else {
                             if is_doh_endpoint(IpAddr::V4(*t.dst.ip()), t.dst.port()) {
                                 self.log_dns(format!(
@@ -3522,7 +3557,7 @@ async fn dns_tcp_flow(
         let shared = shared.clone();
         let exe = exe.clone();
         tokio::spawn(async move {
-            let clean = SocketAddr::new(IpAddr::V4(CLEAN_RESOLVER), DNS_PORT);
+            let clean = shared.rules.read().remote_dns_resolver();
             let mut resp = None;
             for _ in 0..2 {
                 let exchange = async {
@@ -3802,6 +3837,36 @@ mod tests {
         let dst = "8.8.8.8".parse().unwrap();
         assert_eq!(rules.decide(Some("discord.exe"), dst, true).action, Action::Proxy);
         assert_eq!(rules.decide(Some("overwatch.exe"), dst, true).action, Action::Proxy);
+        let v = rules.dns_decision(Some("svchost.exe"), Some("updates.discord.com"), dst, true);
+        assert_eq!(v.decision.action, Action::Proxy);
+        assert_eq!(v.decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
+    }
+
+    #[test]
+    fn seeded_discord_default_proxies_svchost_dns() {
+        // Field log 22:07: tunnel healthy, 4 program rules, but
+        // updates.discord.com DNS verdict=Direct — no Discord rule was
+        // stored. Store migration seeds Proxy/Full; with the catalog
+        // present that must yield all Discord exes + a domain route so
+        // svchost DNS rides the config instead of the local resolver.
+        let mut store = Store::default();
+        assert!(store.migrate_legacy_service_ids());
+        let mut discord = app("discord", "Discord.exe");
+        discord.executables = [
+            "Discord.exe",
+            "DiscordPTB.exe",
+            "DiscordCanary.exe",
+            "updater_bootstrap.exe",
+            "updater_launcher.exe",
+        ]
+        .iter()
+        .map(|e| e.to_string())
+        .collect();
+        discord.domains = vec!["discord.com".into(), "updates.discord.com".into()];
+        let node_socks = HashMap::from([("active".to_string(), 1080u16)]);
+        let rules = build_rule_set(&store, &[discord], &node_socks, "active");
+        assert_eq!(rules.exes.len(), 5);
+        let dst = "10.1.1.1".parse().unwrap();
         let v = rules.dns_decision(Some("svchost.exe"), Some("updates.discord.com"), dst, true);
         assert_eq!(v.decision.action, Action::Proxy);
         assert_eq!(v.decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
@@ -4308,6 +4373,31 @@ mod tests {
             ("node-b".to_string(), 1082u16),
         ]);
         build_rule_set(&store, &catalog, &node_socks, "node-a")
+    }
+
+    #[test]
+    fn remote_dns_setting_drives_hijacked_resolver() {
+        // Default remote DNS (Google DoH by IP) -> relay to that host,
+        // not the old hardcoded 1.1.1.1.
+        assert_eq!(
+            remote_dns_resolver("https://8.8.8.8/dns-query").to_string(),
+            "8.8.8.8:53"
+        );
+        assert_eq!(
+            remote_dns_resolver("https://1.1.1.1/dns-query").to_string(),
+            "1.1.1.1:53"
+        );
+        // Hostname DoH cannot be dialed by IP without resolving it;
+        // fall back to the clean resolver instead of the poisoned one.
+        assert_eq!(
+            remote_dns_resolver("https://dns.google/dns-query").to_string(),
+            "8.8.8.8:53"
+        );
+        // build_rule_set carries the setting into the live rules.
+        let mut store = Store::default();
+        store.settings.remote_dns = "https://9.9.9.9/dns-query".into();
+        let rules = build_rule_set(&store, &[], &HashMap::new(), "node-a");
+        assert_eq!(rules.remote_dns_resolver().to_string(), "9.9.9.9:53");
     }
 
     #[test]

@@ -1186,6 +1186,13 @@ impl Store {
         self.custom_services.len()!=before
     }
     pub fn add_custom_service(&mut self,app:ServiceApp)->String{
+        // Discord is a built-in service. A scanned/manual duplicate must
+        // never create a second, UI-hidden identity whose rule shadows
+        // (or replaces) the built-in `discord` rule.
+        if app.executables.iter().any(|e|e.eq_ignore_ascii_case("Discord.exe")){
+            self.migrate_legacy_service_ids();
+            return "discord".to_string();
+        }
         self.dedupe_custom_services();
         let key=Self::service_identity(&app);
         if let Some(existing)=self.custom_services.iter().find(|s|Self::service_identity(s)==key){return existing.id.clone();}
@@ -1274,6 +1281,27 @@ impl Store {
         }
         let mut seen = std::collections::HashSet::new();
         self.favorites.retain(|f| seen.insert(f.clone()));
+        // Discord's product default is Proxy/Full (update TCP + voice
+        // UDP both need the config). An absent rule is not an explicit
+        // Direct choice — toggling Discord off stores a Direct rule —
+        // so absence means never configured or a rule lost through a
+        // duplicate identity. Seed the default instead of silently
+        // leaving Discord (and its svchost DNS) Direct in Split mode.
+        // An explicit stored Direct/Block/custom rule is preserved.
+        if !self.app_rules.contains_key("discord") {
+            self.app_rules.insert(
+                "discord".into(),
+                AppRuleState {
+                    action: RoutingAction::Proxy,
+                    udp_boost: true,
+                    routing_mode: AppRoutingMode::Full,
+                    tcp_route: ProtocolRoute::Config,
+                    udp_route: ProtocolRoute::Config,
+                    ..Default::default()
+                },
+            );
+            changed = true;
+        }
         changed
     }
 
@@ -1753,6 +1781,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_discord_rule_seeds_proxy_full_but_explicit_direct_stands() {
+        // Field log: only 4 program rules and updates.discord.com DNS
+        // verdict=Direct — Discord had no stored rule at all, so Split
+        // mode left it direct. Absence seeds the Proxy/Full default.
+        let mut store = Store::default();
+        assert!(store.migrate_legacy_service_ids());
+        let d = &store.app_rules["discord"];
+        assert_eq!(d.action, RoutingAction::Proxy);
+        assert_eq!(d.routing_mode, AppRoutingMode::Full);
+        assert!(d.udp_boost);
+        assert!(!store.migrate_legacy_service_ids());
+
+        // Toggling Discord off stores Direct; migration must keep it.
+        let mut direct = Store::default();
+        direct.app_rules.insert(
+            "discord".into(),
+            app_rule(RoutingAction::Direct, None, AppRoutingMode::Full),
+        );
+        assert!(!direct.migrate_legacy_service_ids());
+        assert_eq!(direct.app_rules["discord"].action, RoutingAction::Direct);
+    }
+
+    #[test]
     fn shared_exe_rank_orders_block_full_shunt_udp_direct() {
         let r = |a, m| app_rule(a, None, m);
         assert_eq!(
@@ -1947,5 +1998,11 @@ mod tests {
         assert_eq!(store.add_custom_service(mk("scan-1")),"scan-1");
         assert_eq!(store.add_custom_service(mk("scan-2")),"scan-1");
         assert_eq!(store.custom_services.len(),1);
+        // A runtime Discord duplicate canonicalizes to the built-in id
+        // and is not stored as a second identity.
+        let mut dup=mk("scan-discord");dup.executables=vec!["Discord.exe".into()];
+        assert_eq!(store.add_custom_service(dup),"discord");
+        assert_eq!(store.custom_services.len(),1);
+        assert_eq!(store.app_rules["discord"].action,RoutingAction::Proxy);
     }
 }

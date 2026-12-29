@@ -828,8 +828,14 @@ export default function App() {
     async (app: ServiceApp) => {
       try {
         applyFull(await api.addCustomApp(app));
+        // Discord duplicates canonicalize to the built-in service on the
+        // backend; write the rule there, not under the scan's random id
+        // (a dead rule the engine never sees, leaving Discord Direct).
+        const targetId = app.executables.some((e) => e.toLowerCase() === 'discord.exe')
+          ? 'discord'
+          : app.id;
         // Brand-new app: no config assignment yet, so default/active (null).
-        applyFull(await api.setAppRule(app.id, 'proxy', Boolean(app.udpRecommended), null));
+        applyFull(await api.setAppRule(targetId, 'proxy', Boolean(app.udpRecommended), null));
       } catch (e) {
         showWindowHint(String(e));
       }
