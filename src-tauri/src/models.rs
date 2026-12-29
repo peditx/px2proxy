@@ -391,7 +391,9 @@ impl ProxyNode {
     /// country > subscription manual country > auto-detected exit
     /// country. Manual region wins over the country-derived region.
     pub fn refresh_country_grouping(&mut self, subscription_country: Option<&str>) {
-        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty());
+        fn clean<'a>(v: Option<&'a str>) -> Option<&'a str> {
+            v.map(str::trim).filter(|s| !s.is_empty())
+        }
         self.manual_country = clean(self.manual_country.as_deref()).map(String::from);
         self.detected_country = clean(self.detected_country.as_deref()).map(String::from);
         let effective = clean(self.manual_country.as_deref())
