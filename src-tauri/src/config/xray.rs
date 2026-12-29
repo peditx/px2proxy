@@ -64,8 +64,11 @@ fn outbounds(node: &ProxyNode) -> Result<Value> {
 /// Multiplex with XUDP for VLESS/VMess: UDP (game/voice) rides XUDP
 /// over the mux instead of a fresh association per flow, which is
 /// what keeps Overwatch/Discord voice alive on ws/grpc/xhttp nodes.
-/// `xudpProxyUDP443: skip` keeps QUIC/443 UDP out of XUDP (it would
-/// otherwise be forced through the mux and break). Vision flow +
+/// `xudpProxyUDP443: allow` keeps QUIC/443 UDP inside XUDP. With
+/// `skip`, Discord's UDP/443 fell back to a per-association UoT
+/// connection that the far end dropped after ~20s (`closed pipe` /
+/// wsarecv in the core log) while the local SOCKS association stayed
+/// open — a recurring silent black hole. Vision flow +
 /// multiplex/XUDP validates on the pinned Xray 26.12.22 (`xray run
 /// -test`, verified 2026-12-28): TCP keeps Vision, UDP goes XUDP.
 /// Shape matters: Xray 26.12.22 IGNORES the legacy top-level `mux`
@@ -73,7 +76,7 @@ fn outbounds(node: &ProxyNode) -> Result<Value> {
 /// is `settings.multiplex`, and only VLESS/VMess parse it — Trojan
 /// has no multiplex support in this core, so none is emitted there.
 fn multiplex() -> Value {
-    json!({"enabled": true, "xudpConcurrency": 16, "xudpProxyUDP443": "skip"})
+    json!({"enabled": true, "xudpConcurrency": 16, "xudpProxyUDP443": "allow"})
 }
 
 fn outbound(node: &ProxyNode) -> Result<Value> {
@@ -224,7 +227,10 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     let mut ss = json!({
         "network": network,
         "security": security,
-        "sockopt": {"tcpNoDelay": true},
+        // tcpKeepAlive 15s/5s: the default 45s probe is later than
+        // the ~20s idle drop seen on WS/Cloudflare paths, so the
+        // tunnel died before keepalive ever fired.
+        "sockopt": {"tcpNoDelay": true, "tcpKeepAliveIdle": 15, "tcpKeepAliveInterval": 5},
     });
 
     if security == "tls" {
@@ -273,7 +279,10 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
     if network == "ws" {
         // headers.Host is deprecated in Xray 26.x in favour of the
         // independent "host" field.
-        let mut ws = json!({"path": f.obfs_password.clone().unwrap_or_default()});
+        // heartbeatPeriod: WS ping every 10s holds the association's
+        // transport open through CDN/NAT idle windows instead of
+        // discovering the drop as a closed pipe mid-voice.
+        let mut ws = json!({"path": f.obfs_password.clone().unwrap_or_default(), "heartbeatPeriod": 10});
         if let Some(host) = f.obfs.as_deref().filter(|s| !s.is_empty()) {
             ws["host"] = json!(host);
         }
@@ -362,8 +371,9 @@ mod tests {
         let ob = &cfg["outbounds"][1];
         assert_eq!(ob["settings"]["multiplex"]["enabled"], true);
         assert_eq!(ob["settings"]["multiplex"]["xudpConcurrency"], 16);
-        assert_eq!(ob["settings"]["multiplex"]["xudpProxyUDP443"], "skip");
+        assert_eq!(ob["settings"]["multiplex"]["xudpProxyUDP443"], "allow");
         assert_eq!(ob["streamSettings"]["sockopt"]["tcpNoDelay"], true);
+        assert_eq!(ob["streamSettings"]["sockopt"]["tcpKeepAliveIdle"], 15);
         // VMess + VLESS-WS carry settings.multiplex too.
         for uri in [
             "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&path=%2Fws&host=cdn.example.com&sni=example.com#V",

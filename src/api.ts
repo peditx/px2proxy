@@ -217,8 +217,14 @@ export interface ProbeResult {
   lossPercent: number;
   ok: boolean;
   udpOk: boolean;
+  stable: boolean;
+  jitterMs: number;
+  udpLossPercent: number;
+  stabilityRounds: number;
   error: string | null;
   tcpingMs: number | null;
+  exitIp: string | null;
+  detectedCountry: string | null;
 }
 
 export interface DetectedApp {
@@ -351,6 +357,8 @@ export const api = {
     invoke<ImportResult>('add_subscription', { url, name, userAgent, intervalHours }),
   syncSubscription: (subId: string) => invoke<ImportResult>('sync_subscription', { subId }),
   deleteSubscription: (subId: string) => invoke<FullState>('delete_subscription', { subId }),
+  setSubscriptionCountry: (subId: string, country: string | null) =>
+    invoke<FullState>('set_subscription_country', { subId, country }),
 
   connect: (nodeId: string | null) => invoke<ConnStatusPayload>('connect', { nodeId }),
   disconnect: () => invoke<ConnStatusPayload>('disconnect'),

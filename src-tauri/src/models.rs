@@ -145,6 +145,30 @@ pub enum Region {
     Other,
 }
 
+impl Region {
+    /// Grouping region for a country name or ISO code (as returned by
+    /// ip-api, e.g. "Germany", or typed by the user, e.g. "DE").
+    pub fn from_country(country: &str) -> Region {
+        let c = country.trim().to_ascii_lowercase();
+        let c = c.as_str();
+        if matches!(c,
+            "de"|"germany"|"fr"|"france"|"gb"|"uk"|"united kingdom"|"nl"|"netherlands"|"pl"|"poland"|"se"|"sweden"|"it"|"italy"|"es"|"spain"|"tr"|"turkey"|"türkiye"|"ru"|"russia"|"ua"|"ukraine"|"cz"|"czechia"|"czech republic"|"fi"|"finland"|"no"|"norway"|"dk"|"denmark"|"at"|"austria"|"ch"|"switzerland"|"be"|"belgium"|"ie"|"ireland"|"pt"|"portugal"|"gr"|"greece"|"ro"|"romania"|"hu"|"hungary"|"bg"|"bulgaria"|"hr"|"croatia"|"sk"|"slovakia"|"si"|"slovenia"|"lt"|"lithuania"|"lv"|"latvia"|"ee"|"estonia"|"is"|"iceland"|"lu"|"luxembourg"|"mt"|"malta"|"cy"|"cyprus"|"al"|"albania"|"rs"|"serbia"|"ba"|"bosnia and herzegovina"|"me"|"montenegro"|"mk"|"north macedonia"|"md"|"moldova"|"by"|"belarus") {
+            Region::Europe
+        } else if matches!(c,
+            "ae"|"united arab emirates"|"ir"|"iran"|"qa"|"qatar"|"om"|"oman"|"kw"|"kuwait"|"bh"|"bahrain"|"jo"|"jordan"|"iq"|"iraq"|"il"|"israel"|"sa"|"saudi arabia"|"eg"|"egypt"|"lb"|"lebanon"|"ps"|"palestine"|"sy"|"syria"|"ye"|"yemen") {
+            Region::MiddleEast
+        } else if matches!(c,
+            "cn"|"china"|"jp"|"japan"|"kr"|"south korea"|"korea"|"sg"|"singapore"|"in"|"india"|"hk"|"hong kong"|"tw"|"taiwan"|"th"|"thailand"|"my"|"malaysia"|"id"|"indonesia"|"vn"|"vietnam"|"ph"|"philippines"|"pk"|"pakistan"|"bd"|"bangladesh"|"lk"|"sri lanka"|"np"|"nepal"|"kz"|"kazakhstan"|"uz"|"uzbekistan"|"ge"|"georgia"|"am"|"armenia"|"az"|"azerbaijan"|"mn"|"mongolia"|"kh"|"cambodia"|"mm"|"myanmar"|"la"|"laos"|"bn"|"brunei") {
+            Region::Asia
+        } else if matches!(c,
+            "us"|"usa"|"united states"|"ca"|"canada"|"br"|"brazil"|"mx"|"mexico"|"ar"|"argentina"|"cl"|"chile"|"co"|"colombia"|"pe"|"peru") {
+            Region::NorthAmerica
+        } else {
+            Region::Other
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportKind {
@@ -298,9 +322,24 @@ pub struct AetherOptions {
 pub struct ProxyNode {
     pub id: String,
     pub name: String,
+    /// Effective display/grouping country: manual override, else the
+    /// subscription override, else auto-detected from the exit IP.
     pub country: String,
     pub city: String,
     pub region: Region,
+    /// Last exit IP observed through this config's own SOCKS port.
+    #[serde(default)]
+    pub exit_ip: Option<String>,
+    /// Country auto-detected from `exit_ip` (never user-entered).
+    #[serde(default)]
+    pub detected_country: Option<String>,
+    /// User-chosen country for this profile; wins over auto-detection
+    /// and over the subscription's country. None = automatic.
+    #[serde(default)]
+    pub manual_country: Option<String>,
+    /// User-chosen region grouping; wins over the country-derived one.
+    #[serde(default)]
+    pub manual_region: Option<Region>,
     pub protocol: ProtocolType,
     pub core: CoreEngine,
     pub host: String,
@@ -318,6 +357,18 @@ pub struct ProxyNode {
     /// never drives colour, grouping or gaming readiness.
     #[serde(default)]
     pub tcping_ms: f64,
+    /// True only after the repeated SOCKS + sustained-UDP stability probe
+    /// passes. A fast one-shot result is never enough for green/gaming.
+    #[serde(default)]
+    pub ping_stable: bool,
+    #[serde(default)]
+    pub jitter_ms: f64,
+    #[serde(default)]
+    pub udp_loss_percent: f64,
+    /// Number of stability rounds behind the stored verdict (0 = legacy /
+    /// one-shot value that must not be trusted).
+    #[serde(default)]
+    pub stability_rounds: u32,
     #[serde(default)]
     pub source: Option<ImportSource>,
     #[serde(default)]
@@ -333,6 +384,24 @@ pub struct ProxyNode {
     /// Aether tunnel options; only meaningful when `core == Aether`.
     #[serde(default)]
     pub aether: Option<AetherOptions>,
+}
+
+impl ProxyNode {
+    /// Recompute effective country/region. Precedence: profile manual
+    /// country > subscription manual country > auto-detected exit
+    /// country. Manual region wins over the country-derived region.
+    pub fn refresh_country_grouping(&mut self, subscription_country: Option<&str>) {
+        let clean = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty());
+        self.manual_country = clean(self.manual_country.as_deref()).map(String::from);
+        self.detected_country = clean(self.detected_country.as_deref()).map(String::from);
+        let effective = clean(self.manual_country.as_deref())
+            .or_else(|| clean(subscription_country))
+            .or_else(|| clean(self.detected_country.as_deref()));
+        self.country = effective.unwrap_or_default().to_string();
+        self.region = self
+            .manual_region
+            .unwrap_or_else(|| Region::from_country(&self.country));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +431,11 @@ pub struct SubscriptionSource {
     pub node_count: u32,
     pub used_gb: f64,
     pub total_gb: f64,
+    /// User-chosen country for the whole subscription. Applies to its
+    /// profiles unless a profile has its own manual country. None =
+    /// each profile is grouped by its auto-detected exit country.
+    #[serde(default)]
+    pub manual_country: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -914,6 +988,11 @@ pub struct Store {
     /// Once true, the user's own toggles are never touched again.
     #[serde(default)]
     pub remote_defaults_v2_applied: bool,
+    /// One-time adoption of a meaningful legacy `country` as the
+    /// auto-detected country; afterwards clearing a manual country
+    /// really clears it instead of resurrecting the old value.
+    #[serde(default)]
+    pub country_grouping_v1_applied: bool,
 }
 
 impl Default for Store {
@@ -932,11 +1011,47 @@ impl Default for Store {
             // A fresh/reset store already has the new Remote defaults;
             // only a persisted old store.json (field absent) migrates.
             remote_defaults_v2_applied: true,
+            country_grouping_v1_applied: true,
         }
     }
 }
 
 impl Store {
+    /// Recompute every node's effective country/region from manual
+    /// profile > manual subscription > auto-detected exit country.
+    pub fn refresh_country_grouping(&mut self) {
+        if !self.country_grouping_v1_applied {
+            for n in &mut self.nodes {
+                let legacy = n.country.trim();
+                if n.manual_country.is_none()
+                    && n.detected_country.is_none()
+                    && !legacy.is_empty()
+                    && !matches!(
+                        legacy.to_ascii_lowercase().as_str(),
+                        "imported" | "json" | "wireguard" | "cloudflare" | "europe"
+                            | "middle east" | "asia" | "north america" | "other"
+                    )
+                {
+                    n.detected_country = Some(legacy.to_string());
+                }
+            }
+            self.country_grouping_v1_applied = true;
+        }
+        let sub_countries: HashMap<String, Option<String>> = self
+            .subscriptions
+            .iter()
+            .map(|s| (s.id.clone(), s.manual_country.clone()))
+            .collect();
+        for n in &mut self.nodes {
+            let sub = n
+                .subscription_id
+                .as_ref()
+                .and_then(|id| sub_countries.get(id))
+                .and_then(|c| c.as_deref());
+            n.refresh_country_grouping(sub);
+        }
+    }
+
     /// Allocate (or repair) the stable per-node SOCKS port of every node.
     ///
     /// Ports start at `local_port + 200` and step by 2: the odd neighbour is
@@ -947,6 +1062,7 @@ impl Store {
     /// reserved neighbour — e.g. after `local_port` changed. Assignments of
     /// deleted nodes are dropped. Returns true when anything changed.
     pub fn ensure_node_socks_ports(&mut self) -> bool {
+        self.refresh_country_grouping();
         let local = self.settings.local_port;
         let reserved_base: Vec<u16> = [local, local.saturating_add(100), local.saturating_add(101)]
             .into_iter()
@@ -1410,8 +1526,16 @@ pub struct ProbeResult {
     /// True only when a real UDP datagram round-tripped through the node's
     /// own SOCKS port. This — not TCP reachability — drives gaming_ready.
     pub udp_ok: bool,
+    /// Repeated SOCKS rounds and sustained UDP all stayed healthy.
+    pub stable: bool,
+    pub jitter_ms: f64,
+    pub udp_loss_percent: f64,
+    pub stability_rounds: u32,
     /// Direct server TCPing, informational only (never green by itself).
     pub tcping_ms: Option<f64>,
+    /// Exit IP/country observed through this config during the probe.
+    pub exit_ip: Option<String>,
+    pub detected_country: Option<String>,
 }
 
 /// Health-check / exit-IP snapshot.
@@ -1489,6 +1613,10 @@ mod tests {
             country: String::new(),
             city: String::new(),
             region: Region::Other,
+            exit_ip: None,
+            detected_country: None,
+            manual_country: None,
+            manual_region: None,
             protocol: ProtocolType::Vless,
             core: CoreEngine::SingBox,
             host: "1.2.3.4".into(),
@@ -1499,6 +1627,10 @@ mod tests {
             gaming_ready: false,
             latency_e2e: false,
             tcping_ms: 0.0,
+        ping_stable: false,
+        jitter_ms: 0.0,
+        udp_loss_percent: 0.0,
+        stability_rounds: 0,
             source: None,
             subscription_id: None,
             uri: None,
@@ -1507,6 +1639,24 @@ mod tests {
             is_custom: false,
             aether: None,
         }
+    }
+
+    #[test]
+    fn country_grouping_precedence_manual_sub_auto() {
+        let mut n = node("a");
+        n.detected_country = Some("Singapore".into());
+        n.refresh_country_grouping(Some("Germany"));
+        assert_eq!(n.country, "Germany");
+        assert_eq!(n.region, Region::Europe);
+        n.manual_country = Some("Finland".into());
+        n.refresh_country_grouping(Some("Germany"));
+        assert_eq!(n.country, "Finland");
+        n.manual_country = None;
+        n.refresh_country_grouping(None);
+        assert_eq!(n.country, "Singapore");
+        assert_eq!(n.region, Region::Asia);
+        assert_eq!(Region::from_country("DE"), Region::Europe);
+        assert_eq!(Region::from_country("United Arab Emirates"), Region::MiddleEast);
     }
 
     #[test]

@@ -712,11 +712,16 @@ async fn handle_udp_associate(
             // Dropping the old chain closes its control connection, so
             // the upstream tears the dead association down fully.
             drop(chain.take());
-            if chain_opened.elapsed() >= Duration::from_secs(30) {
+            // A chain that lived healthily reopens immediately; the
+            // backoff sleep only applies to repeated instant deaths,
+            // otherwise every core-side expiry is an audible stall.
+            let healthy_lifetime = chain_opened.elapsed() >= Duration::from_secs(30);
+            if healthy_lifetime {
                 chain_failures = 0;
+            } else {
+                tokio::time::sleep(udp_reopen_delay(chain_failures)).await;
+                chain_failures = chain_failures.saturating_add(1);
             }
-            tokio::time::sleep(udp_reopen_delay(chain_failures)).await;
-            chain_failures = chain_failures.saturating_add(1);
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
@@ -999,6 +1004,109 @@ pub async fn udp_probe(socks_port: u16, timeout: Duration) -> Result<Duration> {
         .await
         .map_err(|_| anyhow::anyhow!("udp probe timed out after {timeout:?}"))??;
     Ok(start.elapsed())
+}
+
+
+#[derive(Debug, Clone, Copy)]
+pub struct UdpStability {
+    pub sent: u32,
+    pub received: u32,
+    pub loss_percent: f64,
+    pub median_ms: Option<f64>,
+    pub jitter_ms: f64,
+}
+
+/// Sustained UDP through ONE SOCKS association: `packets` DNS datagrams
+/// spaced by `interval`, replies matched by txid. This is deliberately
+/// unlike `udp_probe` (one datagram, re-sent until it lands): voice/game
+/// traffic needs the association to keep answering for seconds, and a
+/// core that drops it after the first reply must show loss here.
+pub async fn udp_stability_probe(
+    socks_port: u16,
+    packets: u32,
+    interval: Duration,
+) -> Result<UdpStability> {
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let client_addr = udp.local_addr()?;
+    let mut ctrl = TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .with_context(|| format!("udp stability: connect 127.0.0.1:{socks_port}"))?;
+    socks5_greet(&mut ctrl, None, None).await?;
+    let mut req = vec![0x05u8, UDP_ASSOCIATE, 0x00];
+    write_addr(&mut req, &client_addr.ip().to_string(), client_addr.port());
+    ctrl.write_all(&req).await?;
+    let mut rep = [0u8; 4];
+    ctrl.read_exact(&mut rep).await?;
+    if rep[0] != 0x05 || rep[1] != 0x00 {
+        bail!("udp stability: UDP ASSOCIATE refused, rep={}", rep[1]);
+    }
+    let relay_addr = read_bnd_addr(&mut ctrl, rep[3], IpAddr::V4(Ipv4Addr::LOCALHOST)).await?;
+    let base_txid = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (std::process::id() as u64).rotate_left(17)) as u16;
+    let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+    let mut pending: std::collections::HashMap<u16, Instant> = std::collections::HashMap::new();
+    let mut rtts: Vec<f64> = Vec::new();
+    let mut sent = 0u32;
+    let start = Instant::now();
+    // Send on schedule, then keep listening one extra interval + 1.5s so
+    // the final datagrams get a fair chance on a slow tunnel.
+    let deadline = start + interval * packets.max(1) + Duration::from_millis(1500);
+    let mut buf = vec![0u8; 2048];
+    while Instant::now() < deadline {
+        while sent < packets && start + interval * sent <= Instant::now() {
+            let txid = base_txid.wrapping_add(sent as u16);
+            let packet = wrap_udp_packet(target, &build_dns_query(txid, "example.com"));
+            if udp.send_to(&packet, relay_addr).await.is_ok() {
+                pending.insert(txid, Instant::now());
+            }
+            sent += 1;
+        }
+        let wait = Duration::from_millis(50)
+            .min(deadline.saturating_duration_since(Instant::now()));
+        match tokio::time::timeout(wait, udp.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => {
+                if let Some(parsed) = parse_udp_header(&buf[..n]) {
+                    if parsed.data.len() >= 2 {
+                        let txid = u16::from_be_bytes([parsed.data[0], parsed.data[1]]);
+                        if let Some(sent_at) = pending.remove(&txid) {
+                            if validate_dns_response(parsed.data, txid).is_ok() {
+                                rtts.push(sent_at.elapsed().as_secs_f64() * 1000.0);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                // Dead relay/association: keep the schedule; missing
+                // replies become measured loss, not a busy spin.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok(Err(_)) => break,
+            Err(_) => {}
+        }
+    }
+    let received = rtts.len() as u32;
+    let median_ms = crate::health::median_ms(&rtts);
+    let jitter_ms = if rtts.len() > 1 {
+        rtts.iter().cloned().fold(f64::MIN, f64::max)
+            - rtts.iter().cloned().fold(f64::MAX, f64::min)
+    } else {
+        0.0
+    };
+    Ok(UdpStability {
+        sent,
+        received,
+        loss_percent: if sent == 0 {
+            100.0
+        } else {
+            (sent - received) as f64 * 100.0 / sent as f64
+        },
+        median_ms,
+        jitter_ms,
+    })
 }
 
 async fn udp_probe_inner(socks_port: u16) -> Result<()> {

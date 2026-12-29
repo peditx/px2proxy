@@ -67,3 +67,25 @@ test('TCPing is labeled separately and never drives the green real-ping colour',
   assert.match(view, /text-\[#8B97AA\]" title=\{t\.profiles\.tcping\}/);
   assert.doesNotMatch(view, /tcpingMs[^\n]*A3E635/);
 });
+
+
+test('unstable measured ping is never a green band', () => {
+  assert.deepEqual(normalizePing(45, 0, false), { band: 'unstable', ms: 45 });
+  assert.equal(normalizePing(45, 0, true).band, 'excellent');
+  const groups = groupByPing(
+    [
+      { id: 'fast-unstable', latencyMs: 40, lossPercent: 0, pingStable: false },
+      { id: 'slow-stable', latencyMs: 150, lossPercent: 0, pingStable: true },
+    ],
+    (n) => n,
+  );
+  assert.deepEqual(groups.map((g) => g.band), ['fair', 'unstable']);
+});
+
+test('every config has a visible delete, including subscription configs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const view = await readFile(new URL('../components/NodesView.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(view, /node\.isCustom && \(/);
+  assert.match(view, /t\.profiles\.deleteConfig/);
+  assert.match(view, /onDeleteNode\(node\.id\)/);
+});

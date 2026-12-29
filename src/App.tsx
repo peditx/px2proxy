@@ -117,7 +117,7 @@ const PLACEHOLDER_NODE: ProxyNode = {
   name: 'No profile yet',
   country: '—',
   city: '—',
-  region: 'Europe',
+  region: 'Other',
   protocol: 'VLESS',
   core: 'sing-box',
   host: '',
@@ -876,7 +876,7 @@ export default function App() {
         prev.map((node) => {
           const applied = applyProbeResult(results.find((x) => x.nodeId === node.id));
           const result = results.find((x) => x.nodeId === node.id);
-          return applied ? { ...node, ...applied, latencyE2e: true, tcpingMs: result?.tcpingMs ?? 0 } : node;
+          return applied ? { ...node, ...applied, latencyE2e: true, tcpingMs: result?.tcpingMs ?? 0, pingStable: result?.stable ?? false, jitterMs: result?.jitterMs ?? 0, udpLossPercent: result?.udpLossPercent ?? 100, stabilityRounds: result?.stabilityRounds ?? 0, exitIp: result?.exitIp ?? node.exitIp ?? null, detectedCountry: result?.detectedCountry ?? node.detectedCountry ?? null, country: node.manualCountry ?? result?.detectedCountry ?? node.country, gamingReady: Boolean(result?.stable && result?.udpOk) } : node;
         }),
       );
     } catch (e) {

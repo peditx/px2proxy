@@ -2102,6 +2102,31 @@ pub async fn sync_subscription(
 }
 
 
+/// Set/clear the user-chosen country for a whole subscription.
+/// Applies to every profile in it that has no manual country of its
+/// own; persisted in the store and honoured across syncs.
+#[tauri::command]
+pub async fn set_subscription_country(
+    state: State<'_, AppState>,
+    sub_id: String,
+    country: Option<String>,
+) -> Result<FullState, String> {
+    {
+        let mut store = state.store.write().await;
+        let sub = store
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| "subscription not found".to_string())?;
+        sub.manual_country = country
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        store.refresh_country_grouping();
+    }
+    state.save_store().await.map_err(err)?;
+    full_state(&state).await
+}
+
 /// Pure due-check for the subscription auto-update scheduler.
 /// Manual (interval 0) is never due; legacy subs with no epoch stamp
 /// are due once (their interval was chosen but never honoured).
@@ -3447,6 +3472,29 @@ pub async fn health_check(state: State<'_, AppState>) -> Result<HealthSnapshot, 
     };
     let snap = crate::health::run_health_check(&up, &host, interval as u64).await;
     *state.health.write().await = snap.clone();
+    if snap.exit_ip.is_some() || snap.exit_country.is_some() {
+        let mut changed = false;
+        {
+            let mut store = state.store.write().await;
+            let active = store.active_node_id.clone();
+            if let Some(n) = store.nodes.iter_mut().find(|n| n.id == active) {
+                if snap.exit_ip.is_some() && n.exit_ip != snap.exit_ip {
+                    n.exit_ip = snap.exit_ip.clone();
+                    changed = true;
+                }
+                if snap.exit_country.is_some() && n.detected_country != snap.exit_country {
+                    n.detected_country = snap.exit_country.clone();
+                    changed = true;
+                }
+            }
+            if changed {
+                store.refresh_country_grouping();
+            }
+        }
+        if changed {
+            let _ = state.save_store().await;
+        }
+    }
     Ok(snap)
 }
 
@@ -3458,7 +3506,13 @@ fn probe_failure(node_id: &str, error: String, tcping_ms: Option<f64>) -> ProbeR
         ok: false,
         error: Some(error),
         udp_ok: false,
+        stable: false,
+        jitter_ms: 0.0,
+        udp_loss_percent: 100.0,
+        stability_rounds: 0,
         tcping_ms,
+        exit_ip: None,
+        detected_country: None,
     }
 }
 
@@ -3649,13 +3703,24 @@ async fn apply_probe_results(
                 // ephemeral core); TCPing is stored separately, neutrally.
                 n.latency_e2e = true;
                 n.tcping_ms = r.tcping_ms.unwrap_or(0.0);
-                n.gaming_ready = r.udp_ok
+                n.ping_stable = r.stable;
+                n.jitter_ms = r.jitter_ms;
+                n.udp_loss_percent = r.udp_loss_percent;
+                n.stability_rounds = r.stability_rounds;
+                if r.exit_ip.is_some() {
+                    n.exit_ip = r.exit_ip.clone();
+                }
+                if r.detected_country.is_some() {
+                    n.detected_country = r.detected_country.clone();
+                }
+                n.gaming_ready = r.stable && r.udp_ok
                     && !n
                         .aether
                         .as_ref()
                         .is_some_and(|a| a.tor == Some(true) || a.psiphon == Some(true));
             }
         }
+        store.refresh_country_grouping();
     }
     state
         .save_store()

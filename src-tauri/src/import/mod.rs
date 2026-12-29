@@ -174,6 +174,7 @@ pub async fn add_subscription(
         node_count: nodes.len() as u32,
         used_gb: meta.used_bytes.map(|b| b as f64 / 1e9).unwrap_or(0.0),
         total_gb: meta.total_bytes.map(|b| b as f64 / 1e9).unwrap_or(0.0),
+        manual_country: None,
     };
     warnings.extend(reality_warnings);
     if skipped > 0 {
@@ -234,8 +235,18 @@ pub async fn sync_subscription(
             n.latency_ms = old.latency_ms;
             n.latency_e2e = old.latency_e2e;
             n.tcping_ms = old.tcping_ms;
+            n.ping_stable = old.ping_stable;
+            n.jitter_ms = old.jitter_ms;
+            n.udp_loss_percent = old.udp_loss_percent;
+            n.stability_rounds = old.stability_rounds;
             n.loss_percent = old.loss_percent;
             n.gaming_ready = old.gaming_ready;
+            n.exit_ip = old.exit_ip.clone();
+            n.detected_country = old.detected_country.clone();
+            n.manual_country = old.manual_country.clone();
+            n.manual_region = old.manual_region;
+            n.country = old.country.clone();
+            n.region = old.region;
             if let Some(pos) = existing.iter().position(|e| e.id == old.id) {
                 claimed_old.insert(pos);
             }

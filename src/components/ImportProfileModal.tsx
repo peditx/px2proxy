@@ -17,6 +17,7 @@ import type {
 } from '../types/proxy';
 import { parseBulkUris, parseRawOrFileConfig, protocolToCore } from '../data/nodes';
 import { api, isRemote } from '../api';
+import { COUNTRY_SUGGESTIONS, regionFromCountry } from '../data/region';
 
 type ImportTab = 'subscribe' | 'uri' | 'manual' | 'file' | 'raw';
 
@@ -82,7 +83,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
   const [manualHost, setManualHost] = useState('');
   const [manualPort, setManualPort] = useState(443);
   const [manualCore, setManualCore] = useState<CoreEngine | ''>('');
-  const [manualRegion, setManualRegion] = useState<ProxyNode['region']>('Europe');
+  const [manualCountry, setManualCountry] = useState('');
   const [fields, setFields] = useState<ManualProtocolFields>({
     transport: 'tcp',
     tls: 'reality',
@@ -301,9 +302,10 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
       const node: ProxyNode = {
         id: `manual-${Date.now()}`,
         name: manualName.trim() || `${protocol} ${manualHost.trim().slice(0, 18)}`,
-        country: manualRegion,
+        country: manualCountry.trim(),
         city: manualHost.trim().slice(0, 22),
-        region: manualRegion,
+        region: regionFromCountry(manualCountry),
+        manualCountry: manualCountry.trim() || null,
         protocol,
         core: manualCore || protocolToCore(protocol),
         host: manualHost.trim(),
@@ -616,17 +618,17 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="text-[11px] text-[#9BA6B6]">Region</label>
-                  <select
-                    value={manualRegion}
-                    onChange={(e) => setManualRegion(e.target.value as ProxyNode['region'])}
+                  <label className="text-[11px] text-[#9BA6B6]">Country (blank = auto by exit IP)</label>
+                  <input
+                    value={manualCountry}
+                    onChange={(e) => setManualCountry(e.target.value)}
+                    list="px2-import-country-suggestions"
+                    placeholder="Auto"
                     className={inputCls}
-                  >
-                    <option value="Europe">Europe</option>
-                    <option value="Middle East">ME</option>
-                    <option value="Asia">Asia</option>
-                    <option value="North America">NA</option>
-                  </select>
+                  />
+                  <datalist id="px2-import-country-suggestions">
+                    {COUNTRY_SUGGESTIONS.map((c) => <option key={c} value={c} />)}
+                  </datalist>
                 </div>
               </div>
 

@@ -1550,6 +1550,10 @@ async fn dispatch(
         "delete_subscription" => {
             to_value(commands::delete_subscription(app.clone(), state, arg(args, "subId")?).await?)
         }
+        "set_subscription_country" => to_value(
+            commands::set_subscription_country(state, arg(args, "subId")?, opt_arg(args, "country")?)
+                .await?,
+        ),
         "connect" => {
             to_value(commands::connect(app.clone(), state, opt_arg(args, "nodeId")?).await?)
         }

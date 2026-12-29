@@ -118,6 +118,9 @@ export interface TranslationDict {
     pingTimeout: string;
     realPing: string;
     tcping: string;
+    pingStable: string;
+    pingUnstable: string;
+    deleteConfig: string;
   };
   routes: {
     title: string;
@@ -407,7 +410,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, SOCKS5 & HTTP.',
       allRegions: 'All Regions',
       importUri: 'Import URI',
-      probeLatency: 'Real ping (through config)',
+      probeLatency: 'Stability test (SOCKS + UDP)',
       probing: 'Testing...',
       select: 'Use',
       selected: 'Active',
@@ -432,6 +435,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingTimeout: 'Timeout / unreachable',
       realPing: 'Real ping (SOCKS)',
       tcping: 'TCPing (server only)',
+      pingStable: 'Stable',
+      pingUnstable: 'Unstable',
+      deleteConfig: 'Delete config',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -719,7 +725,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       subtitle: 'VLESS، VMess، Hysteria 2، Trojan، WireGuard، SOCKS5 و HTTP.',
       allRegions: 'همه مناطق',
       importUri: 'افزودن لینک',
-      probeLatency: 'تست واقعی پینگ',
+      probeLatency: 'تست پایداری (SOCKS + UDP)',
       probing: 'در حال تست...',
       select: 'انتخاب',
       selected: 'فعال',
@@ -744,6 +750,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingTimeout: 'تایم‌اوت / در دسترس نیست',
       realPing: 'پینگ واقعی (SOCKS)',
       tcping: 'TCPing (فقط سرور)',
+      pingStable: 'پایدار',
+      pingUnstable: 'ناپایدار',
+      deleteConfig: 'حذف کانفیگ',
     },
     routes: {
       title: 'مسیرهای اسپلیت و خروجی JSON',
@@ -1056,6 +1065,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingTimeout: 'Timeout / unreachable',
       realPing: 'Real ping (SOCKS)',
       tcping: 'TCPing (server only)',
+      pingStable: 'Stable',
+      pingUnstable: 'Unstable',
+      deleteConfig: 'Delete config',
     },
     routes: {
       title: 'Маршруты и экспорт JSON',
@@ -1368,6 +1380,9 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingTimeout: 'Timeout / unreachable',
       realPing: 'Real ping (SOCKS)',
       tcping: 'TCPing (server only)',
+      pingStable: 'Stable',
+      pingUnstable: 'Unstable',
+      deleteConfig: 'Delete config',
     },
     routes: {
       title: '分流规则与 JSON 导出',

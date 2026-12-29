@@ -19,6 +19,7 @@ export type PingBand =
   | 'good'
   | 'fair'
   | 'poor'
+  | 'unstable'
   | 'timeout'
   | 'untested';
 
@@ -44,6 +45,7 @@ export const PING_BAND_ORDER: PingBand[] = [
   'good',
   'fair',
   'poor',
+  'unstable',
   'untested',
   'timeout',
 ];
@@ -51,6 +53,7 @@ export const PING_BAND_ORDER: PingBand[] = [
 export function normalizePing(
   latencyMs: number | null | undefined,
   lossPercent?: number | null,
+  stable?: boolean,
 ): NormalizedPing {
   const loss = lossPercent ?? 0;
   if (loss >= 100) return { band: 'timeout', ms: null };
@@ -60,6 +63,9 @@ export function normalizePing(
   if (latencyMs <= 0) return { band: 'untested', ms: null };
   if (latencyMs > PING_ABSURD_MS) return { band: 'timeout', ms: null };
   const ms = Math.max(1, Math.round(latencyMs));
+  // A measured-but-unstable config keeps its number for diagnosis, but
+  // never a green band: one fast round while UDP dies is not usable.
+  if (stable === false) return { band: 'unstable', ms };
   const band = PING_BAND_LIMITS.find((b) => ms <= b.maxMs)?.band ?? 'poor';
   return { band, ms };
 }
@@ -87,11 +93,15 @@ export interface PingGroup<T> {
  */
 export function groupByPing<T>(
   items: readonly T[],
-  pingOf: (item: T) => { latencyMs: number | null | undefined; lossPercent?: number | null },
+  pingOf: (item: T) => {
+    latencyMs: number | null | undefined;
+    lossPercent?: number | null;
+    pingStable?: boolean;
+  },
 ): Array<PingGroup<T>> {
   const decorated = items.map((item, index) => {
     const raw = pingOf(item);
-    return { item, index, ping: normalizePing(raw.latencyMs, raw.lossPercent) };
+    return { item, index, ping: normalizePing(raw.latencyMs, raw.lossPercent, raw.pingStable) };
   });
   const groups: Array<PingGroup<T>> = [];
   for (const band of PING_BAND_ORDER) {
@@ -110,10 +120,12 @@ export function groupByPing<T>(
  * 100 (the timeout state) instead of keeping a stale earlier value.
  */
 export function applyProbeResult(
-  result: { ok: boolean; latencyMs: number; lossPercent: number } | undefined,
+  result:
+    | { ok: boolean; latencyMs: number; lossPercent: number; stable?: boolean }
+    | undefined,
 ): { latencyMs: number; lossPercent: number } | null {
   if (!result) return null;
-  const p = normalizePing(result.ok ? result.latencyMs : null, result.ok ? result.lossPercent : 100);
+  const p = normalizePing(result.ok ? result.latencyMs : null, result.ok ? result.lossPercent : 100, result.stable);
   if (p.ms !== null) {
     return { latencyMs: p.ms, lossPercent: Math.min(99, Math.max(0, result.lossPercent || 0)) };
   }

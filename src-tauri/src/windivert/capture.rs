@@ -3522,6 +3522,24 @@ async fn drain_flow_for(rx: &mut FlowRx, delay: Duration) -> bool {
 /// open. Continuing on the same association black-holes the flow for its
 /// whole lifetime; the only recovery is a fresh ASSOCIATE. The same goes
 /// for a failed send, which used to be silently swallowed.
+/// Silent-death watchdog: the core can lose the far end of a UDP
+/// association (`closed pipe` inside Xray) while the local SOCKS
+/// control connection and relay stay open, so sends keep succeeding
+/// into a black hole and no recv/ctrl error ever fires. An established
+/// bidirectional flow that keeps sending but gets no reply for this
+/// long is reopened instead of black-holing voice/game traffic.
+fn udp_watchdog_expired(
+    got_reply: bool,
+    association_age: Duration,
+    since_reply: Duration,
+    sent_since_reply: u32,
+) -> bool {
+    got_reply
+        && association_age >= Duration::from_secs(10)
+        && since_reply >= Duration::from_secs(10)
+        && sent_since_reply >= 20
+}
+
 async fn udp_flow_task(
     shared: Arc<Shared>,
     key: FlowKey,
@@ -3558,6 +3576,9 @@ async fn udp_flow_task(
         let Association { mut ctrl, udp } = assoc;
         let opened = Instant::now();
         let mut got_reply = false;
+        let mut last_reply = Instant::now();
+        let mut sent_since_reply: u32 = 0;
+        let mut reopen_immediately = false;
         'association: loop {
             tokio::select! {
                 biased;
@@ -3565,11 +3586,14 @@ async fn udp_flow_task(
                     let n = match r { Ok(n)=>n, Err(e)=>{ log::debug!("udp flow {key:?}: association recv failed ({e}), reopening"); break 'association; } };
                     let Ok((from,payload)) = socks::decode(&buf[..n]) else { continue 'association };
                     got_reply=true;
+                    last_reply = Instant::now();
+                    sent_since_reply = 0;
                     let from = if key.remote.port()==DNS_PORT { key.remote } else { from };
                     shared.inject_udp(&key, from, payload, &exe);
                 }
                 m = rx.recv() => {
                     let Some((dst, payload)) = m else { return };
+                    sent_since_reply = sent_since_reply.saturating_add(1);
                     socks::encode(dst, &payload, &mut out);
                     if let Err(e) = udp.send(&out).await {
                         // An oversized datagram is this packet's fault,
@@ -3587,10 +3611,25 @@ async fn udp_flow_task(
                         break 'association;
                     }
                 }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if udp_watchdog_expired(got_reply, opened.elapsed(), last_reply.elapsed(), sent_since_reply) {
+                        log::debug!("udp flow {key:?}: no reply for {:?} despite {sent_since_reply} sent (silent association death), reopening", last_reply.elapsed());
+                        reopen_immediately = true;
+                        break 'association;
+                    }
+                }
             }
         }
         if got_reply || opened.elapsed() >= Duration::from_secs(30) {
             failures = 0;
+            // A healthy association that died (or silently black-holed)
+            // reopens at once and keeps the queued packets: draining
+            // them during a backoff sleep is exactly the voice drop
+            // the user hears. Backoff is only for repeated failures.
+            reopen_immediately = true;
+        }
+        if reopen_immediately {
+            continue;
         }
         if !drain_flow_for(&mut rx, crate::proxy::socks5::udp_reopen_delay(failures)).await {
             return;
@@ -3602,6 +3641,18 @@ async fn udp_flow_task(
 mod tests {
     use super::*;
     use crate::models::{AppRuleState, CustomRule, ServiceCategory};
+
+    #[test]
+    fn udp_watchdog_only_fires_on_silent_bidirectional_death() {
+        let s = Duration::from_secs;
+        assert!(udp_watchdog_expired(true, s(25), s(11), 40));
+        // Never got a reply: one-way/telemetry flows are left alone.
+        assert!(!udp_watchdog_expired(false, s(25), s(25), 40));
+        // Replies still arriving / too few sends: healthy.
+        assert!(!udp_watchdog_expired(true, s(25), s(2), 40));
+        assert!(!udp_watchdog_expired(true, s(25), s(11), 3));
+        assert!(!udp_watchdog_expired(true, s(5), s(11), 40));
+    }
 
     #[test]
     fn a_socket_keeps_one_flow_across_servers() {

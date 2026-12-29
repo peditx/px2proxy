@@ -147,6 +147,7 @@ pub fn run() {
             commands::add_subscription,
             commands::sync_subscription,
             commands::delete_subscription,
+            commands::set_subscription_country,
             commands::connect,
             commands::disconnect,
             commands::health_check,

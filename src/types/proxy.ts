@@ -191,6 +191,10 @@ export interface ProxyNode {
   country: string;
   city: string;
   region: 'Europe' | 'Middle East' | 'Asia' | 'North America' | 'Other';
+  exitIp?: string | null;
+  detectedCountry?: string | null;
+  manualCountry?: string | null;
+  manualRegion?: 'Europe' | 'Middle East' | 'Asia' | 'North America' | 'Other' | null;
   protocol: ProtocolType;
   core: CoreEngine;
   host: string;
@@ -201,6 +205,10 @@ export interface ProxyNode {
   gamingReady: boolean;
   latencyE2e?: boolean;
   tcpingMs?: number;
+  pingStable?: boolean;
+  jitterMs?: number;
+  udpLossPercent?: number;
+  stabilityRounds?: number;
   source?: ImportSource;
   subscriptionId?: string;
   uri?: string;
@@ -238,6 +246,7 @@ export interface SubscriptionSource {
   nodeCount: number;
   usedGb: number;
   totalGb: number;
+  manualCountry?: string | null;
 }
 
 export interface CustomRule {

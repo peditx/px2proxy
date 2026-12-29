@@ -109,10 +109,18 @@ impl StoreFile {
         // non-running configs: it could show green for a dead config.
         // Only values explicitly marked end-to-end survive.
         for node in store.nodes.iter_mut() {
-            if !node.latency_e2e && (node.latency_ms != 0.0 || node.loss_percent != 0.0 || node.gaming_ready) {
+            // Legacy values were one-shot probes: they could be green while
+            // Discord/Overwatch UDP died seconds later. Only a stored
+            // repeated stability verdict survives an upgrade.
+            if (!node.latency_e2e || node.stability_rounds == 0)
+                && (node.latency_ms != 0.0 || node.loss_percent != 0.0 || node.gaming_ready || node.ping_stable)
+            {
                 node.latency_ms = 0.0;
                 node.loss_percent = 0.0;
                 node.gaming_ready = false;
+                node.ping_stable = false;
+                node.jitter_ms = 0.0;
+                node.udp_loss_percent = 0.0;
                 changed = true;
             }
         }

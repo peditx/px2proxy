@@ -6,6 +6,7 @@ import { ImportProfileModal } from './ImportProfileModal';
 import { parseProxyUri } from '../data/nodes';
 import { api, type ConnStatusPayload } from '../api';
 import { formatPing, groupByPing, normalizePing, type PingBand } from '../data/ping';
+import { COUNTRY_SUGGESTIONS, countrySource, effectiveCountry, effectiveRegion, regionFromCountry, subscriptionCountry } from '../data/region';
 
 const CORE_CHOICES: CoreEngine[] = ['sing-box', 'xray', 'wireguard', 'hysteria2', 'aether'];
 
@@ -34,6 +35,7 @@ const REGIONS: Array<'All' | ProxyNode['region']> = [
   'Middle East',
   'Asia',
   'North America',
+  'Other',
 ];
 
 const NODE_REGIONS: Array<ProxyNode['region']> = [
@@ -41,6 +43,7 @@ const NODE_REGIONS: Array<ProxyNode['region']> = [
   'Middle East',
   'Asia',
   'North America',
+  'Other',
 ];
 
 // Aether tunnel options — labels are human-readable; the values map 1:1 to
@@ -373,7 +376,8 @@ const EditNodeModal: React.FC<{
   const [name, setName] = useState(node.name);
   const [host, setHost] = useState(node.host);
   const [port, setPort] = useState(node.port);
-  const [region, setRegion] = useState<ProxyNode['region']>(node.region);
+  const [manualCountry, setManualCountry] = useState(node.manualCountry ?? '');
+  const [region, setRegion] = useState<ProxyNode['region'] | 'Auto'>(node.manualRegion ?? 'Auto');
   const [core, setCore] = useState<CoreEngine>(node.core);
   const [aether, setAether] = useState<AetherOptions>(node.aether ?? DEFAULT_AETHER);
   const [link, setLink] = useState('');
@@ -400,7 +404,10 @@ const EditNodeModal: React.FC<{
         name: name.trim() || node.name,
         host: core === 'aether' ? '' : host.trim(),
         port: core === 'aether' ? 0 : Number(port) || node.port,
-        region,
+        manualCountry: manualCountry.trim() || null,
+        manualRegion: region === 'Auto' ? null : region,
+        country: manualCountry.trim() || node.detectedCountry || '',
+        region: region === 'Auto' ? regionFromCountry(manualCountry.trim() || node.detectedCountry) : region,
         core,
         aether: core === 'aether' ? aether : node.aether,
         gamingReady:
@@ -419,6 +426,8 @@ const EditNodeModal: React.FC<{
             core: parsed.core,
             manualFields: parsed.manualFields ?? updated.manualFields,
             uri: link.trim(),
+            exitIp: null,
+            detectedCountry: null,
           };
         } else {
           setError('Could not parse the pasted share link.');
@@ -475,12 +484,31 @@ const EditNodeModal: React.FC<{
               </select>
             </div>
             <div>
-              <label className="text-[11px] text-[#9BA6B6]">Region</label>
+              <label className="text-[11px] text-[#9BA6B6]">Country (blank = auto by exit IP)</label>
+              <input
+                value={manualCountry}
+                onChange={(e) => setManualCountry(e.target.value)}
+                list="px2-country-suggestions"
+                placeholder={node.detectedCountry ? `Auto: ${node.detectedCountry}` : 'Auto (run ping test)'}
+                className={inputCls}
+              />
+              <datalist id="px2-country-suggestions">
+                {COUNTRY_SUGGESTIONS.map((c) => <option key={c} value={c} />)}
+              </datalist>
+              {node.exitIp && (
+                <p className="mt-1 font-mono text-[10px] text-[#6C7787]">
+                  Exit IP {node.exitIp}{node.detectedCountry ? ` · ${node.detectedCountry}` : ''}
+                </p>
+              )}
+            </div>
+            <div>
+              <label className="text-[11px] text-[#9BA6B6]">Region group</label>
               <select
                 value={region}
-                onChange={(e) => setRegion(e.target.value as ProxyNode['region'])}
+                onChange={(e) => setRegion(e.target.value as ProxyNode['region'] | 'Auto')}
                 className={inputCls}
               >
+                <option value="Auto">Auto (from country)</option>
                 {NODE_REGIONS.map((r) => (
                   <option key={r} value={r}>{r}</option>
                 ))}
@@ -689,6 +717,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   const [copiedSocksNodeId, setCopiedSocksNodeId] = useState<string | null>(null);
   const [groupPing, setGroupPing] = useState(true);
   const [onlyFavorites,setOnlyFavorites]=useState(false);
+  const [subCountryDraft,setSubCountryDraft]=useState<Record<string,string>>({});
 
   const handleCopySocks = async (nodeId: string, port: number) => {
     try {
@@ -703,7 +732,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
     );
   };
 
-  const visibleNodes = useMemo(()=>nodes.filter(n=>(regionFilter==='All'||n.region===regionFilter)&&(!onlyFavorites||nodeFavorites.includes(n.id))).slice().sort((a,b)=>Number(nodeFavorites.includes(b.id))-Number(nodeFavorites.includes(a.id))),[nodes,regionFilter,onlyFavorites,nodeFavorites]);
+  const visibleNodes = useMemo(()=>nodes.filter(n=>(regionFilter==='All'||effectiveRegion(n,subscriptions)===regionFilter)&&(!onlyFavorites||nodeFavorites.includes(n.id))).slice().sort((a,b)=>Number(nodeFavorites.includes(b.id))-Number(nodeFavorites.includes(a.id))),[nodes,subscriptions,regionFilter,onlyFavorites,nodeFavorites]);
 
   // Group by ping band (best first). The order is frozen while a probe
   // run is in flight or a node is being edited, so rows never jump
@@ -731,6 +760,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
     good: t.profiles.pingGood,
     fair: t.profiles.pingFair,
     poor: t.profiles.pingPoor,
+    unstable: t.profiles.pingUnstable,
     untested: t.profiles.pingUntested,
     timeout: t.profiles.pingTimeout,
   };
@@ -739,6 +769,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
     good: 'text-[#BEF264]',
     fair: 'text-[#F59E0B]',
     poor: 'text-[#F87171]',
+    unstable: 'text-[#F59E0B]',
     untested: 'text-[#6C7787]',
     timeout: 'text-[#F87171]',
   };
@@ -748,18 +779,23 @@ export const NodesView: React.FC<NodesViewProps> = ({
               // A failed probe (timeout / unreachable) reports loss=100 and
               // latency=0 — show it red as "timeout", never a misleading green
               // "0 ms". Nodes not probed yet (latency 0, loss 0) show a dash.
-              const ping = normalizePing(node.latencyMs, node.lossPercent);
+              const ping = normalizePing(node.latencyMs, node.lossPercent, node.pingStable ?? false);
               const failed = ping.band === 'timeout';
               const pingColor = bandColor[ping.band];
               return (
                 <tr key={node.id} className={selected ? 'bg-[#121A14]' : 'hover:bg-[#141B26]'}>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1.5 font-display text-sm font-semibold text-[#F1F5F9]">
-                      <button onClick={()=>onToggleNodeFavorite(node.id)} aria-label="Toggle favorite config" title="Favorite" className="text-white/70 hover:text-[#FACC15]"><Star className={`h-4 w-4 ${nodeFavorites.includes(node.id)?'fill-[#FACC15] text-[#FACC15]':''}`}/></button>{node.name}
+                      <button onClick={()=>onToggleNodeFavorite(node.id)} aria-label="Toggle favorite config" title="Favorite" className="shrink-0 text-white/70 hover:text-[#FACC15]"><Star className={`h-4 w-4 ${nodeFavorites.includes(node.id)?'fill-[#FACC15] text-[#FACC15]':''}`}/></button><span className="min-w-0 break-words">{node.name}</span><button onClick={() => { if (window.confirm(`${t.profiles.deleteConfig}: ${node.name}?`)) onDeleteNode(node.id); }} aria-label={`${t.profiles.deleteConfig}: ${node.name}`} title={t.profiles.deleteConfig} className="inline-flex shrink-0 items-center gap-1 rounded border border-[#EF4444]/40 px-1.5 py-0.5 text-[10px] font-medium text-[#F87171] hover:bg-[#EF4444]/10"><Trash2 className="h-3.5 w-3.5" /><span>{t.profiles.deleteConfig}</span></button>
                     </div>
                     <div className="mt-0.5 font-mono text-[10px] text-[#6C7787]">
                       {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
                       {node.gamingReady ? ` · ${t.profiles.gamingReady}` : ''}
+                    </div>
+                    <div className="mt-0.5 text-[10px] text-[#8B97AA]">
+                      {effectiveCountry(node, subscriptions)
+                        ? `${effectiveCountry(node, subscriptions)} · ${effectiveRegion(node, subscriptions)}${countrySource(node, subscriptions) === 'auto' ? ' (auto)' : countrySource(node, subscriptions) ? ' (manual)' : ''}${node.exitIp ? ` · ${node.exitIp}` : ''}`
+                        : 'Country: auto — run ping test'}
                     </div>
                     {(status.status === 'connected' || status.status === 'connecting') &&
                       status.nodeSocks?.[node.id] === undefined &&
@@ -815,6 +851,12 @@ export const NodesView: React.FC<NodesViewProps> = ({
                   </td>
                   <td className={`px-4 py-3 text-end font-display text-sm font-bold tnum ${pingColor}`} title={t.profiles.realPing}>
                     {formatPing(node.latencyMs, node.lossPercent)}
+                    {(node.stabilityRounds ?? 0) > 0 && ping.ms !== null && (
+                      <div className={`mt-0.5 font-mono text-[10px] font-medium ${node.pingStable ? 'text-[#A3E635]' : 'text-[#F59E0B]'}`}>
+                        {node.pingStable ? t.profiles.pingStable : t.profiles.pingUnstable}
+                        {` · jitter ${Math.round(node.jitterMs ?? 0)} ms · UDP loss ${Math.round(node.udpLossPercent ?? 0)}%`}
+                      </div>
+                    )}
                   </td>
                   <td className={`px-4 py-3 text-end font-mono tnum ${failed ? 'text-[#F87171]' : 'text-[#8B97AA]'}`}>
                     {node.lossPercent.toFixed(1)}%
@@ -829,15 +871,18 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
-                      {node.isCustom && (
-                        <button
-                          onClick={() => onDeleteNode(node.id)}
-                          className="p-1 text-[#6C7787] hover:text-[#EF4444]"
-                          aria-label="Remove profile"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                      <button
+                        onClick={() => {
+                          if (window.confirm(`${t.profiles.deleteConfig}: ${node.name}?`)) {
+                            onDeleteNode(node.id);
+                          }
+                        }}
+                        className="p-1 text-[#6C7787] hover:text-[#EF4444]"
+                        aria-label={`${t.profiles.deleteConfig}: ${node.name}`}
+                        title={t.profiles.deleteConfig}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         onClick={() => onSelectNode(node.id)}
                         className={`chamfer-sm px-3 py-1 font-display text-[11px] font-bold uppercase tracking-wide transition-colors ${
@@ -924,6 +969,10 @@ export const NodesView: React.FC<NodesViewProps> = ({
                     <div className="mt-0.5 truncate font-mono text-[10px] text-[#6C7787]">
                       {sub.userAgent} · {sub.nodeCount} nodes · {sub.lastUpdated}
                     </div>
+                    <div className="mt-1 text-[10px] text-[#8B97AA]">
+                      Country: {subscriptionCountry(sub, nodes) ?? 'auto — run ping test'}
+                      {sub.manualCountry ? ' (manual)' : subscriptionCountry(sub, nodes) ? ' (auto)' : ''}
+                    </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <button
@@ -941,6 +990,25 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       <Trash2 className="h-3 w-3" />
                     </button>
                   </div>
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    value={subCountryDraft[sub.id] ?? sub.manualCountry ?? ''}
+                    onChange={(e)=>setSubCountryDraft((d)=>({...d,[sub.id]:e.target.value}))}
+                    list="px2-country-suggestions"
+                    placeholder="Subscription country (blank = auto)"
+                    aria-label="Subscription country"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-[#242E3F] bg-[#07090D] px-2 text-[11px] text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none"
+                  />
+                  <datalist id="px2-country-suggestions">
+                    {COUNTRY_SUGGESTIONS.map((c) => <option key={c} value={c} />)}
+                  </datalist>
+                  <button
+                    onClick={async()=>{ await api.setSubscriptionCountry(sub.id,(subCountryDraft[sub.id] ?? sub.manualCountry ?? '').trim() || null); onImportNodes(); }}
+                    className="h-8 shrink-0 rounded-md border border-[#2F3C50] px-2.5 text-[11px] font-medium text-[#F1F5F9] hover:border-[#A3E635] hover:text-[#A3E635]"
+                  >
+                    Set country
+                  </button>
                 </div>
                 <div className="space-y-1">
                   <div className="flex justify-between font-mono text-[10px] tnum text-[#8B97AA]">

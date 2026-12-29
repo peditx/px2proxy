@@ -8,17 +8,51 @@ fn round_ms(ms: f64) -> f64 {
     (ms * 10.0).round() / 10.0
 }
 
+/// Stability rounds per profile test. One fast sample proved nothing in
+/// the field: Discord showed green, then its UDP association died and
+/// voice ping hit 5000 ms. A config is only "stable" after every SOCKS
+/// round below AND a sustained UDP association stay healthy.
+pub const STABILITY_ROUNDS: u32 = 5;
+const STABILITY_ROUND_GAP: Duration = Duration::from_millis(750);
+const UDP_STABILITY_PACKETS: u32 = 12;
+const UDP_STABILITY_INTERVAL: Duration = Duration::from_millis(500);
+
+fn stability_verdict(
+    round_medians: &[f64],
+    socks_loss_percent: f64,
+    udp: Option<crate::proxy::socks5::UdpStability>,
+) -> (bool, f64, f64, bool) {
+    let jitter = if round_medians.len() > 1 {
+        round_medians.iter().cloned().fold(f64::MIN, f64::max)
+            - round_medians.iter().cloned().fold(f64::MAX, f64::min)
+    } else {
+        0.0
+    };
+    let median = crate::health::median_ms(round_medians).unwrap_or(0.0);
+    let (udp_ok, udp_loss) = match udp {
+        Some(u) => (u.received > 0, u.loss_percent),
+        None => (false, 100.0),
+    };
+    // Jitter allowance scales with the path: a 400 ms Berlin-WS tunnel is
+    // slow (shown poor/red by latency) but not automatically "unstable"
+    // for ±80 ms; a 60 ms path swinging by 300 ms is.
+    let jitter_limit = (median * 0.75).max(80.0);
+    let stable = round_medians.len() == STABILITY_ROUNDS as usize
+        && socks_loss_percent <= 10.0
+        && jitter <= jitter_limit
+        && udp_loss <= 10.0;
+    (stable, jitter, udp_loss, udp_ok)
+}
+
 /// Probe one node.
 ///
 /// Running node (`running_socks_port` = its own core SOCKS inbound):
-/// latency is the canonical warm RTT through that node's SOCKS
-/// ([`crate::health::probe_via_socks_stats`]: median of 3 keep-alive
-/// generate_204 round trips, dial excluded) — the same definition as
-/// the dashboard ping and diagnostics. In parallel, `udp_ok` is a real
-/// UDP datagram round trip through the same port
-/// ([`socks5::udp_probe`]). `ok` reflects TCP only; UDP readiness is
-/// reported separately in `udp_ok`. `loss_percent` is the real failed
-/// sample share, not a made-up 0/100.
+/// [`STABILITY_ROUNDS`] warm SOCKS RTT rounds spaced over several
+/// seconds, in parallel with a sustained UDP association probe
+/// ([`socks5::udp_stability_probe`]). `stable` requires all rounds,
+/// low loss/jitter and sustained UDP; anything less is reported as
+/// unstable instead of a flattering green. TCPing is measured alongside
+/// only as a neutral reference and never drives ok/stable/colour.
 ///
 /// Non-running node: no number at all. Direct TCPing to the server is
 /// deliberately NOT a profile ping — it can be green while the config
@@ -29,8 +63,6 @@ pub async fn probe_node(
     running_socks_port: Option<u16>,
     timeout: Duration,
 ) -> ProbeResult {
-    // TCPing is measured alongside, but only as a neutral reference:
-    // ok/colour/grouping below come exclusively from the SOCKS probe.
     let tcping = async {
         crate::health::tcp_probe_stats(&node.host, node.port, timeout)
             .await
@@ -38,28 +70,95 @@ pub async fn probe_node(
             .map(|stats| round_ms(stats.median_ms))
     };
     if let Some(port) = running_socks_port {
-        let tcp = crate::health::probe_via_socks_stats(port, timeout);
-        let udp = async { socks5::udp_probe(port, timeout).await.is_ok() };
-        let (tcp, udp_ok, tcping_ms) = tokio::join!(tcp, udp, tcping);
-        return match tcp {
-            Ok(stats) => ProbeResult {
-                node_id: node.id.clone(),
-                latency_ms: round_ms(stats.median_ms),
-                loss_percent: round_ms(stats.loss_percent),
-                ok: true,
-                error: None,
-                udp_ok,
-                tcping_ms,
-            },
-            Err(e) => ProbeResult {
+        let round_timeout = timeout.min(Duration::from_secs(3));
+        let socks_rounds = async {
+            let mut medians = Vec::new();
+            let mut failed_samples = 0.0f64;
+            let mut last_err = String::new();
+            for round in 0..STABILITY_ROUNDS {
+                if round > 0 {
+                    tokio::time::sleep(STABILITY_ROUND_GAP).await;
+                }
+                match crate::health::probe_via_socks_stats(port, round_timeout).await {
+                    Ok(stats) => {
+                        medians.push(stats.median_ms);
+                        failed_samples += stats.loss_percent / 100.0
+                            * crate::health::RTT_SAMPLES as f64;
+                    }
+                    Err(e) => {
+                        last_err = format!("{e:#}");
+                        failed_samples += crate::health::RTT_SAMPLES as f64;
+                    }
+                }
+            }
+            let total = (STABILITY_ROUNDS as usize * crate::health::RTT_SAMPLES) as f64;
+            (medians, failed_samples * 100.0 / total, last_err)
+        };
+        let udp = async {
+            socks5::udp_stability_probe(port, UDP_STABILITY_PACKETS, UDP_STABILITY_INTERVAL)
+                .await
+                .ok()
+        };
+        // Auto country grouping comes from the real exit IP through
+        // this config, measured in parallel so the stability test does
+        // not get longer. Failure keeps the previously detected value.
+        let exit = async {
+            crate::health::exit_info_via_socks(port, Duration::from_secs(5))
+                .await
+                .ok()
+        };
+        let ((medians, socks_loss, last_err), udp, tcping_ms, exit) =
+            tokio::join!(socks_rounds, udp, tcping, exit);
+        let (exit_ip, detected_country) = match exit {
+            Some((ip, country)) => (Some(ip), country),
+            None => (None, None),
+        };
+        let (stable, jitter, udp_loss, udp_ok) =
+            stability_verdict(&medians, socks_loss, udp);
+        if medians.is_empty() {
+            return ProbeResult {
                 node_id: node.id.clone(),
                 latency_ms: 0.0,
                 loss_percent: 100.0,
                 ok: false,
-                error: Some(format!("{e:#}")),
+                error: Some(if last_err.is_empty() {
+                    "stability probe: every SOCKS round failed".into()
+                } else {
+                    last_err
+                }),
                 udp_ok,
+                stable: false,
+                jitter_ms: round_ms(jitter),
+                udp_loss_percent: round_ms(udp_loss),
+                stability_rounds: STABILITY_ROUNDS,
                 tcping_ms,
-            },
+                exit_ip,
+                detected_country,
+            };
+        }
+        let median = crate::health::median_ms(&medians).unwrap_or(0.0);
+        return ProbeResult {
+            node_id: node.id.clone(),
+            latency_ms: round_ms(median),
+            loss_percent: round_ms(socks_loss),
+            ok: true,
+            error: (!stable).then(|| {
+                format!(
+                    "unstable: {}/{} SOCKS rounds, jitter {:.0} ms, UDP loss {:.0}%",
+                    medians.len(),
+                    STABILITY_ROUNDS,
+                    jitter,
+                    udp_loss
+                )
+            }),
+            udp_ok,
+            stable,
+            jitter_ms: round_ms(jitter),
+            udp_loss_percent: round_ms(udp_loss),
+            stability_rounds: STABILITY_ROUNDS,
+            tcping_ms,
+            exit_ip,
+            detected_country,
         };
     }
     ProbeResult {
@@ -69,7 +168,44 @@ pub async fn probe_node(
         ok: false,
         error: Some("config core is not running; end-to-end SOCKS probe unavailable".into()),
         udp_ok: false,
+        stable: false,
+        jitter_ms: 0.0,
+        udp_loss_percent: 100.0,
+        stability_rounds: 0,
         tcping_ms: tcping.await,
+        exit_ip: None,
+        detected_country: None,
+    }
+}
+
+#[cfg(test)]
+mod stability_tests {
+    use super::*;
+
+    fn udp(received: u32) -> Option<crate::proxy::socks5::UdpStability> {
+        Some(crate::proxy::socks5::UdpStability {
+            sent: 12,
+            received,
+            loss_percent: (12 - received) as f64 * 100.0 / 12.0,
+            median_ms: Some(90.0),
+            jitter_ms: 10.0,
+        })
+    }
+
+    #[test]
+    fn one_fast_round_is_never_stable() {
+        assert!(!stability_verdict(&[40.0], 0.0, udp(12)).0);
+    }
+
+    #[test]
+    fn sustained_udp_loss_is_unstable() {
+        assert!(!stability_verdict(&[80.0, 82.0, 81.0, 83.0, 80.0], 0.0, udp(6)).0);
+    }
+
+    #[test]
+    fn jitter_spike_is_unstable_but_steady_path_is_stable() {
+        assert!(!stability_verdict(&[60.0, 65.0, 900.0, 62.0, 61.0], 0.0, udp(12)).0);
+        assert!(stability_verdict(&[80.0, 85.0, 82.0, 88.0, 84.0], 0.0, udp(12)).0);
     }
 }
 
