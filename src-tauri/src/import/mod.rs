@@ -6,20 +6,115 @@ use crate::models::{ProxyNode, SubscriptionSource, UserAgentKind};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
-/// Drop nodes whose Reality material is invalid (counted as skipped,
-/// with the reason in warnings where the caller collects them) instead
-/// of importing configs that can only die inside Xray.
-fn filter_invalid_reality(nodes: Vec<ProxyNode>, warnings: &mut Vec<String>) -> (Vec<ProxyNode>, u32) {
+/// Smart import gate: every node that enters the store — manual paste,
+/// file, subscription add or sync — passes through here first.
+/// 1. Normalise: trim host/name/fields, drop empty optional fields,
+///    default an empty WS/XHTTP/H2 path to "/".
+/// 2. Validate: host/port sanity, the full sing-box node validation
+///    (uuid/password/cipher/transport/TLS/Reality/WireGuard/…), Reality
+///    material, and a dry-run config generation on the node's real
+///    engine (Xray/PattN config builder) so a config the core would
+///    reject at startup never imports silently.
+/// 3. Dedupe exact duplicates (full identity, remark aside).
+/// Invalid/duplicate nodes are counted as skipped with a clear reason
+/// in warnings; valid siblings always survive (partial errors).
+fn normalize_node(node: &mut ProxyNode) {
+    node.host = node
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_string();
+    node.name = node.name.trim().to_string();
+    if node.name.is_empty() {
+        node.name = format!("{}:{}", node.host, node.port);
+    }
+    if let Some(f) = node.manual_fields.as_mut() {
+        let clean = |v: &mut Option<String>| {
+            *v = v
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        };
+        clean(&mut f.uuid);
+        clean(&mut f.sni);
+        clean(&mut f.public_key);
+        clean(&mut f.short_id);
+        clean(&mut f.fingerprint);
+        clean(&mut f.flow);
+        clean(&mut f.cipher);
+        clean(&mut f.alpn);
+        clean(&mut f.spider_x);
+        clean(&mut f.pin_sha256);
+        clean(&mut f.plugin);
+        clean(&mut f.server_ports);
+        if let Some(sni) = f.sni.as_mut() {
+            *sni = sni.trim_end_matches('.').to_string();
+        }
+        if let Some(fp) = f.fingerprint.as_mut() {
+            *fp = fp.trim_end_matches('.').to_ascii_lowercase();
+        }
+        // WS/XHTTP/H2 with no path dials an empty path some CDNs 404 on.
+        if matches!(
+            f.transport,
+            Some(crate::models::TransportKind::Ws)
+                | Some(crate::models::TransportKind::Xhttp)
+                | Some(crate::models::TransportKind::H2)
+        ) && f
+            .obfs_password
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty())
+        {
+            f.obfs_password = Some("/".to_string());
+        }
+    }
+}
+
+fn validate_node_gate(node: &ProxyNode) -> Result<(), String> {
+    if node.host.is_empty() || node.host.contains(char::is_whitespace) {
+        return Err(format!(
+            "config {:?}: missing/invalid server host",
+            node.name
+        ));
+    }
+    if node.port == 0 {
+        return Err(format!("config {:?}: missing server port", node.name));
+    }
+    crate::config::singbox::validate_node(node)
+        .map_err(|e| format!("config {:?}: {e}", node.name))?;
+    crate::config::validate_reality(node)?;
+    // Dry-run the real engine's config builder where it is pure.
+    if matches!(
+        crate::config::engine_for_node(node),
+        crate::models::CoreEngine::Xray | crate::models::CoreEngine::PattN
+    ) {
+        crate::config::xray::config(node, &crate::models::ProxySettings::default(), 2080)
+            .map_err(|e| format!("config {:?}: {e}", node.name))?;
+    }
+    Ok(())
+}
+
+fn gate_nodes(nodes: Vec<ProxyNode>, warnings: &mut Vec<String>) -> (Vec<ProxyNode>, u32) {
     let mut kept = Vec::new();
     let mut skipped = 0u32;
-    for node in nodes {
-        match crate::config::validate_reality(&node) {
-            Ok(()) => kept.push(node),
-            Err(e) => {
-                skipped += 1;
-                warnings.push(format!("skipped invalid Reality config: {e}"));
+    let mut seen = HashSet::new();
+    for mut node in nodes {
+        normalize_node(&mut node);
+        if let Err(e) = validate_node_gate(&node) {
+            skipped += 1;
+            if warnings.len() < 20 {
+                warnings.push(format!("skipped {e}"));
             }
+            continue;
         }
+        if !seen.insert(subscription::node_key(&node)) {
+            skipped += 1;
+            if warnings.len() < 20 {
+                warnings.push(format!("skipped duplicate config {:?}", node.name));
+            }
+            continue;
+        }
+        kept.push(node);
     }
     (kept, skipped)
 }
@@ -28,7 +123,7 @@ fn filter_invalid_reality(nodes: Vec<ProxyNode>, warnings: &mut Vec<String>) -> 
 pub fn import_text(text: &str) -> Result<(Vec<ProxyNode>, u32)> {
     let (nodes, skipped) = uri::parse_many(text)?;
     let mut warnings = Vec::new();
-    let (nodes, invalid) = filter_invalid_reality(nodes, &mut warnings);
+    let (nodes, invalid) = gate_nodes(nodes, &mut warnings);
     for w in warnings {
         log::warn!("import: {w}");
     }
@@ -37,9 +132,10 @@ pub fn import_text(text: &str) -> Result<(Vec<ProxyNode>, u32)> {
 
 /// Parse a single share link.
 pub fn import_single(uri: &str) -> Result<Option<ProxyNode>> {
-    let node = uri::parse_uri(uri)?;
-    if let Some(node) = &node {
-        crate::config::validate_reality(node).map_err(anyhow::Error::msg)?;
+    let mut node = uri::parse_uri(uri)?;
+    if let Some(node) = node.as_mut() {
+        normalize_node(node);
+        validate_node_gate(node).map_err(anyhow::Error::msg)?;
     }
     Ok(node)
 }
@@ -54,7 +150,7 @@ pub async fn add_subscription(
     let (body, meta) = subscription::fetch(url, ua).await?;
     let (nodes, skipped) = subscription::parse_body(&body)?;
     let mut reality_warnings = Vec::new();
-    let (mut nodes, invalid) = filter_invalid_reality(nodes, &mut reality_warnings);
+    let (mut nodes, invalid) = gate_nodes(nodes, &mut reality_warnings);
     let skipped = skipped + invalid;
     let sub_id = format!("sub-{}", uuid::Uuid::new_v4());
     let mut warnings = Vec::new();
@@ -105,7 +201,7 @@ pub async fn sync_subscription(
     let (body, meta) = subscription::fetch(url, ua).await?;
     let (fresh, skipped) = subscription::parse_body(&body)?;
     let mut reality_warnings = Vec::new();
-    let (fresh, invalid) = filter_invalid_reality(fresh, &mut reality_warnings);
+    let (fresh, invalid) = gate_nodes(fresh, &mut reality_warnings);
     let skipped = skipped + invalid;
 
     // Group existing nodes by FULL identity (see subscription::node_key).
@@ -197,4 +293,37 @@ pub async fn sync_subscription(
         total_gb: meta.total_bytes.map(|b| b as f64 / 1e9).unwrap_or(0.0),
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_rejects_bad_and_dedupes_keeps_valid_siblings() {
+        let good = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&host=cdn.example.com&sni=example.com#Good";
+        let text = format!("{good}\n{good}\nvless://not-a-uuid@5.6.7.8:443?security=tls#Bad\ntrojan://@9.9.9.9:443#NoPass\ngarbage line");
+        let (nodes, skipped) = import_text(&text).unwrap();
+        assert_eq!(nodes.len(), 1, "only the valid sibling survives");
+        assert!(
+            skipped >= 3,
+            "dup + bad uuid + no password + garbage: {skipped}"
+        );
+        // Empty WS path normalised to "/".
+        assert_eq!(
+            nodes[0]
+                .manual_fields
+                .as_ref()
+                .unwrap()
+                .obfs_password
+                .as_deref(),
+            Some("/")
+        );
+    }
+
+    #[test]
+    fn gate_single_clear_error() {
+        let err = import_single("vless://nope@1.2.3.4:443?security=tls#X").unwrap_err();
+        assert!(err.to_string().contains("uuid"), "{err}");
+    }
 }

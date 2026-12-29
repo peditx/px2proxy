@@ -395,7 +395,7 @@ fn parse_server_ports(raw: &str) -> Option<Vec<String>> {
 
 /// Validate a node before it becomes an outbound/endpoint. `Err(reason)`
 /// means: skip this node, log the reason, keep every other node.
-fn validate_node(node: &ProxyNode) -> Result<(), String> {
+pub(crate) fn validate_node(node: &ProxyNode) -> Result<(), String> {
     normalized_host(&node.host)?;
     if node.port == 0 {
         return Err("missing server port".to_string());

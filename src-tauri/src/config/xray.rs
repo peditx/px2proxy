@@ -17,20 +17,25 @@ pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> R
         "policy": {
             "levels": {"0": {"handshake": 12, "connIdle": 900, "uplinkOnly": 2, "downlinkOnly": 2}}
         },
+        // Vivox (Overwatch voice) is excluded from sniff dest-override:
+        // rewriting its IP destination to bnxp*.vivox.com made the far
+        // end resolve/dial a different endpoint and the WS tunnel closed
+        // ~0.8s in (websocket: close sent), killing voice while game UDP
+        // worked. Keeping the original IP destination is conservative.
         "inbounds": [
             {
                 "listen": "127.0.0.1",
                 "port": socks_port,
                 "protocol": "socks",
                 "settings": {"udp": true, "auth": "noauth", "udpIPv6": true},
-                "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false}
+                "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false, "domainsExcluded": ["domain:vivox.com"]}
             },
             {
                 "listen": "127.0.0.1",
                 "port": http_port,
                 "protocol": "http",
                 "settings": {"allowTransparent": false},
-                "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false}
+                "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false, "domainsExcluded": ["domain:vivox.com"]}
             }
         ],
         "outbounds": [outbound(node)?]
@@ -232,8 +237,7 @@ fn stream_settings(f: &ManualProtocolFields, network: &str) -> Value {
         if !alpn.is_empty() {
             tls["alpn"] = json!(alpn);
         }
-        if f.allow_insecure == Some(true) {
-        }
+        if f.allow_insecure == Some(true) {}
         ss["tlsSettings"] = tls;
     }
     if security == "reality" {
@@ -333,7 +337,10 @@ mod tests {
         assert_eq!(cfg["inbounds"][0]["settings"]["udpIPv6"], true);
         let ob = &cfg["outbounds"][0];
         assert_eq!(ob["settings"]["flow"], "xtls-rprx-vision");
-        assert!(ob.get("mux").is_none(), "legacy mux is ignored by Xray 26.x");
+        assert!(
+            ob.get("mux").is_none(),
+            "legacy mux is ignored by Xray 26.x"
+        );
         assert_eq!(ob["settings"]["multiplex"]["enabled"], true);
         assert_eq!(ob["settings"]["multiplex"]["xudpConcurrency"], 16);
         assert_eq!(ob["settings"]["multiplex"]["xudpProxyUDP443"], "skip");
@@ -364,6 +371,19 @@ mod tests {
             .unwrap();
         let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
         assert!(cfg["outbounds"][0].get("mux").is_none());
+    }
+
+    #[test]
+    fn vivox_excluded_from_sniff_dest_override() {
+        let node = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&path=%2Fws&host=cdn.example.com&sni=example.com#V")
+            .unwrap().unwrap();
+        let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
+        for inbound in cfg["inbounds"].as_array().unwrap() {
+            assert_eq!(
+                inbound["sniffing"]["domainsExcluded"][0],
+                "domain:vivox.com"
+            );
+        }
     }
 
     #[test]
