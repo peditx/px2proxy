@@ -3,7 +3,16 @@ use crate::models::{ManualProtocolFields, ProtocolType, ProxyNode, ProxySettings
 use anyhow::Result;
 use serde_json::{json, Value};
 
-pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> Result<Value> {
+pub fn config(node: &ProxyNode, settings: &ProxySettings, socks_port: u16) -> Result<Value> {
+    // Same fast-fail as sing-box: a literal IPv6 server has no A-record
+    // fallback, so on an IPv4-only network Xray repeatedly dials an
+    // unreachable network and UDP associations die as "closed pipe"
+    // instead of the config failing once with a clear reason.
+    if settings.ipv6_protection
+        && node.host.trim().trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        anyhow::bail!("IPv6-only server address with IPv6 protection on: no IPv4 fallback");
+    }
     // Reality runs here (Xray), so validate here: a clear config error
     // instead of the core dying at startup with a buried Reality error.
     crate::config::validate_reality(node).map_err(anyhow::Error::msg)?;
@@ -400,6 +409,17 @@ mod tests {
             .unwrap();
         let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
         assert!(cfg["outbounds"][0].get("mux").is_none());
+    }
+
+    #[test]
+    fn ipv6_literal_server_fast_fails_with_protection_on() {
+        let node = parse_uri("vless://11111111-2222-3333-4444-555555555555@[2a01:4f8:1c1b:285::1]:8443?security=tls&type=xhttp&host=example.com&sni=example.com#V6")
+            .unwrap().unwrap();
+        let err = config(&node, &ProxySettings::default(), 2080).unwrap_err().to_string();
+        assert!(err.contains("IPv6-only"), "{err}");
+        let mut settings = ProxySettings::default();
+        settings.ipv6_protection = false;
+        assert!(config(&node, &settings, 2080).is_ok());
     }
 
     #[test]

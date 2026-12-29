@@ -938,6 +938,26 @@ fn config_multi_inner(
             );
             continue;
         }
+        // Literal IPv6 server + IPv6 protection: there is no hostname
+        // to fall back to an A record, so the core would dial the v6
+        // address and fail "invalid argument" on IPv4-only networks,
+        // repeatedly, in every probe round. Skip fast with a clear
+        // reason instead; turning protection off re-enables the node.
+        if settings.ipv6_protection
+            && node
+                .host
+                .trim()
+                .trim_matches(['[', ']'])
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok()
+        {
+            skip_node(
+                &mut skipped,
+                node,
+                "IPv6-only server address with IPv6 protection on: no IPv4 fallback".to_string(),
+            );
+            continue;
+        }
         // WireGuard is an endpoint in modern sing-box, not an outbound. The
         // tag stays the same, so route rules do not care which kind it is.
         let built = if node.protocol == ProtocolType::WireGuard {
@@ -945,19 +965,20 @@ fn config_multi_inner(
                 node,
                 &tag,
                 settings.ipv6_protection,
-                if tun { "bootstrap" } else { "local" },
+                // Always bootstrap, never "local": the Windows system
+                // resolver ignores the ipv4_only/prefer_ipv4 strategy and
+                // hands sing-box an AAAA first, which dials as
+                // "invalid argument" on IPv4-only networks with no
+                // fallback to the A record (field log 2026-12-29).
+                // Bootstrap is bare-IP DoH detoured direct, so the
+                // strategy is honoured in every mode.
+                "bootstrap",
             )
             .map(|ep| {
                 endpoints.push(ep);
             })
         } else {
-            outbound(
-                node,
-                &tag,
-                settings.ipv6_protection,
-                if tun { "bootstrap" } else { "local" },
-            )
-            .map(|ob| {
+            outbound(node, &tag, settings.ipv6_protection, "bootstrap").map(|ob| {
                 outbounds.push(ob);
             })
         };
@@ -1072,8 +1093,12 @@ fn config_multi_inner(
         // DNS query into the TUN, so "local" resolves through the tunnel it is
         // supposed to bootstrap. The pure-IP bootstrap server has no such
         // dependency (v2rayN's proven pattern).
+        // Bootstrap in every mode (see outbound resolver note): the
+        // local/system resolver does not honour the address-family
+        // strategy, so a v6-first answer dials "invalid argument"
+        // instead of falling back to IPv4.
         "default_domain_resolver": domain_resolver(
-            if tun { "bootstrap" } else { "local" },
+            "bootstrap",
             settings.ipv6_protection,
         ),
     });
@@ -2603,10 +2628,12 @@ fn outbound(node: &ProxyNode, tag: &str, ipv6_protection: bool, resolver: &str) 
     // ipv4_only: with IPv6 protection on, a server hostname resolving
     // to AAAA first must not waste the dial on a v6 timeout.
     base["connect_timeout"] = json!("10s");
-    // Server hostname resolution: bootstrap DoH in TUN mode (never the
-    // tunnel it creates), the system resolver outside TUN (no loop
-    // there). Strategy keeps a v6-first answer from wasting the dial
-    // when IPv6 protection rejects global v6 at the route level.
+    // Server hostname resolution: always bootstrap DoH (never the
+    // tunnel it creates, and never the system resolver, which ignores
+    // the family strategy and returns AAAA first on Windows).
+    // ipv4_only with protection on; prefer_ipv4 with it off, so a
+    // dual-stack server dials IPv4 first and only falls back to IPv6
+    // when there is no A record.
     base["domain_resolver"] = domain_resolver(resolver, ipv6_protection);
     Ok(base)
 }
@@ -4798,5 +4825,70 @@ mod tests {
             cfg["outbounds"][0]["tls"]["server_name"],
             "node.example.com"
         );
+    }
+
+    #[test]
+    fn non_tun_server_resolution_prefers_ipv4_via_bootstrap() {
+        // Field shape: WinDivert/probe (non-TUN) config, dual-stack
+        // server hostname, Windows dialled the AAAA and failed
+        // "invalid argument" with no IPv4 fallback because the local
+        // resolver ignores the family strategy.
+        let node = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@node.example.com:9443?security=tls#X",
+        )
+        .unwrap()
+        .unwrap();
+        let cfg = config(
+            &node,
+            &ProxySettings::default(),
+            2080,
+            false,
+            &Store::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["outbounds"][0]["domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+        );
+        assert_eq!(
+            cfg["route"]["default_domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+        );
+        // Protection off: prefer IPv4, IPv6 only as fallback.
+        let mut settings = ProxySettings::default();
+        settings.ipv6_protection = false;
+        let cfg = config(&node, &settings, 2080, false, &Store::default(), &[]).unwrap();
+        assert_eq!(
+            cfg["outbounds"][0]["domain_resolver"],
+            json!({"server": "bootstrap", "strategy": "prefer_ipv4"})
+        );
+        // Literal IPv6 server: no A-record fallback exists, so with
+        // protection on the node is skipped fast with a clear reason
+        // instead of repeated invalid-argument dials; off includes it.
+        let mut v6 = node.clone();
+        v6.host = "2a01:4f8:1c1b:20cb::1".to_string();
+        let multi = config_multi(
+            &[(v6.clone(), 2280)],
+            &[],
+            &v6.id,
+            &ProxySettings::default(),
+            false,
+            &Store::default(),
+            &[],
+        );
+        assert!(multi.included.is_empty());
+        assert_eq!(multi.skipped.len(), 1);
+        assert!(multi.skipped[0].1.contains("IPv6-only"));
+        let multi = config_multi(
+            &[(v6.clone(), 2280)],
+            &[],
+            &v6.id,
+            &settings,
+            false,
+            &Store::default(),
+            &[],
+        );
+        assert_eq!(multi.included, vec![v6.id.clone()]);
     }
 }

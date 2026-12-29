@@ -88,7 +88,13 @@ fn validate_node_gate(node: &ProxyNode) -> Result<(), String> {
         crate::config::engine_for_node(node),
         crate::models::CoreEngine::Xray | crate::models::CoreEngine::PattN
     ) {
-        crate::config::xray::config(node, &crate::models::ProxySettings::default(), 2080)
+        // Import must keep IPv6-literal configs: protection is a runtime
+        // setting the user can turn off, so only dry-run the shape here.
+        crate::config::xray::config(
+            node,
+            &crate::models::ProxySettings { ipv6_protection: false, ..Default::default() },
+            2080,
+        )
             .map_err(|e| format!("config {:?}: {e}", node.name))?;
     }
     Ok(())

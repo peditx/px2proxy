@@ -16,6 +16,18 @@ pub const STABILITY_ROUNDS: u32 = 5;
 const STABILITY_ROUND_GAP: Duration = Duration::from_millis(750);
 const UDP_STABILITY_PACKETS: u32 = 12;
 const UDP_STABILITY_INTERVAL: Duration = Duration::from_millis(500);
+/// Dead-config fast fail: this many opening SOCKS rounds failing with
+/// zero successes ends the test immediately (the IPv6
+/// "invalid argument" shape fails instantly in the core, yet the old
+/// test still burned all 5 rounds plus the 6 s UDP probe per config,
+/// so a 105-node subscription test crawled). One success anywhere
+/// disables fast fail: a flaky-but-alive config gets the full
+/// stability measurement and is judged unstable, not dead.
+const FAST_FAIL_ROUNDS: u32 = 2;
+
+fn should_fast_fail(failed_rounds: u32, successful_rounds: usize) -> bool {
+    successful_rounds == 0 && failed_rounds >= FAST_FAIL_ROUNDS
+}
 
 fn stability_verdict(
     round_medians: &[f64],
@@ -71,44 +83,69 @@ pub async fn probe_node(
     };
     if let Some(port) = running_socks_port {
         let round_timeout = timeout.min(Duration::from_secs(3));
-        let socks_rounds = async {
-            let mut medians = Vec::new();
-            let mut failed_samples = 0.0f64;
-            let mut last_err = String::new();
-            for round in 0..STABILITY_ROUNDS {
-                if round > 0 {
-                    tokio::time::sleep(STABILITY_ROUND_GAP).await;
-                }
-                match crate::health::probe_via_socks_stats(port, round_timeout).await {
-                    Ok(stats) => {
-                        medians.push(stats.median_ms);
-                        failed_samples += stats.loss_percent / 100.0
-                            * crate::health::RTT_SAMPLES as f64;
-                    }
-                    Err(e) => {
-                        last_err = format!("{e:#}");
-                        failed_samples += crate::health::RTT_SAMPLES as f64;
-                    }
-                }
-            }
-            let total = (STABILITY_ROUNDS as usize * crate::health::RTT_SAMPLES) as f64;
-            (medians, failed_samples * 100.0 / total, last_err)
-        };
-        let udp = async {
+        // Spawned so a dead config can abort the 6 s UDP probe and the
+        // exit lookup instead of waiting them out (fast fail below).
+        let udp_handle = tokio::spawn(async move {
             socks5::udp_stability_probe(port, UDP_STABILITY_PACKETS, UDP_STABILITY_INTERVAL)
                 .await
                 .ok()
-        };
+        });
         // Auto country grouping comes from the real exit IP through
         // this config, measured in parallel so the stability test does
         // not get longer. Failure keeps the previously detected value.
-        let exit = async {
+        let exit_handle = tokio::spawn(async move {
             crate::health::exit_info_via_socks(port, Duration::from_secs(5))
                 .await
                 .ok()
+        });
+        let tcping_handle = {
+            let host = node.host.clone();
+            let node_port = node.port;
+            tokio::spawn(async move {
+                crate::health::tcp_probe_stats(&host, node_port, timeout)
+                    .await
+                    .ok()
+                    .map(|stats| round_ms(stats.median_ms))
+            })
         };
-        let ((medians, socks_loss, last_err), udp, tcping_ms, exit) =
-            tokio::join!(socks_rounds, udp, tcping, exit);
+        let mut medians = Vec::new();
+        let mut failed_samples = 0.0f64;
+        let mut failed_rounds = 0u32;
+        let mut last_err = String::new();
+        for round in 0..STABILITY_ROUNDS {
+            if round > 0 {
+                tokio::time::sleep(STABILITY_ROUND_GAP).await;
+            }
+            match crate::health::probe_via_socks_stats(port, round_timeout).await {
+                Ok(stats) => {
+                    medians.push(stats.median_ms);
+                    failed_samples += stats.loss_percent / 100.0
+                        * crate::health::RTT_SAMPLES as f64;
+                }
+                Err(e) => {
+                    last_err = format!("{e:#}");
+                    failed_samples += crate::health::RTT_SAMPLES as f64;
+                    failed_rounds += 1;
+                    if should_fast_fail(failed_rounds, medians.len()) {
+                        break;
+                    }
+                }
+            }
+        }
+        let total = (STABILITY_ROUNDS as usize * crate::health::RTT_SAMPLES) as f64;
+        let socks_loss = failed_samples * 100.0 / total;
+        let (udp, exit) = if medians.is_empty() {
+            // Dead config: do not wait out the UDP/exit probes.
+            udp_handle.abort();
+            exit_handle.abort();
+            (None, None)
+        } else {
+            (
+                udp_handle.await.ok().flatten(),
+                exit_handle.await.ok().flatten(),
+            )
+        };
+        let tcping_ms = tcping_handle.await.ok().flatten();
         let (exit_ip, detected_country) = match exit {
             Some((ip, country)) => (Some(ip), country),
             None => (None, None),
@@ -200,6 +237,14 @@ mod stability_tests {
     #[test]
     fn sustained_udp_loss_is_unstable() {
         assert!(!stability_verdict(&[80.0, 82.0, 81.0, 83.0, 80.0], 0.0, udp(6)).0);
+    }
+
+    #[test]
+    fn dead_config_fast_fails_but_flaky_alive_does_not() {
+        assert!(!should_fast_fail(1, 0));
+        assert!(should_fast_fail(2, 0));
+        assert!(!should_fast_fail(2, 1));
+        assert!(!should_fast_fail(5, 3));
     }
 
     #[test]

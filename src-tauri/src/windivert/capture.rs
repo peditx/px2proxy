@@ -932,6 +932,24 @@ impl RuleSet {
             strip_aaaa,
             record: record.clone(),
         };
+        // 0. svchost.exe is the shared Windows DNS Client, not the
+        // originating app: a generic direct/custom verdict for it must
+        // not override a proxied domain/shunt route (field regression:
+        // updates.discord.com resolved Direct while Discord was Full).
+        if exe == Some("svchost.exe") {
+            if let Some(q) = qname {
+                if let Some((_, route)) = self.domain_route_for(q) {
+                    if route.tcp == Action::Proxy || route.udp == Action::Proxy {
+                        let socks = if udp && route.udp == Action::Proxy { route.socks_udp } else if route.tcp == Action::Proxy { route.socks_tcp } else { route.socks_udp };
+                        return verdict(Decision::new(Action::Proxy, socks), route.tcp != Action::Direct);
+                    }
+                }
+                if let Some(route) = self.shunt_dns_route_for(q) {
+                    let socks = if udp && route.udp == Action::Proxy { route.socks_udp } else if route.tcp == Action::Proxy { route.socks_tcp } else { route.socks_udp };
+                    return verdict(Decision::new(Action::Proxy, socks), true);
+                }
+            }
+        }
         // 1. Explicit per-app rule.
         if let Some(name) = exe {
             if let Some(r) = self.exes.get(name) {
@@ -4264,6 +4282,14 @@ mod tests {
         assert_eq!(
             dns(Some("shunt.exe"), None, false).decision.action,
             Action::Proxy
+        );
+        // svchost is the shared resolver: even a generic direct rule for
+        // it must not make a proxied service domain resolve Direct.
+        let mut svc_rules = rules.clone();
+        svc_rules.exes.insert("svchost.exe".into(), svc_rules.exes["direct.exe"].clone());
+        assert_eq!(
+            svc_rules.dns_decision(Some("svchost.exe"), Some("updates.youtube.com"), resolver, true).decision,
+            Decision::new(Action::Proxy, Some(node_b))
         );
         // No app rule: a domain-service name hijacks through that
         // service's node and learns under the route key.
