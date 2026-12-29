@@ -9,7 +9,8 @@ export type ServiceCategory =
   | 'nvidia'
   | 'daw'
   | 'video'
-  | 'financial';
+  | 'financial'
+  | 'cs2markets';
 
 export type GameGenre =
   | 'fps'

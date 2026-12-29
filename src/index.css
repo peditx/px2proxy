@@ -169,6 +169,7 @@
   height: 100vh; /* fallback for engines without svh/dvh */
   height: 100svh;
   height: 100dvh;
+  height: var(--app-height, 100dvh);
   overflow-x: hidden;
 }
 
@@ -187,15 +188,8 @@
    versions whose home-screen apps don't match display-mode; the media
    query is the no-JS-class backup. Keep the two blocks in sync. */
 @media (display-mode: standalone) {
-  html, body, #root {
-    height: 100%;
-  }
-  .app-shell {
-    position: fixed;
-    inset: 0;
-    width: auto;
-    height: auto;
-  }
+  html, body, #root { height: 100%; }
+  .app-shell { position: fixed; top:0; left:0; right:0; width:auto; height: var(--app-height, 100dvh); min-height: 100lvh; }
 }
 html.standalone,
 html.standalone body,
@@ -204,9 +198,10 @@ html.standalone #root {
 }
 html.standalone .app-shell {
   position: fixed;
-  inset: 0;
+  top: 0; left: 0; right: 0;
   width: auto;
-  height: auto;
+  height: var(--app-height, 100dvh);
+  min-height: 100lvh;
 }
 
 /* Header owns the top safe area (once): its background paints under the

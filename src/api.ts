@@ -405,8 +405,8 @@ export const api = {
   cacheIcons: (entries: IconCacheEntry[], force: boolean) =>
     invoke<Record<string, string>>('cache_icons', { entries, force }),
 
-  fetchArtwork: (id: string, urls: string[], wikiTitle?: string) =>
-    invoke<string | null>('fetch_artwork', { id, urls, wikiTitle: wikiTitle ?? null }),
+  fetchArtwork: (id: string, urls: string[], wikiTitle?: string, name?: string, domain?: string, steamAppId?: number) =>
+    invoke<string | null>('fetch_artwork', { id, urls, wikiTitle: wikiTitle ?? null, name: name ?? null, domain: domain ?? null, steamAppId: steamAppId ?? null }),
   getCustomArtwork: () => invoke<Record<string,{icon?:string;poster?:string}>>('get_custom_artwork'),
   setCustomArtwork: (id:string,kind:'icon'|'poster',dataBase64:string|null,url:string|null) =>
     invoke<string>('set_custom_artwork',{id,kind,dataBase64,url}),

@@ -51,6 +51,7 @@ import {
   siModrinth,
   siObsstudio,
   siOllama,
+  siOpencode,
   siPandora,
   siPatreon,
   siPerplexity,
@@ -147,6 +148,7 @@ const SIMPLE_ICON_MAP: Record<string, SimpleIconDef> = {
   modrinth: siModrinth,
   obsstudio: siObsstudio,
   ollama: siOllama,
+  opencode: siOpencode,
   pandora: siPandora,
   patreon: siPatreon,
   perplexity: siPerplexity,
@@ -199,6 +201,7 @@ export const FIXED_ICON_KEYS = new Set([
   // Video editing: Adobe/CapCut marks are not in simple-icons, render offline
   'capcut', 'premierepro', 'aftereffects', 'photoshop', 'illustrator', 'creativecloud', 'davinciresolve', 'vegaspro', 'sonycatalyst', 'filmora', 'camtasia', 'obsstudio',
   'binance','okx','bybit','kucoin','coinbase','kraken','tradingview','bitget','mexc','gateio','metatrader','ctrader',
+  'tradeit','skinsmonkey','csfloat','skinport','dmarket','skinbaron','waxpeer','bitskins','csmoney','skinswap','gamerpay','marketcsgo','shadowpay','lisskins','buff163',
 ]);
 
 const VIDEO_ICON_KEYS = new Set([
@@ -239,6 +242,21 @@ const MONOGRAM_ICONS: Record<string, { text: string; bg: string; fg: string }> =
   gateio: { text: 'Gt', bg: '#0A1633', fg: '#6E9BFF' },
   metatrader: { text: 'MT', bg: '#0E2A12', fg: '#4CAF50' },
   ctrader: { text: 'cT', bg: '#0A2018', fg: '#00C853' },
+  tradeit: { text: 'Ti', bg: '#06281A', fg: '#00E676' },
+  skinsmonkey: { text: 'SM', bg: '#2A2100', fg: '#FFC107' },
+  csfloat: { text: 'CF', bg: '#082A3A', fg: '#4FC3F7' },
+  skinport: { text: 'Sp', bg: '#062A25', fg: '#00BFA5' },
+  dmarket: { text: 'DM', bg: '#1D1040', fg: '#B39DDB' },
+  skinbaron: { text: 'SB', bg: '#33150C', fg: '#FFAB91' },
+  waxpeer: { text: 'Wx', bg: '#2A2100', fg: '#FFCA28' },
+  bitskins: { text: 'BS', bg: '#082A3A', fg: '#29B6F6' },
+  csmoney: { text: 'CM', bg: '#0D2A12', fg: '#66BB6A' },
+  skinswap: { text: 'Sw', bg: '#2A0D30', fg: '#CE93D8' },
+  gamerpay: { text: 'GP', bg: '#062A25', fg: '#4DB6AC' },
+  marketcsgo: { text: 'MC', bg: '#330D0D', fg: '#EF9A9A' },
+  shadowpay: { text: 'Sh', bg: '#111A3A', fg: '#9FA8DA' },
+  lisskins: { text: 'LS', bg: '#2A1A00', fg: '#FFA726' },
+  buff163: { text: 'Bf', bg: '#33150C', fg: '#FFAB91' },
 };
 
 const FixedIcon: React.FC<{ logoKey: string; className: string }> = ({ logoKey, className }) => {
@@ -349,6 +367,7 @@ export function guessDomainFromName(name: string): string {
     chatgpt: 'chatgpt.com',
     openai: 'openai.com',
     claude: 'claude.ai',
+    opencode: 'opencode.ai',
     muse: 'muse.ai',
     antigravity: 'antigravity.google',
     'fl studio': 'image-line.com',
@@ -407,6 +426,8 @@ export function resolveAutoIconCandidates(options: {
     );
     urls.push(
       `https://cdn.cloudflare.steamstatic.com/steam/apps/${options.steamAppId}/capsule_184x69.jpg`,
+      `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${options.steamAppId}/capsule_231x87.jpg`,
+      `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${options.steamAppId}/logo.png`,
     );
   }
   if (options.iconSlug?.trim()) {
@@ -416,7 +437,10 @@ export function resolveAutoIconCandidates(options: {
   if (domain && domain.includes('.')) {
     const cleanHost = domain.replace(/^https?:\/\//i, '').split('/')[0];
     urls.push(`https://www.google.com/s2/favicons?domain=${encodeURIComponent(cleanHost)}&sz=128`);
+    urls.push(`https://logo.clearbit.com/${encodeURIComponent(cleanHost)}?size=256`);
+    urls.push(`https://icons.duckduckgo.com/ip3/${encodeURIComponent(cleanHost)}.ico`);
     urls.push(`https://icon.horse/icon/${encodeURIComponent(cleanHost)}`);
+    urls.push(`https://${cleanHost}/favicon.ico`);
   }
   return Array.from(new Set(urls));
 }

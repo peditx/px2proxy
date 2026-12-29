@@ -344,6 +344,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       daw: 'Music Production',
       video: 'Video Editing',
       financial: 'Financial',
+      cs2markets: 'CS2 Markets',
     },
     apps: {
       title: 'Apps, Games & Services',
@@ -652,6 +653,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       daw: 'تولید موسیقی (DAW)',
       video: 'ویرایش ویدیو',
       financial: 'مالی و ترید',
+      cs2markets: 'مارکت‌های CS2',
     },
     apps: {
       title: 'بازی‌ها، دیسکورد و سرویس‌ها',
@@ -960,6 +962,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       daw: 'Музыкальное производство',
       video: 'Видеомонтаж',
       financial: 'Финансы',
+      cs2markets: 'Рынки CS2',
     },
     apps: {
       title: 'Игры, Discord и сервисы',
@@ -1268,6 +1271,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       daw: '音乐制作',
       video: '视频剪辑',
       financial: '金融',
+      cs2markets: 'CS2 市场',
     },
     apps: {
       title: '游戏、Discord 与应用',

@@ -14,7 +14,9 @@ test('iOS PWA viewport and standalone sizing', () => {
   assert.match(css, /height: 100dvh/);
   assert.match(css, /@media \(display-mode: standalone\)/);
   assert.match(css, /html\.standalone \.app-shell/);
-  assert.match(css, /position: fixed;\s+inset: 0/);
+  assert.match(css, /--app-height/);
+  assert.match(html, /visualViewport/);
+  assert.match(html, /screen\.height/);
 });
 
 test('safe areas applied once and no horizontal overflow', () => {

@@ -992,7 +992,7 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     udpRecommended: false,
   },
 
-  // ===== AI SERVICES (22) =====
+  // ===== AI SERVICES (23) =====
   {
     id: 'muse',
     name: 'Muse (Meta)',
@@ -1032,8 +1032,15 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     category: 'ai',
     logoKey: 'claude',
     brandColor: '#D97757',
-    executables: ['Claude.exe'],
-    domains: ['claude.ai', 'anthropic.com'],
+    executables: ['claude.exe', 'Claude.exe', 'cowork-svc.exe'],
+    domains: [
+      'claude.ai',
+      'anthropic.com',
+      'claude.com',
+      'claude.app',
+      'claudeusercontent.com',
+      'claudemcpcontent.com',
+    ],
     iconSlug: 'claude',
   },
   {
@@ -1107,6 +1114,18 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
     executables: ['Cursor.exe'],
     domains: ['cursor.com', 'api2.cursor.sh'],
     iconSlug: 'cursor',
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    category: 'ai',
+    logoKey: 'opencode',
+    brandColor: '#111318',
+    executables: ['opencode.exe', 'OpenCode.exe', 'opencode-desktop.exe'],
+    domains: ['opencode.ai'],
+    iconUrl: 'https://opencode.ai/favicon.ico',
+    iconSlug: 'opencode',
+    bannerUrl: 'https://opencode.ai/files/site/og/home-98637499f6.png',
   },
   {
     id: 'windsurf',
@@ -1865,6 +1884,22 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
   { id:'metatrader4', name:'MetaTrader 4', category:'financial', logoKey:'metatrader', brandColor:'#2E7D32', executables:['terminal.exe','metaeditor.exe'], domains:['metatrader4.com','mql5.com','metaquotes.net'] },
   { id:'metatrader5', name:'MetaTrader 5', category:'financial', logoKey:'metatrader', brandColor:'#1565C0', executables:['terminal64.exe','metaeditor64.exe'], domains:['metatrader5.com','mql5.com','metaquotes.net'] },
   { id:'ctrader', name:'cTrader', category:'financial', logoKey:'ctrader', brandColor:'#00A651', executables:['cTrader.exe','cAlgo.exe'], domains:['ctrader.com','spotware.com'] },
+  // ===== CS2 SKIN MARKETS — websites only, domain routing, official artwork =====
+  { id:'tradeit', name:'Tradeit.gg', category:'cs2markets', logoKey:'tradeit', brandColor:'#00E676', executables:[], websiteOnly:true, domains:['tradeit.gg'], iconUrl:'https://tradeit.gg/favicon.ico', bannerUrl:'https://tradeit.gg/tradeit-meta.webp' },
+  { id:'skinsmonkey', name:'SkinsMonkey', category:'cs2markets', logoKey:'skinsmonkey', brandColor:'#FFC107', executables:[], websiteOnly:true, domains:['skinsmonkey.com'], iconUrl:'https://skinsmonkey.com/favicon.ico', bannerUrl:'https://skinsmonkey.com/og_image.png' },
+  { id:'csfloat', name:'CSFloat', category:'cs2markets', logoKey:'csfloat', brandColor:'#4FC3F7', executables:[], websiteOnly:true, domains:['csfloat.com'], iconUrl:'https://csfloat.com/assets/icons/apple-touch-icon.png?v=2' },
+  { id:'skinport', name:'Skinport', category:'cs2markets', logoKey:'skinport', brandColor:'#00BFA5', executables:[], websiteOnly:true, domains:['skinport.com'], iconUrl:'https://skinport.com/favicon.ico' },
+  { id:'dmarket', name:'DMarket', category:'cs2markets', logoKey:'dmarket', brandColor:'#7C4DFF', executables:[], websiteOnly:true, domains:['dmarket.com','cdn-mp.dmarket.com'], iconUrl:'https://cdn-mp.dmarket.com/prod/v2-118-11/assets/img/fav.ico', bannerUrl:'https://dmarket.com/assets/img/d-market.png' },
+  { id:'skinbaron', name:'SkinBaron', category:'cs2markets', logoKey:'skinbaron', brandColor:'#FF7043', executables:[], websiteOnly:true, domains:['skinbaron.de'], iconUrl:'https://skinbaron.de/favicon.png', bannerUrl:'https://skinbaron.de/assets/img/og-image-en.jpg' },
+  { id:'waxpeer', name:'Waxpeer', category:'cs2markets', logoKey:'waxpeer', brandColor:'#FFCA28', executables:[], websiteOnly:true, domains:['waxpeer.com'], iconUrl:'https://waxpeer.com/apple-touch-icon.png', bannerUrl:'https://waxpeer.com/preview.png' },
+  { id:'bitskins', name:'BitSkins', category:'cs2markets', logoKey:'bitskins', brandColor:'#29B6F6', executables:[], websiteOnly:true, domains:['bitskins.com'], iconUrl:'https://bitskins.com/logo.svg' },
+  { id:'csmoney', name:'CS.MONEY', category:'cs2markets', logoKey:'csmoney', brandColor:'#66BB6A', executables:[], websiteOnly:true, domains:['cs.money'], iconUrl:'https://cs.money/favicon.ico' },
+  { id:'skinswap', name:'SkinSwap', category:'cs2markets', logoKey:'skinswap', brandColor:'#AB47BC', executables:[], websiteOnly:true, domains:['skinswap.com'], iconUrl:'https://skinswap.com/favicon.ico' },
+  { id:'gamerpay', name:'GamerPay', category:'cs2markets', logoKey:'gamerpay', brandColor:'#26A69A', executables:[], websiteOnly:true, domains:['gamerpay.gg'], iconUrl:'https://gamerpay.gg/favicon.ico' },
+  { id:'marketcsgo', name:'Market.CSGO', category:'cs2markets', logoKey:'marketcsgo', brandColor:'#EF5350', executables:[], websiteOnly:true, domains:['market.csgo.com'], iconUrl:'https://market.csgo.com/favicon.ico', bannerUrl:'https://market.csgo.com/ru/assets/img/market-snippet.png' },
+  { id:'shadowpay', name:'ShadowPay', category:'cs2markets', logoKey:'shadowpay', brandColor:'#5C6BC0', executables:[], websiteOnly:true, domains:['shadowpay.com'], iconUrl:'https://shadowpay.com/favicon.ico', bannerUrl:'https://shadowpay.com/og-image.png?v=1' },
+  { id:'lisskins', name:'LIS-SKINS', category:'cs2markets', logoKey:'lisskins', brandColor:'#FFA726', executables:[], websiteOnly:true, domains:['lis-skins.com'], iconUrl:'https://lis-skins.com/favicon.ico' },
+  { id:'buff163', name:'BUFF163', category:'cs2markets', logoKey:'buff163', brandColor:'#FF8A65', executables:[], websiteOnly:true, domains:['buff.163.com','market.fp.ps.netease.com'], iconUrl:'https://market.fp.ps.netease.com/file/59b156975e6027bce06e8f6ceTyFGdsj', bannerUrl:'https://market.fp.ps.netease.com/file/6391b1f3672a526e9f383c56lhtp2qta04' },
 ];
 
 export const GAME_GENRES: Record<string, import('../types/proxy').GameGenre> = {

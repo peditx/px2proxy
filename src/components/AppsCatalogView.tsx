@@ -70,6 +70,7 @@ const CATEGORY_ORDER: Array<'all' | 'favorites' | ServiceCategory> = [
   'daw',
   'video',
   'financial',
+  'cs2markets',
   'discord',
   'social',
 ];
@@ -83,10 +84,17 @@ const GENRE_ORDER: Array<'all' | GameGenre> = [
 export function bannerCandidates(app: ServiceApp): string[] {
   const steam = app.steamAppId
     ? [
+        // SteamDB artwork is served from these same Steam CDNs; try every
+        // CDN host + asset variant so one blocked host never empties a card.
         `https://cdn.cloudflare.steamstatic.com/steam/apps/${app.steamAppId}/header.jpg`,
         `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/header.jpg`,
+        `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/header.jpg`,
+        `https://cdn.akamai.steamstatic.com/steam/apps/${app.steamAppId}/header.jpg`,
         `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/capsule_616x353.jpg`,
+        `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/capsule_616x353.jpg`,
         `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/library_hero.jpg`,
+        `https://cdn.cloudflare.steamstatic.com/steam/apps/${app.steamAppId}/library_hero.jpg`,
+        `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/library_600x900.jpg`,
         `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app.steamAppId}/capsule_231x87.jpg`,
       ]
     : [];
@@ -128,20 +136,20 @@ const AppBanner: React.FC<{ app: ServiceApp; customIcon?: string; customPoster?:
   }
   const exhausted = idx >= candidates.length;
   useEffect(() => {
-    if (!exhausted || wikiTried || !app.wikiTitle) return;
+    if (!exhausted || wikiTried) return;
     let live = true;
-    wikiArtwork(app.wikiTitle).then((u) => { if (live) { setWikiUrl(u); setWikiTried(true); } });
+    wikiArtwork(app.wikiTitle ?? app.name).then((u) => { if (live) { setWikiUrl(u); setWikiTried(true); } });
     return () => { live = false; };
-  }, [exhausted, wikiTried, app.wikiTitle]);
+  }, [exhausted, wikiTried, app.wikiTitle, app.name]);
   const directUrl = candidates[idx] ?? (wikiTried ? wikiUrl ?? undefined : undefined);
-  const allDirectFailed = exhausted && (!app.wikiTitle || (wikiTried && !wikiUrl));
+  const allDirectFailed = exhausted && wikiTried && !wikiUrl;
   // One backend retry on the other path(s): direct <-> via active proxy.
   // Guarded by backendTried so it never loops; success is disk-cached.
   useEffect(() => {
     if (!allDirectFailed || backendTried) return;
     setBackendTried(true);
     let live = true;
-    api.fetchArtwork(app.id, candidates, app.wikiTitle)
+    api.fetchArtwork(app.id, candidates, app.wikiTitle ?? app.name, app.name, app.domains[0], app.steamAppId)
       .then((u) => { if (live && u) setBackendUrl(u); })
       .catch(() => { /* designed poster stays */ });
     return () => { live = false; };
@@ -404,6 +412,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
       daw: 0,
       video: 0,
       financial: 0,
+      cs2markets: 0,
     };
     for (const s of services) counts[s.category] += 1;
     return counts;
@@ -1079,7 +1088,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
                     onChange={(e) => setNewCategory(e.target.value as ServiceCategory)}
                     className="mt-1 h-9 w-full rounded-lg border border-[#232B36] bg-[#0B0D10] px-3 text-xs text-[#F1F5F9] focus:border-[#A3E635] focus:outline-none"
                   >
-                    {(['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'financial', 'social'] as ServiceCategory[]).map(
+                    {(['games', 'discord', 'launchers', 'consoles', 'nvidia', 'ai', 'music', 'daw', 'video', 'financial', 'cs2markets', 'social'] as ServiceCategory[]).map(
                       (cat) => (
                         <option key={cat} value={cat}>
                           {t.categories[cat]}

@@ -7,7 +7,7 @@ test('every game has banner candidates or a designed poster fallback path', () =
   for (const app of DEFAULT_SERVICES.filter((a) => a.category === 'games')) {
     // Steam games get the full CDN chain; non-Steam games get a verified
     // official banner or fall through to PosterFallback (logo+name).
-    if (app.steamAppId) assert.ok(bannerCandidates(app).length >= 5, app.id);
+    if (app.steamAppId) assert.ok(bannerCandidates(app).length >= 10, app.id);
     // Non-Steam games must have the alternate artwork DB (Wikipedia) so
     // poster/icon never depend on a single official CDN.
     else assert.ok(app.wikiTitle, app.id);
@@ -52,5 +52,13 @@ test('website-only entries never carry executables; empty-exe entries are marked
       assert.ok(app.domains.length > 0, app.id);
     }
     if (app.executables.length === 0) assert.equal(app.websiteOnly, true, app.id);
+  }
+});
+
+test('every catalog entry has an icon source chain', async () => {
+  const { resolveAutoIconCandidates } = await import('../components/ServiceLogo');
+  for (const app of DEFAULT_SERVICES) {
+    const c = resolveAutoIconCandidates({ name: app.name, domain: app.domains[0], iconUrl: app.iconUrl, iconSlug: app.iconSlug, steamAppId: app.steamAppId });
+    assert.ok(c.length >= 3, app.id);
   }
 });

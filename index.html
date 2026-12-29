@@ -22,6 +22,10 @@
       ) {
         document.documentElement.classList.add('standalone');
       }
+      var setH=function(){var h=Math.max(window.innerHeight||0,(window.visualViewport&&window.visualViewport.height)||0);if(document.documentElement.classList.contains('standalone'))h=Math.max(h,window.screen.height||0);document.documentElement.style.setProperty('--app-height',h+'px');};
+      setH();window.addEventListener('resize',setH);window.addEventListener('orientationchange',function(){setTimeout(setH,50);setTimeout(setH,300);});if(window.visualViewport)window.visualViewport.addEventListener('resize',setH);
+      if(false){
+      }
     </script>
     <meta name="mobile-web-app-capable" content="yes" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />

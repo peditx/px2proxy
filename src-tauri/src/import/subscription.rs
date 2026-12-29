@@ -7,10 +7,10 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 
 const MAX_BODY: usize = 16 * 1024 * 1024; // 16 MB (large panels exceed 2 MB)
-const FETCH_TIMEOUT_SECS: u64 = 35; // per attempt; a stalled UA must not hang import
-const CONNECT_TIMEOUT_SECS: u64 = 15;
-const READ_TIMEOUT_SECS: u64 = 20; // max gap between body chunks
-const MAX_ATTEMPTS: u32 = 2;
+const FETCH_TIMEOUT_SECS: u64 = 15; // per UA, raced in parallel
+const CONNECT_TIMEOUT_SECS: u64 = 8;
+const READ_TIMEOUT_SECS: u64 = 10; // max gap between body chunks
+const MAX_ATTEMPTS: u32 = 1; // parallel UA race replaces sequential retries
 
 fn backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs(match attempt {
@@ -83,34 +83,42 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
         bail!("subscription URL must be http(s)");
     }
     let host = parsed.host_str().unwrap_or("?").to_string();
-    let mut last_err: Option<anyhow::Error> = None;
+    // Race every UA in parallel: panels that hang one UA (sing-box)
+    // or answer another slowly (v2rayN) must not serialise import
+    // behind 35s timeouts. First successful body wins; losers abort.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+    let mut handles = Vec::new();
     for kind in ua_candidates(ua) {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .read_timeout(std::time::Duration::from_secs(READ_TIMEOUT_SECS))
-            .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::limited(20))
-            .user_agent(user_agent_for(kind))
-            .build()
-            .context("build subscription HTTP client")?;
-        for attempt in 1..=MAX_ATTEMPTS {
-            match fetch_once(&client, url, &host).await {
-                Ok(v) => return Ok(v),
-                Err((e, transient, timed_out)) => {
-                    log::warn!(
-                        "subscription fetch ({}) attempt {attempt}/{MAX_ATTEMPTS} failed: {}",
-                        user_agent_for(kind),
-                        error_chain(&e)
-                    );
-                    last_err = Some(e);
-                    // A stalled/rejected UA will not heal on retry:
-                    // move straight to the next candidate UA.
-                    if timed_out || !transient || attempt == MAX_ATTEMPTS {
-                        break;
-                    }
-                    tokio::time::sleep(backoff(attempt)).await;
-                }
+        let tx = tx.clone();
+        let url = url.to_string();
+        let host = host.clone();
+        handles.push(tokio::spawn(async move {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .read_timeout(std::time::Duration::from_secs(READ_TIMEOUT_SECS))
+                .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
+                .redirect(reqwest::redirect::Policy::limited(20))
+                .user_agent(user_agent_for(kind))
+                .build();
+            let result = match client {
+                Ok(c) => fetch_once(&c, &url, &host).await.map_err(|(e, _, _)| e),
+                Err(e) => Err(anyhow::Error::new(e).context("build subscription HTTP client")),
+            };
+            let _ = tx.send((kind, result)).await;
+        }));
+    }
+    drop(tx);
+    let mut last_err: Option<anyhow::Error> = None;
+    while let Some((kind, result)) = rx.recv().await {
+        match result {
+            Ok(v) => {
+                for h in &handles { h.abort(); }
+                return Ok(v);
+            }
+            Err(e) => {
+                log::warn!("subscription fetch ({}) failed: {}", user_agent_for(kind), error_chain(&e));
+                last_err = Some(e);
             }
         }
     }

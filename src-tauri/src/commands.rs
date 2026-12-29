@@ -4311,6 +4311,27 @@ pub async fn cache_icons(
 }
 
 
+fn og_image(html: &str) -> Option<String> {
+    for needle in ["og:image\" content=\"", "og:image' content='", "content=\"", ] {
+        if needle.starts_with("og:image") {
+            if let Some(pos) = html.find(needle) {
+                let rest = &html[pos + needle.len()..];
+                let end = rest.find(['"', '\''])?;
+                let u = &rest[..end];
+                if u.starts_with("http") || u.starts_with("//") || u.starts_with('/') { return Some(u.to_string()); }
+            }
+        }
+    }
+    // content-before-property ordering
+    if let Some(pos) = html.find("og:image") {
+        let start = html[..pos].rfind("content=\"")?;
+        let rest = &html[start + 9..];
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_string());
+    }
+    None
+}
+
 /// Artwork retry: the webview <img> load already tried one path (direct, or
 /// via the Windows system proxy when that is on). When every candidate
 /// failed there, fetch once more from the backend on BOTH paths — direct
@@ -4324,6 +4345,9 @@ pub async fn fetch_artwork(
     id: String,
     urls: Vec<String>,
     wiki_title: Option<String>,
+    name: Option<String>,
+    domain: Option<String>,
+    steam_app_id: Option<u64>,
 ) -> Result<Option<String>, String> {
     let dir = state.data_dir.join("banners");
     std::fs::create_dir_all(&dir).map_err(err)?;
@@ -4361,6 +4385,44 @@ pub async fn fetch_artwork(
                 }
             }
         }
+        // SteamDB page og:image (keyless; SteamGridDB API needs a key, so
+        // it is only used when PX2PROXY_STEAMGRIDDB_KEY is set in env).
+        if let Some(app_id) = steam_app_id {
+            let page = format!("https://steamdb.info/app/{app_id}/");
+            if let Ok(resp) = client.get(&page).send().await {
+                if let Ok(html) = resp.text().await {
+                    if let Some(u) = og_image(&html) { urls_try.push(u); }
+                }
+            }
+            if let Ok(key) = std::env::var("PX2PROXY_STEAMGRIDDB_KEY") {
+                if !key.trim().is_empty() {
+                    let api = format!("https://www.steamgriddb.com/api/v2/grids/steam/{app_id}?dimensions=920x430,460x215&types=static");
+                    if let Ok(resp) = client.get(&api).bearer_auth(key.trim()).send().await {
+                        if let Ok(j) = resp.json::<serde_json::Value>().await {
+                            if let Some(arr) = j["data"].as_array() {
+                                for item in arr.iter().take(3) {
+                                    if let Some(u) = item["url"].as_str() { urls_try.push(u.to_string()); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Official site og:image as poster source for non-game apps.
+        if let Some(d) = &domain {
+            let host = d.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("");
+            if host.contains('.') {
+                if let Ok(resp) = client.get(format!("https://{host}/")).send().await {
+                    if let Ok(html) = resp.text().await {
+                        if let Some(u) = og_image(&html) {
+                            urls_try.push(if u.starts_with("https://") { u } else if u.starts_with("//") { format!("https:{u}") } else { format!("https://{host}/{}", u.trim_start_matches('/')) });
+                        }
+                    }
+                }
+            }
+        }
+        let _ = &name;
         for url in &urls_try {
             if !url.starts_with("https://") { continue; }
             let Ok(resp) = client.get(url.as_str()).send().await else { continue };

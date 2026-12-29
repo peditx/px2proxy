@@ -1608,7 +1608,7 @@ async fn dispatch(
             commands::cache_icons(state, arg(args, "entries")?, arg(args, "force")?).await?,
         ),
         "fetch_artwork" => to_value(
-            commands::fetch_artwork(state, arg(args, "id")?, arg(args, "urls")?, arg(args, "wikiTitle")?).await?,
+            commands::fetch_artwork(state, arg(args, "id")?, arg(args, "urls")?, opt_arg(args, "wikiTitle")?, opt_arg(args, "name")?, opt_arg(args, "domain")?, opt_arg(args, "steamAppId")?).await?,
         ),
         "get_custom_artwork" => to_value(commands::get_custom_artwork(state).await?),
         "set_custom_artwork" => to_value(commands::set_custom_artwork(state, arg(args,"id")?, arg(args,"kind")?, arg(args,"dataBase64")?, arg(args,"url")?).await?),
