@@ -218,6 +218,7 @@ export interface ProbeResult {
   ok: boolean;
   udpOk: boolean;
   error: string | null;
+  tcpingMs: number | null;
 }
 
 export interface DetectedApp {

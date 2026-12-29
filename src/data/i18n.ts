@@ -116,6 +116,8 @@ export interface TranslationDict {
     pingPoor: string;
     pingUntested: string;
     pingTimeout: string;
+    realPing: string;
+    tcping: string;
   };
   routes: {
     title: string;
@@ -405,7 +407,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, SOCKS5 & HTTP.',
       allRegions: 'All Regions',
       importUri: 'Import URI',
-      probeLatency: 'Ping all',
+      probeLatency: 'Real ping (through config)',
       probing: 'Testing...',
       select: 'Use',
       selected: 'Active',
@@ -428,6 +430,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingPoor: 'Poor · >200 ms',
       pingUntested: 'Not tested yet',
       pingTimeout: 'Timeout / unreachable',
+      realPing: 'Real ping (SOCKS)',
+      tcping: 'TCPing (server only)',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -715,7 +719,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       subtitle: 'VLESS، VMess، Hysteria 2، Trojan، WireGuard، SOCKS5 و HTTP.',
       allRegions: 'همه مناطق',
       importUri: 'افزودن لینک',
-      probeLatency: 'تست پینگ',
+      probeLatency: 'تست واقعی پینگ',
       probing: 'در حال تست...',
       select: 'انتخاب',
       selected: 'فعال',
@@ -738,6 +742,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingPoor: 'ضعیف · بیش از ۲۰۰ میلی‌ثانیه',
       pingUntested: 'هنوز تست نشده',
       pingTimeout: 'تایم‌اوت / در دسترس نیست',
+      realPing: 'پینگ واقعی (SOCKS)',
+      tcping: 'TCPing (فقط سرور)',
     },
     routes: {
       title: 'مسیرهای اسپلیت و خروجی JSON',
@@ -1025,7 +1031,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       subtitle: 'VLESS, VMess, Hysteria 2, Trojan, WireGuard, SOCKS5 и HTTP.',
       allRegions: 'Все регионы',
       importUri: 'Импорт URI',
-      probeLatency: 'Пинг всех',
+      probeLatency: 'Реальный пинг',
       probing: 'Проверка...',
       select: 'Выбрать',
       selected: 'Активен',
@@ -1048,6 +1054,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingPoor: 'Poor · >200 ms',
       pingUntested: 'Not tested yet',
       pingTimeout: 'Timeout / unreachable',
+      realPing: 'Real ping (SOCKS)',
+      tcping: 'TCPing (server only)',
     },
     routes: {
       title: 'Маршруты и экспорт JSON',
@@ -1335,7 +1343,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       subtitle: '支持 VLESS、VMess、Hysteria 2、Trojan、WireGuard、SOCKS5 与 HTTP。',
       allRegions: '全部地区',
       importUri: '导入链接',
-      probeLatency: '全部测速',
+      probeLatency: '真实延迟测试',
       probing: '测试中...',
       select: '使用',
       selected: '当前',
@@ -1358,6 +1366,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingPoor: 'Poor · >200 ms',
       pingUntested: 'Not tested yet',
       pingTimeout: 'Timeout / unreachable',
+      realPing: 'Real ping (SOCKS)',
+      tcping: 'TCPing (server only)',
     },
     routes: {
       title: '分流规则与 JSON 导出',

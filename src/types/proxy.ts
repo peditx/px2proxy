@@ -199,6 +199,8 @@ export interface ProxyNode {
   lossPercent: number;
   loadPercent: number;
   gamingReady: boolean;
+  latencyE2e?: boolean;
+  tcpingMs?: number;
   source?: ImportSource;
   subscriptionId?: string;
   uri?: string;

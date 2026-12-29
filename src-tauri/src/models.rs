@@ -309,6 +309,15 @@ pub struct ProxyNode {
     pub loss_percent: f64,
     pub load_percent: f64,
     pub gaming_ready: bool,
+    /// True only when latency/loss came from a real end-to-end SOCKS
+    /// probe. Legacy direct-TCPing values deserialize as false and are
+    /// cleared by store migration instead of showing fake green.
+    #[serde(default)]
+    pub latency_e2e: bool,
+    /// Direct TCP connect RTT to the server only. Displayed neutrally;
+    /// never drives colour, grouping or gaming readiness.
+    #[serde(default)]
+    pub tcping_ms: f64,
     #[serde(default)]
     pub source: Option<ImportSource>,
     #[serde(default)]
@@ -1401,6 +1410,8 @@ pub struct ProbeResult {
     /// True only when a real UDP datagram round-tripped through the node's
     /// own SOCKS port. This — not TCP reachability — drives gaming_ready.
     pub udp_ok: bool,
+    /// Direct server TCPing, informational only (never green by itself).
+    pub tcping_ms: Option<f64>,
 }
 
 /// Health-check / exit-IP snapshot.
@@ -1486,6 +1497,8 @@ mod tests {
             loss_percent: 0.0,
             load_percent: 0.0,
             gaming_ready: false,
+            latency_e2e: false,
+            tcping_ms: 0.0,
             source: None,
             subscription_id: None,
             uri: None,

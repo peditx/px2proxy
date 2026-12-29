@@ -32,3 +32,10 @@ test('floating bar clears bottom nav plus safe area', () => {
   assert.match(css, /\.floating-connect-bar \{[^}]*var\(--mobile-nav-height\)[^}]*safe-area-inset-bottom/s);
   assert.match(app, /floating-connect-bar/);
 });
+
+test('mobile profile actions keep Import accessible', () => {
+  const nodes = readFileSync(new URL('./components/NodesView.tsx', import.meta.url), 'utf8');
+  assert.match(nodes, /grid w-full min-w-0 grid-cols-2/);
+  assert.match(nodes, /order-first col-span-2[^"]*Import|order-first col-span-2/);
+  assert.match(nodes, /Import \/ Subscribe/);
+});

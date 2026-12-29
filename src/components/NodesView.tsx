@@ -810,7 +810,10 @@ export const NodesView: React.FC<NodesViewProps> = ({
                   <td className="px-4 py-3 font-mono text-[10px] uppercase text-[#8B97AA]">
                     {node.source || 'preset'}
                   </td>
-                  <td className={`px-4 py-3 text-end font-display text-sm font-bold tnum ${pingColor}`}>
+                  <td className="px-4 py-3 text-end font-mono tnum text-[#8B97AA]" title={t.profiles.tcping}>
+                    {node.tcpingMs && node.tcpingMs > 0 ? `${Math.round(node.tcpingMs)} ms` : '—'}
+                  </td>
+                  <td className={`px-4 py-3 text-end font-display text-sm font-bold tnum ${pingColor}`} title={t.profiles.realPing}>
                     {formatPing(node.latencyMs, node.lossPercent)}
                   </td>
                   <td className={`px-4 py-3 text-end font-mono tnum ${failed ? 'text-[#F87171]' : 'text-[#8B97AA]'}`}>
@@ -853,19 +856,19 @@ export const NodesView: React.FC<NodesViewProps> = ({
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
+      <div className="flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-center lg:justify-between">
+        <div className="min-w-0">
           <h1 className="font-display text-xl font-bold uppercase tracking-wide text-[#F1F5F9]">
             {t.profiles.title}
           </h1>
           <p className="text-xs text-[#8B97AA]">{t.profiles.subtitle}</p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="grid w-full min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center lg:w-auto">
           <button
             onClick={onProbeAll}
             disabled={isProbing}
-            className="inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#242E3F] bg-[#0E131B] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#334155] disabled:opacity-60"
+            className="inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-2 text-center text-[11px] font-medium leading-tight text-[#F1F5F9] hover:border-[#334155] disabled:opacity-60 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap sm:px-3 sm:text-xs"
           >
             <Activity className="h-3.5 w-3.5 text-[#A3E635]" />
             <span>{isProbing ? t.profiles.probing : t.profiles.probeLatency}</span>
@@ -873,7 +876,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
           <button
             onClick={() => setGroupPing((v) => !v)}
             aria-pressed={groupPing}
-            className={`inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border px-3 text-xs font-medium ${
+            className={`inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border px-2 text-center text-[11px] font-medium leading-tight sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap sm:px-3 sm:text-xs ${
               groupPing
                 ? 'border-[#A3E635]/60 bg-[#121A14] text-[#A3E635]'
                 : 'border-[#242E3F] bg-[#0E131B] text-[#F1F5F9] hover:border-[#334155]'
@@ -881,18 +884,18 @@ export const NodesView: React.FC<NodesViewProps> = ({
           >
             <span>{t.profiles.groupByPing}</span>
           </button>
-          <button onClick={()=>setOnlyFavorites(v=>!v)} aria-pressed={onlyFavorites} className={`inline-flex h-8.5 items-center gap-1.5 rounded-md border px-3 text-xs ${onlyFavorites?'border-[#FACC15]/60 text-[#FACC15]':'border-[#242E3F] text-[#F1F5F9]'}`}><Star className="h-3.5 w-3.5"/>Favorites</button>
+          <button onClick={()=>setOnlyFavorites(v=>!v)} aria-pressed={onlyFavorites} className={`inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border px-2 text-center text-[11px] leading-tight sm:h-8.5 sm:px-3 sm:text-xs ${onlyFavorites?'border-[#FACC15]/60 text-[#FACC15]':'border-[#242E3F] text-[#F1F5F9]'}`}><Star className="h-3.5 w-3.5"/>Favorites</button>
           <button
             onClick={() => setShowAetherModal(true)}
             title="Add a Cloudflare WARP node (Aether) — no server needed"
-            className="inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#242E3F] bg-[#0E131B] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#A3E635] disabled:opacity-60"
+            className="inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-2 text-center text-[11px] font-medium leading-tight text-[#F1F5F9] hover:border-[#A3E635] disabled:opacity-60 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap sm:px-3 sm:text-xs"
           >
             <Cloud className="h-3.5 w-3.5 text-[#A3E635]" />
             <span>WARP (Aether)</span>
           </button>
           <button
             onClick={() => setShowImportModal(true)}
-            className="chamfer-sm inline-flex h-8.5 items-center gap-1.5 whitespace-nowrap shrink-0 bg-[#A3E635] px-4 font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
+            className="chamfer-sm order-first col-span-2 inline-flex h-10 min-w-0 items-center justify-center gap-1.5 bg-[#A3E635] px-4 text-center font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264] sm:order-none sm:col-span-1 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>Import / Subscribe</span>
@@ -990,13 +993,14 @@ export const NodesView: React.FC<NodesViewProps> = ({
 
       {/* Profiles Table */}
       <div className="overflow-x-auto rounded-lg border border-[#242E3F] bg-[#0E131B]">
-        <table className="w-full min-w-[680px] border-collapse text-xs">
+        <table className="w-full min-w-[760px] border-collapse text-xs">
           <thead>
             <tr className="border-b border-[#212A39] text-[10px] font-semibold uppercase tracking-wider text-[#6C7787]">
               <th className="px-4 py-2.5 text-start">Profile</th>
               <th className="px-4 py-2.5 text-start">Protocol / Core</th>
               <th className="px-4 py-2.5 text-start">Source</th>
-              <th className="px-4 py-2.5 text-end">Ping</th>
+              <th className="px-4 py-2.5 text-end">{t.profiles.tcping}</th>
+              <th className="px-4 py-2.5 text-end">{t.profiles.realPing}</th>
               <th className="px-4 py-2.5 text-end">Loss</th>
               <th className="px-4 py-2.5 text-end">Action</th>
             </tr>
@@ -1006,7 +1010,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
               ? pingGroups.map((group) => (
                   <React.Fragment key={group.band}>
                     <tr className="bg-[#0A0E14]">
-                      <td colSpan={6} className={`px-4 py-1.5 font-display text-[10px] font-bold uppercase tracking-wider ${bandColor[group.band]}`}>
+                      <td colSpan={7} className={`px-4 py-1.5 font-display text-[10px] font-bold uppercase tracking-wider ${bandColor[group.band]}`}>
                         {bandLabel[group.band]} · {group.items.length}
                       </td>
                     </tr>
@@ -1016,7 +1020,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
               : visibleNodes.map(renderNodeRow)}
             {visibleNodes.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-4 py-12 text-center">
+                <td colSpan={7} className="px-4 py-12 text-center">
                   <div className="flex flex-col items-center gap-3">
                     <p className="max-w-md text-xs leading-relaxed text-[#8B97AA]">
                       {nodes.length === 0

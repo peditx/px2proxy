@@ -232,6 +232,8 @@ pub async fn sync_subscription(
                 id_claimed = true;
             }
             n.latency_ms = old.latency_ms;
+            n.latency_e2e = old.latency_e2e;
+            n.tcping_ms = old.tcping_ms;
             n.loss_percent = old.loss_percent;
             n.gaming_ready = old.gaming_ready;
             if let Some(pos) = existing.iter().position(|e| e.id == old.id) {

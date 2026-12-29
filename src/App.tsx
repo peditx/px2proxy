@@ -875,7 +875,8 @@ export default function App() {
       setNodes((prev) =>
         prev.map((node) => {
           const applied = applyProbeResult(results.find((x) => x.nodeId === node.id));
-          return applied ? { ...node, ...applied } : node;
+          const result = results.find((x) => x.nodeId === node.id);
+          return applied ? { ...node, ...applied, latencyE2e: true, tcpingMs: result?.tcpingMs ?? 0 } : node;
         }),
       );
     } catch (e) {

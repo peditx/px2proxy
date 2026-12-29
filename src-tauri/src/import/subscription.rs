@@ -799,6 +799,8 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
         loss_percent: 0.0,
         load_percent: 0.0,
         gaming_ready: false,
+        latency_e2e: false,
+        tcping_ms: 0.0,
         source: Some(crate::models::ImportSource::Subscription),
         subscription_id: None,
         uri: None,

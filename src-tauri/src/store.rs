@@ -105,6 +105,17 @@ impl StoreFile {
             store.remote_defaults_v2_applied = true;
             changed = true;
         }
+        // Legacy profile ping was direct TCPing to the server for
+        // non-running configs: it could show green for a dead config.
+        // Only values explicitly marked end-to-end survive.
+        for node in store.nodes.iter_mut() {
+            if !node.latency_e2e && (node.latency_ms != 0.0 || node.loss_percent != 0.0 || node.gaming_ready) {
+                node.latency_ms = 0.0;
+                node.loss_percent = 0.0;
+                node.gaming_ready = false;
+                changed = true;
+            }
+        }
         let n0 = store.nodes.len();
         // v0.3.0 shipped preset nodes/subscriptions pointing at
         // `px2proxy.net` — a domain that never resolved. Connecting to them

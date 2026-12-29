@@ -3450,8 +3450,167 @@ pub async fn health_check(state: State<'_, AppState>) -> Result<HealthSnapshot, 
     Ok(snap)
 }
 
+fn probe_failure(node_id: &str, error: String, tcping_ms: Option<f64>) -> ProbeResult {
+    ProbeResult {
+        node_id: node_id.to_string(),
+        latency_ms: 0.0,
+        loss_percent: 100.0,
+        ok: false,
+        error: Some(error),
+        udp_ok: false,
+        tcping_ms,
+    }
+}
+
+/// Real profile ping for every requested node. Running nodes are probed
+/// through their live SOCKS port. Non-running sing-box-family nodes share
+/// one ephemeral sing-box process; Xray/PattN/Aether nodes each get an
+/// ephemeral external core (capped at 4). TCPing is returned separately
+/// as a neutral reference and never makes a config look healthy.
+async fn probe_nodes_e2e(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    nodes: Vec<ProxyNode>,
+) -> Vec<ProbeResult> {
+    let (snapshot, catalog) = {
+        let mut store = state.store.write().await;
+        store.ensure_node_socks_ports();
+        (store.clone(), state.catalog.read().await.clone())
+    };
+    let ports = snapshot.node_socks_ports.clone();
+    let (running, _) = state.running_node_socks().await;
+    let timeout = std::time::Duration::from_secs(5);
+    let mut by_id: std::collections::HashMap<String, ProbeResult> = std::collections::HashMap::new();
+
+    let running_nodes: Vec<ProxyNode> = nodes
+        .iter()
+        .filter(|n| running.contains_key(&n.id))
+        .cloned()
+        .collect();
+    for r in scanner::probe_all(&running_nodes, &running, timeout, 8).await {
+        by_id.insert(r.node_id.clone(), r);
+    }
+
+    let offline: Vec<ProxyNode> = nodes
+        .iter()
+        .filter(|n| !running.contains_key(&n.id))
+        .cloned()
+        .collect();
+    let mut settings = snapshot.settings.clone();
+    // An ephemeral probe core must never take over the TUN/system route.
+    settings.tun_mode = TunMode::Windivert;
+    let rdir = resource_dir(app);
+
+    let singbox_nodes: Vec<(ProxyNode, u16)> = offline
+        .iter()
+        .filter(|n| crate::config::is_singbox_family(n))
+        .filter_map(|n| ports.get(&n.id).map(|&port| (n.clone(), port)))
+        .collect();
+    if !singbox_nodes.is_empty() {
+        let active_id = singbox_nodes[0].0.id.clone();
+        match engine::start_singbox_multi(
+            &singbox_nodes,
+            &[],
+            &active_id,
+            &settings,
+            &state.data_dir,
+            rdir.as_deref(),
+            &snapshot,
+            &catalog,
+        )
+        .await
+        {
+            Ok((started, included, skipped)) => {
+                let included_nodes: Vec<ProxyNode> = singbox_nodes
+                    .iter()
+                    .filter(|(n, _)| included.contains(&n.id))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                let included_ports: std::collections::HashMap<String, u16> = singbox_nodes
+                    .iter()
+                    .filter(|(n, _)| included.contains(&n.id))
+                    .map(|(n, port)| (n.id.clone(), *port))
+                    .collect();
+                for r in scanner::probe_all(&included_nodes, &included_ports, timeout, 8).await {
+                    by_id.insert(r.node_id.clone(), r);
+                }
+                for (id, why) in skipped {
+                    if let Some(node) = singbox_nodes.iter().find(|(n, _)| n.id == id).map(|(n, _)| n) {
+                        let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
+                        by_id.insert(id.clone(), probe_failure(&id, why, tcping_ms));
+                    }
+                }
+                engine::stop_core(started.child).await;
+            }
+            Err(e) => {
+                let why = format!("ephemeral sing-box probe core failed: {e:#}");
+                for (node, _) in &singbox_nodes {
+                    let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
+                    by_id.insert(node.id.clone(), probe_failure(&node.id, why.clone(), tcping_ms));
+                }
+            }
+        }
+    }
+
+    let external_nodes: Vec<(ProxyNode, u16)> = offline
+        .iter()
+        .filter(|n| !crate::config::is_singbox_family(n))
+        .filter_map(|n| ports.get(&n.id).map(|&port| (n.clone(), port)))
+        .collect();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut handles = Vec::new();
+    for (node, port) in external_nodes {
+        let settings = settings.clone();
+        let data_dir = state.data_dir.clone();
+        let rdir = rdir.clone();
+        let semaphore = semaphore.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            match engine::start_external_node_capped(
+                &node,
+                &settings,
+                &data_dir,
+                rdir.as_deref(),
+                port,
+                false,
+            )
+            .await
+            {
+                Ok(started) => {
+                    let result = scanner::probe_node(&node, Some(port), timeout).await;
+                    engine::stop_core(started.child).await;
+                    result
+                }
+                Err(e) => {
+                    let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
+                    probe_failure(
+                        &node.id,
+                        format!("ephemeral probe core failed: {e:#}"),
+                        tcping_ms,
+                    )
+                }
+            }
+        }));
+    }
+    for h in handles {
+        if let Ok(r) = h.await {
+            by_id.insert(r.node_id.clone(), r);
+        }
+    }
+
+    nodes
+        .iter()
+        .map(|n| {
+            by_id.remove(&n.id).unwrap_or_else(|| {
+                probe_failure(&n.id, "real SOCKS probe did not run".into(), None)
+            })
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub async fn probe_node_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     node_id: String,
 ) -> Result<ProbeResult, String> {
@@ -3464,9 +3623,11 @@ pub async fn probe_node_cmd(
             .cloned()
             .ok_or("node not found")?
     };
-    let (node_socks, _) = state.running_node_socks().await;
-    let port = node_socks.get(&node_id).copied();
-    let result = scanner::probe_node(&node, port, std::time::Duration::from_secs(5)).await;
+    let result = probe_nodes_e2e(&app, &state, vec![node])
+        .await
+        .into_iter()
+        .next()
+        .ok_or("probe produced no result")?;
     apply_probe_results(&state, std::slice::from_ref(&result)).await?;
     Ok(result)
 }
@@ -3484,6 +3645,10 @@ async fn apply_probe_results(
             if let Some(n) = store.nodes.iter_mut().find(|n| n.id == r.node_id) {
                 n.latency_ms = r.latency_ms;
                 n.loss_percent = r.loss_percent;
+                // This path always attempted a real SOCKS probe (live or
+                // ephemeral core); TCPing is stored separately, neutrally.
+                n.latency_e2e = true;
+                n.tcping_ms = r.tcping_ms.unwrap_or(0.0);
                 n.gaming_ready = r.udp_ok
                     && !n
                         .aether
@@ -3499,16 +3664,15 @@ async fn apply_probe_results(
 }
 
 #[tauri::command]
-pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, String> {
+pub async fn probe_all(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ProbeResult>, String> {
     let nodes = {
         let store = state.store.read().await;
         store.nodes.clone()
     };
-    let (node_socks, _) = state.running_node_socks().await;
-    let results =
-        scanner::probe_all(&nodes, &node_socks, std::time::Duration::from_secs(4), 16).await;
-    // Persist (memory + disk) so the node list and any restart show
-    // real numbers instead of stale ones.
+    let results = probe_nodes_e2e(&app, &state, nodes).await;
     apply_probe_results(&state, &results).await?;
     Ok(results)
 }

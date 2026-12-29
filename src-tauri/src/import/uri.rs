@@ -264,6 +264,8 @@ fn make_node(
         loss_percent: 0.0,
         load_percent: 0.0,
         gaming_ready: false,
+        latency_e2e: false,
+        tcping_ms: 0.0,
         source: Some(ImportSource::Uri),
         subscription_id: None,
         uri,

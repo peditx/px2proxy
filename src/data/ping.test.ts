@@ -57,3 +57,13 @@ test('applyProbeResult: failure clears stale ping to timeout state', () => {
   });
   assert.equal(applyProbeResult(undefined), null);
 });
+
+test('TCPing is labeled separately and never drives the green real-ping colour', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const view = await readFile(new URL('../components/NodesView.tsx', import.meta.url), 'utf8');
+  assert.match(view, /t\.profiles\.tcping/);
+  assert.match(view, /t\.profiles\.realPing/);
+  assert.match(view, /title=\{t\.profiles\.tcping\}/);
+  assert.match(view, /text-\[#8B97AA\]" title=\{t\.profiles\.tcping\}/);
+  assert.doesNotMatch(view, /tcpingMs[^\n]*A3E635/);
+});

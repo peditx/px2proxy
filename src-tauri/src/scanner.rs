@@ -20,19 +20,27 @@ fn round_ms(ms: f64) -> f64 {
 /// reported separately in `udp_ok`. `loss_percent` is the real failed
 /// sample share, not a made-up 0/100.
 ///
-/// Non-running node: direct TCP connect RTT to the server (median of 3
-/// connects, DNS excluded), `udp_ok = false` — UDP can't be tested
-/// without the core up. A failed probe reports latency 0 + loss 100,
-/// which the UI shows as "timeout", never as a huge ping.
+/// Non-running node: no number at all. Direct TCPing to the server is
+/// deliberately NOT a profile ping — it can be green while the config
+/// itself is dead. Callers that want a real value start an ephemeral
+/// core and probe through its SOCKS port.
 pub async fn probe_node(
     node: &ProxyNode,
     running_socks_port: Option<u16>,
     timeout: Duration,
 ) -> ProbeResult {
+    // TCPing is measured alongside, but only as a neutral reference:
+    // ok/colour/grouping below come exclusively from the SOCKS probe.
+    let tcping = async {
+        crate::health::tcp_probe_stats(&node.host, node.port, timeout)
+            .await
+            .ok()
+            .map(|stats| round_ms(stats.median_ms))
+    };
     if let Some(port) = running_socks_port {
         let tcp = crate::health::probe_via_socks_stats(port, timeout);
         let udp = async { socks5::udp_probe(port, timeout).await.is_ok() };
-        let (tcp, udp_ok) = tokio::join!(tcp, udp);
+        let (tcp, udp_ok, tcping_ms) = tokio::join!(tcp, udp, tcping);
         return match tcp {
             Ok(stats) => ProbeResult {
                 node_id: node.id.clone(),
@@ -41,6 +49,7 @@ pub async fn probe_node(
                 ok: true,
                 error: None,
                 udp_ok,
+                tcping_ms,
             },
             Err(e) => ProbeResult {
                 node_id: node.id.clone(),
@@ -49,32 +58,24 @@ pub async fn probe_node(
                 ok: false,
                 error: Some(format!("{e:#}")),
                 udp_ok,
+                tcping_ms,
             },
         };
     }
-    match crate::health::tcp_probe_stats(&node.host, node.port, timeout).await {
-        Ok(stats) => ProbeResult {
-            node_id: node.id.clone(),
-            latency_ms: round_ms(stats.median_ms),
-            loss_percent: round_ms(stats.loss_percent),
-            ok: true,
-            error: None,
-            udp_ok: false,
-        },
-        Err(e) => ProbeResult {
-            node_id: node.id.clone(),
-            latency_ms: 0.0,
-            loss_percent: 100.0,
-            ok: false,
-            error: Some(format!("{e:#}")),
-            udp_ok: false,
-        },
+    ProbeResult {
+        node_id: node.id.clone(),
+        latency_ms: 0.0,
+        loss_percent: 100.0,
+        ok: false,
+        error: Some("config core is not running; end-to-end SOCKS probe unavailable".into()),
+        udp_ok: false,
+        tcping_ms: tcping.await,
     }
 }
 
-/// Probe many nodes with bounded parallelism. `node_socks_map` maps node id →
-/// its running core SOCKS port; nodes absent from the map get the direct
-/// probe. Results are returned in input order. This only measures — writing
+/// Probe many running nodes with bounded parallelism. `node_socks_map`
+/// maps node id → its running core SOCKS port; absent nodes fail closed
+/// (never direct TCPing). Results are returned in input order.
 /// results (including `gaming_ready = udp_ok`) into the store is the
 /// caller's job.
 pub async fn probe_all(
