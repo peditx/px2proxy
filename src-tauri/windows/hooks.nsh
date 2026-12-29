@@ -84,9 +84,11 @@
   nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq px2proxy.exe" /FO CSV /NH'
   Pop $1
   Pop $2
-  IntCmp $1 0 0 px2_notrun_${UNIQ} px2_notrun_${UNIQ}
+  IntCmp $1 0 px2_checkname_${UNIQ} px2_notrun_${UNIQ} px2_notrun_${UNIQ}
+  px2_checkname_${UNIQ}:
   StrCpy $3 $2 14
-  StrCmp $3 '"px2proxy.exe"' 0 px2_notrun_${UNIQ}
+  StrCmp $3 '"px2proxy.exe"' px2_isrun_${UNIQ} px2_notrun_${UNIQ}
+  px2_isrun_${UNIQ}:
   StrCpy $R7 1
   px2_notrun_${UNIQ}:
 !macroend
@@ -116,9 +118,11 @@
   StrCpy $R6 0
   px2_verify_loop_${PREFIX}:
     !insertmacro PX2_IS_RUNNING ${PREFIX}_verify
-    IntCmp $R7 0 px2_verify_dead_${PREFIX} px2_verify_dead_${PREFIX} 0
+    IntCmp $R7 0 px2_verify_dead_${PREFIX} px2_verify_dead_${PREFIX} px2_verify_wait_${PREFIX}
+    px2_verify_wait_${PREFIX}:
     IntOp $R6 $R6 + 1
-    IntCmp $R6 10 px2_verify_abort_${PREFIX} 0 px2_verify_abort_${PREFIX}
+    IntCmp $R6 10 px2_verify_abort_${PREFIX} px2_verify_sleep_${PREFIX} px2_verify_abort_${PREFIX}
+    px2_verify_sleep_${PREFIX}:
     Sleep 500
     Goto px2_verify_loop_${PREFIX}
   px2_verify_abort_${PREFIX}:
@@ -161,7 +165,8 @@
   ; users and dropped live tunnels without notice). /SD IDOK keeps
   ; silent installs non-interactive.
   !insertmacro PX2_IS_RUNNING install_precheck
-  IntCmp $R7 0 px2_not_running_install px2_not_running_install 0
+  IntCmp $R7 0 px2_not_running_install px2_not_running_install px2_running_install
+  px2_running_install:
   MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "px2proxy is currently running and will be closed to install the update. Your tunnel will disconnect. Continue?" /SD IDOK IDOK px2_not_running_install
   Abort
   px2_not_running_install:
