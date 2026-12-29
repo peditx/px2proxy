@@ -38,9 +38,27 @@ pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> R
                 "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "metadataOnly": false, "domainsExcluded": ["domain:vivox.com"]}
             }
         ],
-        "outbounds": [outbound(node)?]
+        "outbounds": outbounds(node)?,
+        "routing": {"domainStrategy": "AsIs", "rules": [
+            {"type": "field", "network": "udp", "outboundTag": "udp-out"}
+        ]}
     });
     Ok(root)
+}
+
+/// Separate TCP and UDP outbounds to same node: bulk TCP / health probes
+/// must not share mux/WS connection with voice/game UDP (head-of-line
+/// queueing showed Discord ping spikes to 5000ms). UDP outbound alone
+/// carries multiplex/XUDP; TCP outbound is unmuxed.
+fn outbounds(node: &ProxyNode) -> Result<Value> {
+    let mut tcp = outbound(node)?;
+    tcp["tag"] = json!("tcp-out");
+    if let Some(settings) = tcp.get_mut("settings").and_then(|v| v.as_object_mut()) {
+        settings.remove("multiplex");
+    }
+    let mut udp = outbound(node)?;
+    udp["tag"] = json!("udp-out");
+    Ok(json!([tcp, udp]))
 }
 
 /// Multiplex with XUDP for VLESS/VMess: UDP (game/voice) rides XUDP
@@ -340,6 +358,8 @@ mod tests {
             ob.get("mux").is_none(),
             "legacy mux is ignored by Xray 26.x"
         );
+        assert!(ob["settings"].get("multiplex").is_none());
+        let ob = &cfg["outbounds"][1];
         assert_eq!(ob["settings"]["multiplex"]["enabled"], true);
         assert_eq!(ob["settings"]["multiplex"]["xudpConcurrency"], 16);
         assert_eq!(ob["settings"]["multiplex"]["xudpProxyUDP443"], "skip");
@@ -351,7 +371,7 @@ mod tests {
             let node = parse_uri(uri).unwrap().unwrap();
             let cfg = config(&node, &ProxySettings::default(), 2080).unwrap();
             assert_eq!(
-                cfg["outbounds"][0]["settings"]["multiplex"]["xudpConcurrency"],
+                cfg["outbounds"][1]["settings"]["multiplex"]["xudpConcurrency"],
                 16,
                 "{uri}"
             );

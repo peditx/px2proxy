@@ -92,7 +92,7 @@ use tokio::sync::Notify;
 /// up (and while it drains). Small + drop-oldest (see [`FlowQueue`]):
 /// game/voice packets are worthless stale, so a deep queue only adds
 /// latency; the newest packet is the one that matters.
-const PROXY_QUEUE: usize = 64;
+const PROXY_QUEUE: usize = 16;
 /// A UDP flow that stays quiet this long is torn down. 900s, matching
 /// the Xray connIdle policy: voice/game associations idle through
 /// menus and queues, and tearing one down at 180s killed in-game voice
@@ -2040,7 +2040,13 @@ impl WdEngine {
             let decision = self
                 .shared
                 .decide_owner(&rules, f.pid, name, f.dst, f.dst_port, true);
-            let keep = decision.action == Action::Proxy && decision.socks == Some(f.socks);
+            // Pin live association on Direct verdict for last dst:
+            // one socket talks to many servers (shunt), re-evaluating
+            // only last dst on refresh reset voice/game exit port.
+            // New packets still get per-packet verdicts. Cut only on
+            // Block or move to another node.
+            let keep = decision.action != Action::Block
+                && (decision.socks.is_none() || decision.socks == Some(f.socks));
             if keep {
                 f.last_active = Instant::now();
             }
@@ -3554,6 +3560,14 @@ async fn udp_flow_task(
         let mut got_reply = false;
         'association: loop {
             tokio::select! {
+                biased;
+                r = udp.recv(&mut buf) => {
+                    let n = match r { Ok(n)=>n, Err(e)=>{ log::debug!("udp flow {key:?}: association recv failed ({e}), reopening"); break 'association; } };
+                    let Ok((from,payload)) = socks::decode(&buf[..n]) else { continue 'association };
+                    got_reply=true;
+                    let from = if key.remote.port()==DNS_PORT { key.remote } else { from };
+                    shared.inject_udp(&key, from, payload, &exe);
+                }
                 m = rx.recv() => {
                     let Some((dst, payload)) = m else { return };
                     socks::encode(dst, &payload, &mut out);
@@ -3566,26 +3580,6 @@ async fn udp_flow_task(
                         log::debug!("udp flow {key:?}: association send failed ({e}), reopening");
                         break 'association;
                     }
-                }
-                r = udp.recv(&mut buf) => {
-                    let n = match r {
-                        Ok(n) => n,
-                        Err(e) => {
-                            log::debug!("udp flow {key:?}: association recv failed ({e}), reopening");
-                            break 'association;
-                        }
-                    };
-                    let Ok((from, payload)) = socks::decode(&buf[..n]) else { continue 'association };
-                    got_reply = true;
-                    // DNS hijack: the program queried its own DNS server, so the
-                    // clean answer must appear to come from that server, not from
-                    // the upstream resolver the query was relayed to.
-                    let from = if key.remote.port() == DNS_PORT {
-                        key.remote
-                    } else {
-                        from
-                    };
-                    shared.inject_udp(&key, from, payload, &exe);
                 }
                 r = ctrl.read(&mut ctrl_buf) => {
                     if matches!(r, Ok(0) | Err(_)) {
