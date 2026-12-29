@@ -108,6 +108,8 @@ pub struct AppState {
     /// `ConnStatusPayload::kill_switch_active`; kept in state so cleanup
     /// paths can tell live rules from crash leftovers.
     pub kill_switch_active: AtomicBool,
+    /// Last kill-switch arm failure, surfaced via status payload.
+    pub kill_switch_error: RwLock<Option<String>>,
 }
 
 impl AppState {
@@ -134,6 +136,7 @@ impl AppState {
             user_disconnect: AtomicBool::new(false),
             connect_generation: AtomicU64::new(0),
             kill_switch_active: AtomicBool::new(false),
+            kill_switch_error: RwLock::new(None),
         }
     }
 

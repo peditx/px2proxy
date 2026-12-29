@@ -39,9 +39,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Cap on blocked programs: each program costs 3 netsh rules (full
-/// block + DNS UDP + DNS TCP), and netsh calls are sequential.
-pub const MAX_PROGRAMS: usize = 12;
+/// No program cap: every proxied app with a known path is blocked
+/// (3 netsh rules each). Truncating silently left later apps leaking.
 
 const RULE_PREFIX: &str = "px2proxy-ks-";
 
@@ -425,17 +424,6 @@ pub async fn apply(data_dir: &Path, programs: &[String]) -> ApplyOutcome {
         .filter(|p| is_blockable_path(p))
         .cloned()
         .collect();
-    if programs.len() > MAX_PROGRAMS {
-        logs::record(
-            LogLevel::Warn,
-            "kill-switch",
-            format!(
-                "{} proxied program paths known; blocking the first {MAX_PROGRAMS} only",
-                programs.len()
-            ),
-        );
-        programs.truncate(MAX_PROGRAMS);
-    }
     if programs.is_empty() {
         // Never leave a previous session's rules blocking.
         remove(data_dir, true).await;
@@ -715,10 +703,7 @@ mod tests {
             r"C:\Games\Overwatch.exe".to_string(),
             r"D:\Steam\steamapps\common\CS2\cs2.exe".to_string(),
         ];
-        // Delete any leftover/duplicate rules with our prefix first:
-    // netsh allows duplicate names and set/delete then hit only one.
-    remove(data_dir, true).await;
-    let specs = rule_specs(&programs);
+        let specs = rule_specs(&programs);
         assert_eq!(specs.len(), 6);
         assert_eq!(specs, rule_specs(&programs));
         for spec in &specs {

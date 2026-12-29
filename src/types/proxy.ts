@@ -230,6 +230,7 @@ export interface SubscriptionSource {
   userAgent: 'sing-box' | 'xray' | 'clash';
   updateIntervalHours: number;
   lastUpdated: string;
+  lastUpdatedMs?: number;
   nodeCount: number;
   usedGb: number;
   totalGb: number;

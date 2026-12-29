@@ -4,6 +4,9 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 pub fn config(node: &ProxyNode, _settings: &ProxySettings, socks_port: u16) -> Result<Value> {
+    // Reality runs here (Xray), so validate here: a clear config error
+    // instead of the core dying at startup with a buried Reality error.
+    crate::config::validate_reality(node).map_err(anyhow::Error::msg)?;
     let http_port = socks_port.saturating_add(1);
 
     let root = json!({
@@ -301,7 +304,7 @@ mod tests {
     use crate::import::uri::parse_uri;
 
     fn xhttp_node() -> ProxyNode {
-        parse_uri("vless://abc@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=PUB&sid=ABCD&fp=chrome#X")
+        parse_uri("vless://abc@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M&sid=ABCD&fp=chrome#X")
             .unwrap()
             .unwrap()
     }

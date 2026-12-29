@@ -95,21 +95,101 @@ async fn remove_kill_switch(state: &State<'_, AppState>) {
     state
         .kill_switch_active
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    *state.kill_switch_error.write().await = None;
 }
 
-/// Remove kill-switch rules unless this is an auto-reconnect attempt
-/// that will retry with them still blocking.
-async fn maybe_remove_kill_switch(state: &State<'_, AppState>, kind: &ConnectKind) {
-    if kind.is_auto() {
-        // Rules stay blocking for the next attempt; keep the Error
-        // payload honest about that instead of the default false.
-        let armed = state
+/// Kill-switch rules PERSIST (blocking) after a drop / failed connect:
+/// removing them on failure is exactly the leak the switch exists to
+/// prevent. They come down only on explicit user disconnect, when the
+/// setting is turned off, or at a verified gate pass (disabled, still
+/// armed). This helper just re-asserts blocking + honest status.
+async fn maybe_remove_kill_switch(state: &State<'_, AppState>, _kind: &ConnectKind) {
+    if state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        if !firewall::set_blocking(&state.data_dir, true).await {
+            *state.kill_switch_error.write().await =
+                Some("could not re-enable kill-switch blocking after drop".into());
+        }
+    }
+    let armed = state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let mut st = state.status.write().await;
+    st.kill_switch_active = armed;
+    st.kill_switch_error = state.kill_switch_error.read().await.clone();
+}
+
+/// Arm the kill switch EARLY in connect — before old sessions stop and
+/// before cores start — so proxied apps cannot leak during teardown /
+/// core startup / gate verification. Setting off removes leftover rules.
+/// Arm failure is recorded in state and surfaced via the status payload
+/// (killSwitchError), not only logged.
+async fn arm_kill_switch_early(state: &State<'_, AppState>, kind: &ConnectKind) {
+    let (store_snapshot, catalog_snapshot) = {
+        let store = state.store.read().await.clone();
+        let catalog = state.catalog.read().await.clone();
+        (store, catalog)
+    };
+    if !store_snapshot.settings.kill_switch {
+        if state
             .kill_switch_active
-            .load(std::sync::atomic::Ordering::SeqCst);
-        state.status.write().await.kill_switch_active = armed;
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || firewall::backup_path(&state.data_dir).exists()
+        {
+            firewall::remove(&state.data_dir, true).await;
+            state
+                .kill_switch_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        *state.kill_switch_error.write().await = None;
         return;
     }
-    remove_kill_switch(state).await;
+    let reused = if kind.is_auto()
+        && state
+            .kill_switch_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        firewall::armed_programs(&state.data_dir)
+    } else {
+        None
+    };
+    let programs = match reused {
+        Some(programs) => programs,
+        None => tokio::task::spawn_blocking(move || {
+            firewall::collect_program_paths(&store_snapshot, &catalog_snapshot)
+        })
+        .await
+        .unwrap_or_default(),
+    };
+    let outcome = firewall::apply(&state.data_dir, &programs).await;
+    state
+        .kill_switch_active
+        .store(outcome.armed, std::sync::atomic::Ordering::SeqCst);
+    *state.kill_switch_error.write().await = if outcome.armed {
+        None
+    } else {
+        Some(
+            outcome
+                .note
+                .clone()
+                .unwrap_or_else(|| "kill switch could not arm".into()),
+        )
+    };
+    if !outcome.armed {
+        logs::record(
+            LogLevel::Error,
+            "kill-switch",
+            format!(
+                "kill switch requested but NOT armed{}",
+                outcome
+                    .note
+                    .map(|n| format!(": {n}"))
+                    .unwrap_or_default()
+            ),
+        );
+    }
 }
 
 /// Honest per-app traffic limitation for modes that cannot attribute
@@ -1677,6 +1757,8 @@ pub async fn save_node(
     state: State<'_, AppState>,
     node: ProxyNode,
 ) -> Result<FullState, String> {
+    // Manual/UI saves validate Reality material like imports do.
+    crate::config::validate_reality(&node)?;
     let before = conn_snapshot(&state).await;
     let mut node = node;
     // Tor/Psiphon exits are TCP-only: never advertise gaming/UDP.
@@ -1971,6 +2053,7 @@ pub async fn sync_subscription(
         if let Some(sub) = store.subscriptions.iter_mut().find(|s| s.id == sub_id) {
             sub.node_count = node_count;
             sub.last_updated = now_time();
+            sub.last_updated_ms = now_ms();
             sub.used_gb = outcome.used_gb;
             sub.total_gb = outcome.total_gb;
         }
@@ -2013,6 +2096,55 @@ pub async fn sync_subscription(
         skipped: 0,
         warnings,
     })
+}
+
+
+/// Pure due-check for the subscription auto-update scheduler.
+/// Manual (interval 0) is never due; legacy subs with no epoch stamp
+/// are due once (their interval was chosen but never honoured).
+pub fn subscription_due(interval_hours: u32, last_updated_ms: i64, now_ms: i64) -> bool {
+    if interval_hours == 0 {
+        return false;
+    }
+    if last_updated_ms <= 0 {
+        return true;
+    }
+    now_ms.saturating_sub(last_updated_ms) >= i64::from(interval_hours) * 3_600_000
+}
+
+/// One scheduler pass: sync every due subscription (sequentially, so a
+/// reconnect from one sync settles before the next). Errors are logged
+/// and do not stop other subscriptions; a failed sync keeps its old
+/// stamp, so it retries on the next pass.
+pub async fn run_due_subscription_updates(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let state = app.state::<AppState>();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let due: Vec<String> = {
+        let store = state.store.read().await;
+        store
+            .subscriptions
+            .iter()
+            .filter(|s| subscription_due(s.update_interval_hours, s.last_updated_ms, now_ms()))
+            .map(|s| s.id.clone())
+            .collect()
+    };
+    for sub_id in due {
+        logs::record(LogLevel::Info, "sub", format!("auto-update due: {sub_id}"));
+        let st = app.state::<AppState>();
+        if let Err(e) = sync_subscription(app.clone(), st, sub_id.clone()).await {
+            logs::record(
+                LogLevel::Warn,
+                "sub",
+                format!("subscription auto-update {sub_id} failed: {e}"),
+            );
+        }
+    }
+    RUNNING.store(false, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -2072,6 +2204,9 @@ async fn connect_inner(
     // auto-reconnect it spawns abort when user intent moves past it.
     let generation = state.generation();
     let mut tunnel = state.tunnel.lock().await;
+
+    // Arm kill switch first: blocking before teardown/core start/gate.
+    arm_kill_switch_early(state, &kind).await;
 
     // Tear down any existing sessions first (main sing-box + external cores).
     if let Some(old) = tunnel.take() {
@@ -2152,6 +2287,7 @@ async fn connect_inner(
             kill_switch_active: state
                 .kill_switch_active
                 .load(std::sync::atomic::Ordering::SeqCst),
+            kill_switch_error: state.kill_switch_error.read().await.clone(),
             app_traffic_note: app_traffic_note(&settings),
             ..Default::default()
         };
@@ -2481,64 +2617,9 @@ async fn connect_inner(
         }
     }
 
-    // Kill switch: arm (blocking) now that cores are up, before the
-    // gate verifies the tunnel, so proxied apps cannot leak during
-    // Connecting; the gate watcher disables blocking on Connected and
-    // re-enables it on a drop. Failure to arm is logged and reported
-    // honestly via kill_switch_active=false, never fatal and never
-    // faked. Setting off: remove any rules a previous session armed.
-    if settings.kill_switch {
-        // Auto-reconnect attempts reuse the armed program set instead
-        // of rescanning installed apps on every retry.
-        let reused = if kind.is_auto()
-            && state
-                .kill_switch_active
-                .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            firewall::armed_programs(&state.data_dir)
-        } else {
-            None
-        };
-        let programs = match reused {
-            Some(programs) => programs,
-            None => {
-                let store_for_paths = store_snapshot.clone();
-                let catalog_for_paths = catalog_snapshot.clone();
-                tokio::task::spawn_blocking(move || {
-                    firewall::collect_program_paths(&store_for_paths, &catalog_for_paths)
-                })
-                .await
-                .unwrap_or_default()
-            }
-        };
-        let outcome = firewall::apply(&state.data_dir, &programs).await;
-        state.kill_switch_active.store(
-            outcome.armed,
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        if !outcome.armed {
-            logs::record(
-                LogLevel::Warn,
-                "kill-switch",
-                format!(
-                    "kill switch requested but NOT armed{}",
-                    outcome
-                        .note
-                        .map(|n| format!(": {n}"))
-                        .unwrap_or_default()
-                ),
-            );
-        }
-    } else if state
-        .kill_switch_active
-        .load(std::sync::atomic::Ordering::SeqCst)
-        || firewall::backup_path(&state.data_dir).exists()
-    {
-        firewall::remove(&state.data_dir, true).await;
-        state
-            .kill_switch_active
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
+    // Kill switch was armed early (before teardown/core start); the
+    // gate watcher disables blocking on Connected, re-enables on drop,
+    // and rules persist blocking after a drop until user disconnect.
 
     *tunnel = Some(crate::state::TunnelState {
         active_node_id: active_id.clone(),
@@ -2578,6 +2659,7 @@ async fn connect_inner(
         kill_switch_active: state
             .kill_switch_active
             .load(std::sync::atomic::Ordering::SeqCst),
+        kill_switch_error: state.kill_switch_error.read().await.clone(),
         app_traffic_note: app_traffic_note(&settings),
         ..Default::default()
     };
@@ -2977,17 +3059,16 @@ async fn gate_fail(
         }
     }
     logs::record(LogLevel::Error, "tunnel", format!("connection gate: {msg}"));
-    if kind.is_auto()
-        && state
-            .kill_switch_active
-            .load(std::sync::atomic::Ordering::SeqCst)
+    // Persist blocking after the drop (manual or auto): rules stay
+    // armed until explicit disconnect / setting off / next gate pass.
+    let _ = kind;
+    if state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst)
     {
         firewall::set_blocking(&state.data_dir, true).await;
     }
     teardown_session(state, "connection failed").await;
-    if !kind.is_auto() {
-        remove_kill_switch(state).await;
-    }
     let prev = state.status.read().await.clone();
     *state.status.write().await = ConnStatusPayload {
         status: ConnStatus::Error,
@@ -3004,6 +3085,7 @@ async fn gate_fail(
         kill_switch_active: state
             .kill_switch_active
             .load(std::sync::atomic::Ordering::SeqCst),
+        kill_switch_error: state.kill_switch_error.read().await.clone(),
         app_traffic: prev.app_traffic,
         app_traffic_note: prev.app_traffic_note,
         ..Default::default()
@@ -3229,9 +3311,15 @@ async fn handle_drop(
     if aborted(state) {
         return;
     }
-    // Final failure: full teardown incl. kill-switch removal, then an
-    // honest Error carrying the attempt count and last reason.
-    let _ = disconnect_inner(state).await;
+    // Final failure: teardown but kill-switch rules PERSIST blocking
+    // (until explicit disconnect), then an honest Error.
+    teardown_session(state, "connection lost").await;
+    if state
+        .kill_switch_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        firewall::set_blocking(&state.data_dir, true).await;
+    }
     let msg = format!(
         "auto-reconnect failed after {attempts_done} attempt(s): {last_reason}"
     );
@@ -3247,7 +3335,10 @@ async fn handle_drop(
         dns_path: prev.dns_path,
         reconnect_attempt: Some(attempts_done),
         reconnect_reason: Some(last_reason),
-        kill_switch_active: false,
+        kill_switch_active: state
+            .kill_switch_active
+            .load(std::sync::atomic::Ordering::SeqCst),
+        kill_switch_error: state.kill_switch_error.read().await.clone(),
         app_traffic: prev.app_traffic,
         app_traffic_note: prev.app_traffic_note,
         ..Default::default()
@@ -3282,6 +3373,17 @@ pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload,
 #[cfg(test)]
 mod reconnect_tests {
     use super::*;
+
+    #[test]
+    fn subscription_due_manual_never_and_interval_honoured() {
+        let h = 3_600_000i64;
+        assert!(!subscription_due(0, 0, 100 * h), "Manual never auto-updates");
+        assert!(!subscription_due(0, 1, 100 * h));
+        assert!(subscription_due(6, 0, 100 * h), "legacy stamp: due once");
+        assert!(!subscription_due(6, 100 * h, 105 * h));
+        assert!(subscription_due(6, 100 * h, 106 * h));
+        assert!(!subscription_due(24, 100 * h, 100 * h));
+    }
 
     #[test]
     fn backoff_schedule_caps_at_30() {
@@ -3352,24 +3454,21 @@ pub async fn probe_node_cmd(
     };
     let (node_socks, _) = state.running_node_socks().await;
     let port = node_socks.get(&node_id).copied();
-    Ok(scanner::probe_node(&node, port, std::time::Duration::from_secs(5)).await)
+    let result = scanner::probe_node(&node, port, std::time::Duration::from_secs(5)).await;
+    apply_probe_results(&state, std::slice::from_ref(&result)).await?;
+    Ok(result)
 }
 
-#[tauri::command]
-pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, String> {
-    let nodes = {
-        let store = state.store.read().await;
-        store.nodes.clone()
-    };
-    let (node_socks, _) = state.running_node_socks().await;
-    let results =
-        scanner::probe_all(&nodes, &node_socks, std::time::Duration::from_secs(4), 16).await;
-    // Persist the measured latency/loss so the node list (and any reload) shows
-    // real numbers instead of stale ones. gaming_ready means UDP really
-    // round-tripped through the node's own SOCKS port — not mere TCP reach.
+/// Persist measured ping/loss/gaming_ready into the store AND to disk
+/// (save_store): previously probe_all only mutated memory, so pings
+/// vanished on restart, and single-node probe persisted nothing at all.
+async fn apply_probe_results(
+    state: &State<'_, AppState>,
+    results: &[ProbeResult],
+) -> Result<(), String> {
     {
         let mut store = state.store.write().await;
-        for r in &results {
+        for r in results {
             if let Some(n) = store.nodes.iter_mut().find(|n| n.id == r.node_id) {
                 n.latency_ms = r.latency_ms;
                 n.loss_percent = r.loss_percent;
@@ -3381,6 +3480,24 @@ pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, S
             }
         }
     }
+    state
+        .save_store()
+        .await
+        .map_err(|e| format!("ping measured but could not be saved: {e}"))
+}
+
+#[tauri::command]
+pub async fn probe_all(state: State<'_, AppState>) -> Result<Vec<ProbeResult>, String> {
+    let nodes = {
+        let store = state.store.read().await;
+        store.nodes.clone()
+    };
+    let (node_socks, _) = state.running_node_socks().await;
+    let results =
+        scanner::probe_all(&nodes, &node_socks, std::time::Duration::from_secs(4), 16).await;
+    // Persist (memory + disk) so the node list and any restart show
+    // real numbers instead of stale ones.
+    apply_probe_results(&state, &results).await?;
     Ok(results)
 }
 
@@ -3808,6 +3925,12 @@ pub async fn update_settings(
     if before.was_active {
         if let Err(e) = maybe_reconnect(&app, &state, &before, force, "settings change").await { state.status.write().await.error = Some(e.clone()); logs::record(LogLevel::Error, "tunnel", e); }
     } else {
+        if kill_switch_changed && !new.kill_switch {
+            // Rules may persist blocking after a drop; turning the
+            // setting off must actually unblock proxied apps.
+            remove_kill_switch(&state).await;
+            *state.kill_switch_error.write().await = None;
+        }
         // Disconnected: keep an already-running mixed proxy on the new
         // listener settings; everything else applies at next connect.
         if listener_changed {
@@ -3877,13 +4000,29 @@ pub async fn reset_defaults(
 // Core install
 // ---------------------------------------------------------------------------
 
+/// A core binary changed under a live tunnel: reconnect (forced) so the
+/// new binary is what actually serves traffic, instead of the old process
+/// running until some unrelated reconnect. Errors surface to the caller.
+async fn reconnect_after_core_change(
+    app: &tauri::AppHandle,
+    state: &State<'_, AppState>,
+    before: &ConnSnapshot,
+    what: &str,
+) -> Result<(), String> {
+    maybe_reconnect(app, state, before, true, what).await.map(|_| ())
+}
+
 #[tauri::command]
 pub async fn install_core_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     engine: CoreEngine,
 ) -> Result<String, String> {
     let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
-    let path = engine::install_core(&spec, &state.data_dir)
+    let before = conn_snapshot(&state).await;
+    // Explicit Settings reinstall = back to the pinned core (clears any
+    // user-chosen update marker).
+    let path = engine::install_core(&spec, &state.data_dir, true)
         .await
         .map_err(err)?;
     logs::record(
@@ -3891,6 +4030,7 @@ pub async fn install_core_cmd(
         "core",
         format!("installed {} at {}", spec.bin_name, path.display()),
     );
+    reconnect_after_core_change(&app, &state, &before, "core reinstall").await?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -3931,21 +4071,25 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 
 
 #[tauri::command]
-pub async fn import_core_from_file(state: State<'_, AppState>, engine: CoreEngine, path: String) -> Result<String, String> {
+pub async fn import_core_from_file(app: tauri::AppHandle, state: State<'_, AppState>, engine: CoreEngine, path: String) -> Result<String, String> {
     let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
     let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone());
+    let before = conn_snapshot(&state).await;
     let dest = engine::import_core_bytes(&spec, &state.data_dir, &name, &bytes).await.map_err(err)?;
+    reconnect_after_core_change(&app, &state, &before, "core import").await?;
     Ok(dest.to_string_lossy().to_string())
 }
 
 #[tauri::command]
-pub async fn import_core_bytes(state: State<'_, AppState>, engine: CoreEngine, file_name: String, data_base64: String) -> Result<String, String> {
+pub async fn import_core_bytes(app: tauri::AppHandle, state: State<'_, AppState>, engine: CoreEngine, file_name: String, data_base64: String) -> Result<String, String> {
     use base64::Engine as _;
     let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(data_base64.trim())
         .map_err(|e| format!("invalid file data: {e}"))?;
+    let before = conn_snapshot(&state).await;
     let dest = engine::import_core_bytes(&spec, &state.data_dir, &file_name, &bytes).await.map_err(err)?;
+    reconnect_after_core_change(&app, &state, &before, "core import").await?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -3967,9 +4111,11 @@ pub async fn check_core_update(state: State<'_, AppState>, engine: CoreEngine) -
 }
 
 #[tauri::command]
-pub async fn update_core(state: State<'_, AppState>, engine: CoreEngine) -> Result<String, String> {
+pub async fn update_core(app: tauri::AppHandle, state: State<'_, AppState>, engine: CoreEngine) -> Result<String, String> {
     let spec = engine::spec_for(engine).ok_or("this engine has no downloadable core")?;
+    let before = conn_snapshot(&state).await;
     let dest = engine::update_core(&spec, &state.data_dir).await.map_err(err)?;
+    reconnect_after_core_change(&app, &state, &before, "core update").await?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -3994,7 +4140,8 @@ pub async fn core_status(app: tauri::AppHandle, state: State<'_, AppState>) -> R
             "version": version,
             "versionOk": version
                 .as_deref()
-                .is_some_and(|v| v.contains(spec.version_marker)),
+                .is_some_and(|v| engine::version_acceptable(&spec, &state.data_dir, v)),
+            "userChosenVersion": engine::user_chosen_version(&spec, &state.data_dir),
         }));
     }
     Ok(out)

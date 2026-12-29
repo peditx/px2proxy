@@ -6,14 +6,42 @@ use crate::models::{ProxyNode, SubscriptionSource, UserAgentKind};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
+/// Drop nodes whose Reality material is invalid (counted as skipped,
+/// with the reason in warnings where the caller collects them) instead
+/// of importing configs that can only die inside Xray.
+fn filter_invalid_reality(nodes: Vec<ProxyNode>, warnings: &mut Vec<String>) -> (Vec<ProxyNode>, u32) {
+    let mut kept = Vec::new();
+    let mut skipped = 0u32;
+    for node in nodes {
+        match crate::config::validate_reality(&node) {
+            Ok(()) => kept.push(node),
+            Err(e) => {
+                skipped += 1;
+                warnings.push(format!("skipped invalid Reality config: {e}"));
+            }
+        }
+    }
+    (kept, skipped)
+}
+
 /// Parse a blob of share links (one per line, or base64-wrapped).
 pub fn import_text(text: &str) -> Result<(Vec<ProxyNode>, u32)> {
-    uri::parse_many(text)
+    let (nodes, skipped) = uri::parse_many(text)?;
+    let mut warnings = Vec::new();
+    let (nodes, invalid) = filter_invalid_reality(nodes, &mut warnings);
+    for w in warnings {
+        log::warn!("import: {w}");
+    }
+    Ok((nodes, skipped + invalid))
 }
 
 /// Parse a single share link.
 pub fn import_single(uri: &str) -> Result<Option<ProxyNode>> {
-    uri::parse_uri(uri)
+    let node = uri::parse_uri(uri)?;
+    if let Some(node) = &node {
+        crate::config::validate_reality(node).map_err(anyhow::Error::msg)?;
+    }
+    Ok(node)
 }
 
 /// Fetch + parse a subscription URL, returning a ready `SubscriptionSource`.
@@ -24,7 +52,10 @@ pub async fn add_subscription(
     interval_hours: u32,
 ) -> Result<(SubscriptionSource, Vec<ProxyNode>, Vec<String>)> {
     let (body, meta) = subscription::fetch(url, ua).await?;
-    let (mut nodes, skipped) = subscription::parse_body(&body)?;
+    let (nodes, skipped) = subscription::parse_body(&body)?;
+    let mut reality_warnings = Vec::new();
+    let (mut nodes, invalid) = filter_invalid_reality(nodes, &mut reality_warnings);
+    let skipped = skipped + invalid;
     let sub_id = format!("sub-{}", uuid::Uuid::new_v4());
     let mut warnings = Vec::new();
     for n in &mut nodes {
@@ -43,10 +74,12 @@ pub async fn add_subscription(
         user_agent: ua,
         update_interval_hours: interval_hours,
         last_updated: crate::models::now_time(),
+        last_updated_ms: crate::models::now_ms(),
         node_count: nodes.len() as u32,
         used_gb: meta.used_bytes.map(|b| b as f64 / 1e9).unwrap_or(0.0),
         total_gb: meta.total_bytes.map(|b| b as f64 / 1e9).unwrap_or(0.0),
     };
+    warnings.extend(reality_warnings);
     if skipped > 0 {
         warnings.push(format!("{skipped} config(s) could not be parsed"));
     }
@@ -71,6 +104,9 @@ pub async fn sync_subscription(
 ) -> Result<SyncOutcome> {
     let (body, meta) = subscription::fetch(url, ua).await?;
     let (fresh, skipped) = subscription::parse_body(&body)?;
+    let mut reality_warnings = Vec::new();
+    let (fresh, invalid) = filter_invalid_reality(fresh, &mut reality_warnings);
+    let skipped = skipped + invalid;
 
     // Group existing nodes by FULL identity (see subscription::node_key).
     // A queue per key: pre-fix stores may hold several nodes that the old
@@ -135,7 +171,7 @@ pub async fn sync_subscription(
         .map(|(_, n)| n.id.clone())
         .collect();
 
-    let mut warnings = Vec::new();
+    let mut warnings = reality_warnings;
     if skipped > 0 {
         warnings.push(format!("{skipped} config(s) could not be parsed"));
     }

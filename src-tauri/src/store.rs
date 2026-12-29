@@ -2,7 +2,9 @@
 use crate::models::Store;
 use anyhow::{Context, Result};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct StoreFile {
     pub path: PathBuf,
@@ -15,13 +17,48 @@ impl StoreFile {
         }
     }
 
+    fn backup_path(&self) -> PathBuf {
+        self.path.with_extension("json.bak")
+    }
+
+    /// Move a corrupt store.json aside (never delete user data) and fall
+    /// back to the last-good backup, or defaults when there is none.
+    /// Previously a parse error made AppState start from defaults and the
+    /// next save silently overwrote the (recoverable) corrupt file.
+    fn recover_corrupt(&self, why: &str) -> Store {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let quarantine = self
+            .path
+            .with_extension(format!("json.corrupt-{stamp}-{}", std::process::id()));
+        match fs::rename(&self.path, &quarantine) {
+            Ok(()) => log::error!(
+                "store.json is corrupt ({why}); quarantined to {}",
+                quarantine.display()
+            ),
+            Err(e) => log::error!("store.json is corrupt ({why}) and quarantine failed: {e}"),
+        }
+        if let Ok(raw) = fs::read_to_string(self.backup_path()) {
+            if let Ok(store) = serde_json::from_str::<Store>(&raw) {
+                log::warn!("restored store from {}", self.backup_path().display());
+                return store;
+            }
+        }
+        Store::default()
+    }
+
     pub fn load(&self) -> Result<Store> {
         let mut store = if !self.path.exists() {
             Store::default()
         } else {
             let raw = fs::read_to_string(&self.path)
                 .with_context(|| format!("read {}", self.path.display()))?;
-            serde_json::from_str(&raw).context("parse store.json")?
+            match serde_json::from_str(&raw) {
+                Ok(store) => store,
+                Err(e) => self.recover_corrupt(&e.to_string()),
+            }
         };
         if self.migrate(&mut store) {
             let _ = self.save(&store);
@@ -138,10 +175,105 @@ impl StoreFile {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("json.tmp");
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        // Unique tmp per save: concurrent save_store callers used to share
+        // one store.json.tmp and could rename each other's half-written file.
+        let tmp = self.path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let body = serde_json::to_string_pretty(store)?;
-        fs::write(&tmp, body)?;
-        fs::rename(&tmp, &self.path)?;
+        let write_tmp = || -> Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?; // fsync before rename: a crash must not leave a torn store
+            Ok(())
+        };
+        if let Err(e) = write_tmp() {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        // Keep the previous file as last-good backup for corrupt recovery.
+        if self.path.exists() {
+            let _ = fs::copy(&self.path, self.backup_path());
+        }
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        // fsync the directory so the rename itself survives a crash
+        // (best-effort: not supported on every platform).
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (PathBuf, StoreFile) {
+        let dir = std::env::temp_dir().join(format!(
+            "px2proxy-store-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = StoreFile::new(&dir);
+        (dir, file)
+    }
+
+    #[test]
+    fn corrupt_store_is_quarantined_and_backup_restored() {
+        let (dir, file) = temp_store("corrupt");
+        let mut store = Store::default();
+        store.favorites = vec!["node-1".into()];
+        file.save(&store).unwrap();
+        store.favorites = vec!["node-2".into()];
+        file.save(&store).unwrap(); // .bak now holds node-1
+        fs::write(&file.path, "{not json").unwrap();
+        let loaded = file.load().unwrap();
+        assert_eq!(loaded.favorites, vec!["node-1".to_string()], "last-good backup wins");
+        let quarantined: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(fs::read_to_string(quarantined[0].path()).unwrap(), "{not json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_store_without_backup_defaults_and_keeps_file() {
+        let (dir, file) = temp_store("nobak");
+        fs::write(&file.path, "garbage").unwrap();
+        let loaded = file.load().unwrap();
+        assert!(loaded.nodes.is_empty());
+        assert!(!file.path.exists(), "corrupt file moved aside, not overwritten");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_roundtrips_and_leaves_no_tmp() {
+        let (dir, file) = temp_store("roundtrip");
+        let mut store = Store::default();
+        store.favorites = vec!["x".into()];
+        file.save(&store).unwrap();
+        file.save(&store).unwrap();
+        assert_eq!(file.load().unwrap().favorites, vec!["x".to_string()]);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

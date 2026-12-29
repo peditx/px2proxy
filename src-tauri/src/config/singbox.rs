@@ -1148,6 +1148,47 @@ fn proto_outbound(
     }
 }
 
+
+/// Case variants of an executable name for sing-box `process_name`, which
+/// matches case-sensitively while Windows file names are case-insensitive:
+/// a catalog entry `Overwatch.exe` must also match a process sing-box
+/// reports as `overwatch.exe` / `OVERWATCH.EXE`. Original first (tests and
+/// readability), then stem x extension case combinations, deduped.
+fn process_name_variants(name: &str) -> Vec<String> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let mut stems = vec![stem.to_string(), stem.to_ascii_lowercase(), stem.to_ascii_uppercase()];
+    let mut cap = stem.to_ascii_lowercase();
+    if let Some(first) = cap.get_mut(..1) { first.make_ascii_uppercase(); }
+    stems.push(cap);
+    let exts: Vec<Option<String>> = match ext {
+        Some(e) => vec![Some(e.to_string()), Some(e.to_ascii_lowercase()), Some(e.to_ascii_uppercase())],
+        None => vec![None],
+    };
+    let mut out: Vec<String> = Vec::new();
+    // Original spelling first, exactly as catalogued.
+    out.push(name.to_string());
+    for st in &stems {
+        for ex in &exts {
+            let v = match ex { Some(e) => format!("{st}.{e}"), None => st.clone() };
+            if !out.contains(&v) { out.push(v); }
+        }
+    }
+    out
+}
+
+fn expand_process_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        for v in process_name_variants(n) {
+            if !out.contains(&v) { out.push(v); }
+        }
+    }
+    out
+}
+
 /// Valid executable names of a service (catalog or user-created). Invalid
 /// entries are dropped (logged once here) instead of emitting a
 /// `process_name` sing-box can never match.
@@ -1176,7 +1217,7 @@ fn valid_executables(svc: &ServiceApp, log: bool) -> Vec<String> {
             }
         }
     }
-    exes
+    expand_process_names(&exes)
 }
 
 /// What a service's domains should do, independent of its executables.
@@ -1303,7 +1344,7 @@ fn custom_route_rule(
     };
     let base = match rule.rule_type {
         RuleType::Process => match parse_process_pattern(&rule.pattern) {
-            Some(ProcessPattern::Name(name)) => json!({"process_name": [name]}),
+            Some(ProcessPattern::Name(name)) => json!({"process_name": process_name_variants(name)}),
             Some(ProcessPattern::PathRegex(regex)) => {
                 json!({"process_path_regex": [regex]})
             }
@@ -1485,7 +1526,7 @@ fn tun_rules(
     // node server must never be sniffed, hijacked or routed into the
     // tunnel it feeds (the dial-timeout loop). find_process (route
     // level) makes process_name match at all.
-    rules.push(json!({"process_name": self_names, "outbound": "direct"}));
+    rules.push(json!({"process_name": expand_process_names(&self_names), "outbound": "direct"}));
     // Explicit domain/protocol sniffers (all sniffers are on by
     // default; naming them makes the requirement testable and stops
     // unrelated sniffing): dns for the hijack + blocked-domain match,
@@ -2337,7 +2378,7 @@ fn dns_config(
 
 fn process_dns_rule(pattern: &ProcessPattern, server: Option<&str>) -> Value {
     let mut rule = match pattern {
-        ProcessPattern::Name(name) => json!({"process_name": [name]}),
+        ProcessPattern::Name(name) => json!({"process_name": process_name_variants(name)}),
         ProcessPattern::PathRegex(regex) => json!({"process_path_regex": [regex]}),
     };
     match server {
@@ -3008,6 +3049,19 @@ const _ENGINES: [CoreEngine; 1] = [CoreEngine::SingBox];
 mod tests {
     use super::*;
     use crate::import::uri::parse_uri;
+
+
+    #[test]
+    fn process_name_variants_cover_case_insensitive_windows_names() {
+        let v = process_name_variants("Overwatch.exe");
+        assert_eq!(v[0], "Overwatch.exe");
+        for want in ["overwatch.exe", "OVERWATCH.EXE", "Overwatch.EXE", "overwatch.EXE"] {
+            assert!(v.iter().any(|x| x == want), "missing {want} in {v:?}");
+        }
+        let mut dedup = v.clone(); dedup.sort(); dedup.dedup();
+        assert_eq!(dedup.len(), v.len());
+        assert_eq!(process_name_variants("xray.exe")[0], "xray.exe");
+    }
 
     #[test]
     fn xhttp_transport_block_is_xhttp() {

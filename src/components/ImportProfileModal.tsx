@@ -231,7 +231,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
           subUrl.trim(),
           subName.trim() || null,
           subAgent,
-          subInterval > 0 ? subInterval : null,
+          subInterval, // 0 = Manual; null would default to 24h in backend
         );
         if (res.warnings.length > 0) setError(res.warnings.join(' · '));
       } else {
@@ -278,6 +278,22 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
     if (!manualHost.trim()) {
       setError('Server hostname or IP address is required.');
       return;
+    }
+    if (fields.tls === 'reality') {
+      // Mirror backend Reality validation so the error is immediate:
+      // pbk must be a base64 32-byte key, sid even-length hex <= 16, SNI required.
+      const pbk = (fields.publicKey || '').trim();
+      let keyOk = false;
+      try {
+        const b64 = pbk.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+        keyOk = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)).length === 32;
+      } catch { keyOk = false; }
+      if (!keyOk) { setError('Reality public key must be a base64 32-byte key (pbk).'); return; }
+      const sid = (fields.shortId || '').trim();
+      if (sid && (sid.length > 16 || sid.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(sid))) {
+        setError('Reality short ID must be even-length hex, at most 16 characters.'); return;
+      }
+      if (!(fields.sni || '').trim()) { setError('Reality requires an SNI / server name.'); return; }
     }
     setError('');
     setBusy(true);

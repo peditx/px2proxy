@@ -136,6 +136,7 @@ export interface ConnStatusPayload {
   reconnectReason?: string | null;
   /** True while the kill switch is actively dropping routed traffic. */
   killSwitchActive?: boolean;
+  killSwitchError?: string | null;
   /** Per-app bytes for the current session only (absent on older payloads). */
   appTraffic?: AppTrafficStat[];
   /** Why session traffic is unavailable in this engine/mode, if so. */

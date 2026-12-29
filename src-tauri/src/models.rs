@@ -342,8 +342,13 @@ pub struct SubscriptionSource {
     pub name: String,
     pub url: String,
     pub user_agent: UserAgentKind,
+    /// 0 = Manual (never auto-update); >0 = auto-update period.
     pub update_interval_hours: u32,
     pub last_updated: String,
+    /// Epoch ms of last successful sync (scheduler due-check;
+    /// `last_updated` is display-only HH:MM:SS). 0 = legacy/unknown.
+    #[serde(default)]
+    pub last_updated_ms: i64,
     pub node_count: u32,
     pub used_gb: f64,
     pub total_gb: f64,
@@ -1236,6 +1241,10 @@ pub struct ConnStatusPayload {
     /// the setting is off, unsupported, or rule creation failed.
     #[serde(default)]
     pub kill_switch_active: bool,
+    /// Why the kill switch could not arm (setting on but not protected),
+    /// surfaced in the UI instead of only the log. None when armed/off.
+    #[serde(default)]
+    pub kill_switch_error: Option<String>,
     /// Per-service session traffic (WinDivert mode only; reset each
     /// connect, sorted by total bytes descending).
     #[serde(default)]

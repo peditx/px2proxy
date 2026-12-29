@@ -106,6 +106,16 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 remote::sync(remote_handle).await;
             });
+            // Subscription auto-update scheduler: check every 5 minutes
+            // (first pass shortly after startup for overdue/legacy subs).
+            let sched_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                loop {
+                    commands::run_due_subscription_updates(&sched_handle).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

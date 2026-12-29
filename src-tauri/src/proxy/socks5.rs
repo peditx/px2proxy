@@ -442,6 +442,84 @@ impl UdpClients {
 
 type SharedClients = Arc<std::sync::Mutex<UdpClients>>;
 
+/// Delay before re-opening a dead UDP association, by consecutive failure
+/// count: 250ms doubling to a 5s cap. A core that accepts ASSOCIATE and
+/// then immediately drops the relay (or refuses every ASSOCIATE) must not
+/// turn a busy flow into an open/reset spin; a healthy association that
+/// dies once still re-opens almost immediately. Shared by the mixed
+/// proxy's upstream chain and the WinDivert capture flow.
+pub(crate) fn udp_reopen_delay(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.min(5);
+    Duration::from_millis((250u64 << shift).min(5_000))
+}
+
+/// Reader for one upstream chain: responses arrive SOCKS-UDP-wrapped on
+/// `chain.sock`; re-wrap with the reply's actual source and deliver per
+/// UdpClients routing (exact target, else most recent client).
+///
+/// The task ends on any recv error — including ConnectionReset. This
+/// socket only ever sends to the chain's relay address, so a reset
+/// (ICMP port-unreachable, as Windows reports it) means that relay is
+/// gone: the upstream expired/dropped the association while its TCP
+/// control connection stayed open. Ignoring the reset and carrying on
+/// black-holes the client's association for its whole lifetime; ending
+/// the reader lets the association task re-open the chain instead.
+fn spawn_chain_reader(
+    chain: &UdpChain,
+    relay: &Arc<UdpSocket>,
+    clients: &SharedClients,
+) -> tokio::task::JoinHandle<()> {
+    let reader_relay = relay.clone();
+    let reader_clients = clients.clone();
+    let reader_sock = chain.sock.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65_535];
+        loop {
+            let n = match reader_sock.recv_from(&mut buf).await {
+                Ok((n, _)) => n,
+                Err(e) => {
+                    log::debug!("udp chain recv: {e} (upstream relay gone, reopening chain)");
+                    break;
+                }
+            };
+            let Some(parsed) = parse_udp_header(&buf[..n]) else {
+                continue;
+            };
+            let client = reader_clients
+                .lock()
+                .ok()
+                .and_then(|m| m.route_reply(parsed.addr));
+            let Some(client) = client else { continue };
+            let out = wrap_udp_packet(parsed.addr, parsed.data);
+            if let Err(e) = reader_relay.send_to(&out, client).await {
+                log::debug!("udp relay send: {e}");
+            }
+        }
+    })
+}
+
+/// Re-open the upstream chain for an association whose relay died.
+/// `Ok(None)` = direct mode (no chain to reopen); `Err` = the upstream
+/// refused/timed out, so the client association must end honestly
+/// instead of forwarding into the void.
+async fn reopen_chain(up: &Upstream) -> Result<Option<UdpChain>> {
+    let setup = match up {
+        Upstream::Socks5 {
+            host,
+            port,
+            username,
+            password,
+        } => udp_chain_setup(host, *port, username.as_deref(), password.as_deref()),
+        Upstream::Core { host, port } => udp_chain_setup(host, *port, None, None),
+        Upstream::Http { .. } => bail!("upstream is HTTP and cannot carry UDP"),
+        Upstream::Direct => return Ok(None),
+    };
+    match tokio::time::timeout(Duration::from_secs(15), setup).await {
+        Ok(chain) => Ok(Some(chain?)),
+        Err(_) => bail!("upstream udp associate timed out"),
+    }
+}
+
 async fn handle_udp_associate(
     mut control: TcpStream,
     _peer: SocketAddr,
@@ -466,7 +544,7 @@ async fn handle_udp_associate(
     // refuses UDP ASSOCIATE produces an honest SOCKS error reply instead of
     // a success reply followed by silently black-holed datagrams.
     let up = upstream.read().await.clone();
-    let chain: Option<UdpChain> = match &up {
+    let mut chain: Option<UdpChain> = match &up {
         Upstream::Socks5 {
             host,
             port,
@@ -545,44 +623,15 @@ async fn handle_udp_associate(
 
     let clients: SharedClients = Arc::new(std::sync::Mutex::new(UdpClients::default()));
 
-    // Chain reader: upstream responses arrive SOCKS-UDP-wrapped on chain.sock;
-    // re-wrap with the reply's actual source and deliver per UdpClients
-    // routing (exact target, else most recent client). The task is aborted
-    // when the association ends; if it dies on its own, the association ends
-    // too rather than forwarding into the void.
-    let mut reader_task: Option<tokio::task::JoinHandle<()>> = None;
-    if let Some(chain) = &chain {
-        let reader_relay = relay.clone();
-        let reader_clients = clients.clone();
-        let reader_sock = chain.sock.clone();
-        reader_task = Some(tokio::spawn(async move {
-            let mut buf = vec![0u8; 65_535];
-            loop {
-                let n = match reader_sock.recv_from(&mut buf).await {
-                    Ok((n, _)) => n,
-                    // Windows reports an ICMP port-unreachable as a reset on
-                    // the next read; the socket is still good.
-                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                    Err(e) => {
-                        log::debug!("udp chain recv: {e}");
-                        break;
-                    }
-                };
-                let Some(parsed) = parse_udp_header(&buf[..n]) else {
-                    continue;
-                };
-                let client = reader_clients
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.route_reply(parsed.addr));
-                let Some(client) = client else { continue };
-                let out = wrap_udp_packet(parsed.addr, parsed.data);
-                if let Err(e) = reader_relay.send_to(&out, client).await {
-                    log::debug!("udp relay send: {e}");
-                }
-            }
-        }));
-    }
+    // Chain reader (see spawn_chain_reader): if it dies, the upstream
+    // relay is gone and the chain is re-opened below — the client's
+    // association (and its relay address) survives, so a core-side
+    // association expiry is a brief stall, not a permanent black hole.
+    let mut reader_task: Option<tokio::task::JoinHandle<()>> = chain
+        .as_ref()
+        .map(|c| spawn_chain_reader(c, &relay, &clients));
+    let mut chain_opened = Instant::now();
+    let mut chain_failures: u32 = 0;
 
     let mut buf = vec![0u8; 65_535];
 
@@ -590,6 +639,7 @@ async fn handle_udp_associate(
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
+        let mut chain_dead = false;
         tokio::select! {
             received = relay.recv_from(&mut buf) => {
                 let (n, src) = match received {
@@ -619,7 +669,15 @@ async fn handle_udp_associate(
                     if let Some(chain) = &chain {
                         let pkt = wrap_udp_packet(target, parsed.data);
                         if let Err(e) = chain.sock.send_to(&pkt, chain.relay_addr).await {
-                            log::debug!("udp chain send: {e}");
+                            // Oversized datagram: this packet's fault,
+                            // not the chain's. Anything else (reset /
+                            // refused from the relay) means the upstream
+                            // association is dead: reopen it instead of
+                            // silently swallowing every later packet.
+                            if e.kind() != std::io::ErrorKind::InvalidInput {
+                                log::debug!("udp chain send: {e} (reopening chain)");
+                                chain_dead = true;
+                            }
                         }
                     } else if let Err(e) = relay.send_to(parsed.data, target).await {
                         log::debug!("udp direct send: {e}");
@@ -640,9 +698,44 @@ async fn handle_udp_associate(
                     Some(h) => { let _ = h.await; }
                     None => std::future::pending::<()>().await,
                 }
-            } => break,
+            } => {
+                reader_task = None;
+                chain_dead = chain.is_some();
+            }
             // Wake periodically so the shutdown flag is honored even when idle.
-            _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        if chain_dead {
+            if let Some(h) = reader_task.take() {
+                h.abort();
+            }
+            // Dropping the old chain closes its control connection, so
+            // the upstream tears the dead association down fully.
+            drop(chain.take());
+            if chain_opened.elapsed() >= Duration::from_secs(30) {
+                chain_failures = 0;
+            }
+            tokio::time::sleep(udp_reopen_delay(chain_failures)).await;
+            chain_failures = chain_failures.saturating_add(1);
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            match reopen_chain(&up).await {
+                Ok(new_chain) => {
+                    chain = new_chain;
+                    chain_opened = Instant::now();
+                    reader_task = chain
+                        .as_ref()
+                        .map(|c| spawn_chain_reader(c, &relay, &clients));
+                }
+                Err(e) => {
+                    // Honest end: closing the control connection tells
+                    // the client to re-associate, instead of leaving
+                    // it sending into a black hole.
+                    log::warn!("udp chain reopen failed, ending association: {e:#}");
+                    break;
+                }
+            }
         }
     }
 
@@ -740,6 +833,12 @@ async fn udp_chain_setup(
     // host itself (127.0.0.1 for the loopback core).
     let fallback_ip = upstream_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     let relay_addr = read_bnd_addr(&mut ctrl, rep[3], fallback_ip).await?;
+
+    // Connect the chain socket to the relay: replies can then only come
+    // from the relay itself (no stranger injecting wrapped datagrams),
+    // and a dead relay surfaces as a reset/refused error on recv/send
+    // instead of silent black-holing (see spawn_chain_reader).
+    sock.connect(relay_addr).await?;
 
     Ok(UdpChain {
         sock: Arc::new(sock),
@@ -911,30 +1010,63 @@ async fn udp_probe_inner(socks_port: u16) -> Result<()> {
     let packet = wrap_udp_packet(target, &query);
 
     let mut buf = vec![0u8; 2048];
+    // One send per attempt window, however the wait ends. Stray
+    // datagrams, replies with a foreign txid and ConnectionReset (ICMP
+    // from a dead relay) all used to `continue` straight back to the
+    // send: a reset/stray flood turned the probe into a busy spin that
+    // also flooded the relay with re-sends for the whole timeout. Now
+    // they are ignored until the attempt window expires, the number
+    // ignored per window is capped (then we simply sleep the window
+    // out), and re-sends happen at most once a second. The caller's
+    // outer timeout still bounds the total.
+    const ATTEMPT_WINDOW: Duration = Duration::from_secs(1);
+    const MAX_IGNORED_PER_ATTEMPT: u32 = 32;
     loop {
-        udp.send_to(&packet, relay_addr).await?;
-        // Wait up to a second per attempt; the outer timeout bounds the total.
-        match tokio::time::timeout(Duration::from_secs(1), udp.recv_from(&mut buf)).await {
-            Ok(Ok((n, _from))) => {
-                let Some(parsed) = parse_udp_header(&buf[..n]) else {
-                    continue; // not SOCKS-wrapped; keep waiting
-                };
-                match validate_dns_response(parsed.data, txid) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => {
-                        // A reply carrying our txid but failing validation is
-                        // a definitive answer; anything else is stray traffic.
-                        if parsed.data.len() >= 2
-                            && u16::from_be_bytes([parsed.data[0], parsed.data[1]]) == txid
-                        {
-                            return Err(e.context("udp probe: bad dns response"));
+        match udp.send_to(&packet, relay_addr).await {
+            Ok(_) => {}
+            // A dead relay reports the previous send's ICMP error here;
+            // that is a failed attempt, not a reason to abort the probe
+            // (or to spin): wait the window out and re-send.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => return Err(e.into()),
+        }
+        let deadline = Instant::now() + ATTEMPT_WINDOW;
+        let mut ignored: u32 = 0;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break; // attempt window over; re-send
+            };
+            if ignored >= MAX_IGNORED_PER_ATTEMPT {
+                tokio::time::sleep(remaining).await;
+                break;
+            }
+            match tokio::time::timeout(remaining, udp.recv_from(&mut buf)).await {
+                Ok(Ok((n, _from))) => {
+                    let Some(parsed) = parse_udp_header(&buf[..n]) else {
+                        ignored += 1;
+                        continue; // not SOCKS-wrapped; keep waiting
+                    };
+                    match validate_dns_response(parsed.data, txid) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            // A reply carrying our txid but failing
+                            // validation is a definitive answer;
+                            // anything else is stray traffic.
+                            if parsed.data.len() >= 2
+                                && u16::from_be_bytes([parsed.data[0], parsed.data[1]]) == txid
+                            {
+                                return Err(e.context("udp probe: bad dns response"));
+                            }
+                            ignored += 1;
                         }
                     }
                 }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    ignored += 1;
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => break, // attempt window over; re-send
             }
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => continue, // attempt timed out; re-send
         }
     }
     // `ctrl` drops here, ending the association.
@@ -1282,7 +1414,156 @@ mod tests {
     async fn udp_probe_rejects_servfail() {
         let port = fake_socks_dns(true).await;
         let err = udp_probe(port, Duration::from_secs(5)).await.unwrap_err();
-        assert!(format!("{err:#}").contains("rcode 2"), "unexpected error: {err:#}");
+        assert!(
+            format!("{err:#}").contains("rcode 2"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn udp_reopen_backoff_is_bounded() {
+        // First reopen is near-immediate; repeated instant deaths back
+        // off to a 5s cap instead of spinning ASSOCIATE/reset.
+        assert_eq!(udp_reopen_delay(0), Duration::from_millis(250));
+        assert_eq!(udp_reopen_delay(1), Duration::from_millis(500));
+        assert_eq!(udp_reopen_delay(4), Duration::from_secs(4));
+        assert_eq!(udp_reopen_delay(5), Duration::from_secs(5));
+        assert_eq!(udp_reopen_delay(1_000), Duration::from_secs(5));
+    }
+
+    /// Fake core whose first association echoes once and then dies
+    /// (relay socket and control connection dropped); the second
+    /// association echoes normally. Returns the core port.
+    async fn fake_core_dying_once() -> u16 {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut ctrl, _)) = listener.accept().await else {
+                    return;
+                };
+                let first = accepts.fetch_add(1, Ordering::SeqCst) == 0;
+                tokio::spawn(async move {
+                    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    let mut hello = [0u8; 3];
+                    if ctrl.read_exact(&mut hello).await.is_err() {
+                        return;
+                    }
+                    if ctrl.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+                    let mut req = [0u8; 10];
+                    if ctrl.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                    reply.extend_from_slice(&udp.local_addr().unwrap().port().to_be_bytes());
+                    if ctrl.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let Ok((n, from)) = udp.recv_from(&mut buf).await else {
+                            return;
+                        };
+                        if udp.send_to(&buf[..n], from).await.is_err() {
+                            return;
+                        }
+                        if first {
+                            // Relay and control die together, as when
+                            // the core drops/expires the association.
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn chain_reopens_after_upstream_relay_dies() {
+        let core = Upstream::Core {
+            host: "127.0.0.1".into(),
+            port: fake_core_dying_once().await,
+        };
+        let (mut proxy, port) = start_proxy(core).await;
+        let client = associate(port).await;
+        let dst: SocketAddr = "203.0.113.7:50000".parse().unwrap();
+
+        client.send_to(dst, b"one").await;
+        assert!(client.recv().await.ends_with(b"one"));
+
+        // The upstream relay is now dead. Sending again must trigger a
+        // chain reopen (reset on the connected chain socket), not
+        // black-hole the association: within a few seconds a re-sent
+        // packet is echoed by the second association. The packet that
+        // discovers the death is lost, as UDP allows.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut buf = [0u8; 2048];
+        loop {
+            assert!(Instant::now() < deadline, "chain never reopened");
+            client.send_to(dst, b"two").await;
+            match tokio::time::timeout(Duration::from_millis(300), client.udp.recv(&mut buf)).await
+            {
+                Ok(Ok(n)) if buf[..n].ends_with(b"two") => break,
+                _ => continue,
+            }
+        }
+
+        proxy.stop();
+    }
+
+    #[tokio::test]
+    async fn udp_probe_stray_flood_does_not_spin_resends() {
+        use std::sync::atomic::AtomicUsize;
+        // Fake SOCKS server: every probe query is answered with a burst
+        // of stray (foreign-txid) datagrams and never a valid reply.
+        // The probe must re-send at most once per attempt window, not
+        // once per stray datagram.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let seen = queries.clone();
+        tokio::spawn(async move {
+            let (mut ctrl, _) = listener.accept().await.unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut hello = [0u8; 3];
+            ctrl.read_exact(&mut hello).await.unwrap();
+            ctrl.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            ctrl.read_exact(&mut req).await.unwrap();
+            let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+            reply.extend_from_slice(&udp.local_addr().unwrap().port().to_be_bytes());
+            ctrl.write_all(&reply).await.unwrap();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = udp.recv_from(&mut buf).await else {
+                    return;
+                };
+                let _ = n;
+                seen.fetch_add(1, Ordering::SeqCst);
+                // 100 strays: SOCKS-wrapped DNS with a foreign txid.
+                let mut stray = build_dns_query(0x4242, "example.com");
+                stray[2] = 0x81;
+                stray[3] = 0x80;
+                stray[7] = 1;
+                let out = wrap_udp_packet("1.0.0.1:53".parse().unwrap(), &stray);
+                for _ in 0..100 {
+                    let _ = udp.send_to(&out, from).await;
+                }
+            }
+        });
+
+        let err = udp_probe(port, Duration::from_millis(2_500))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        // Sends at ~0s, ~1s, ~2s: a handful, never one per stray.
+        let sent = queries.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&sent), "probe sent {sent} queries in 2.5s");
     }
 
     // -- Windows-only: the WinDivert capture path's own SOCKS client --------

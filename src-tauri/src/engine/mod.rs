@@ -103,6 +103,40 @@ fn cores_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("cores")
 }
 
+/// Marker recording a core version the USER explicitly chose (Settings
+/// "Update core" / import-from-file). Without it, ensure_core saw a
+/// non-pinned version on the next connect and silently reinstalled the
+/// pinned core — the update never took effect. An explicit pinned
+/// reinstall (install_core with force) clears the marker.
+fn user_core_marker(spec: &CoreSpec, data_dir: &Path) -> PathBuf {
+    cores_dir(data_dir).join(format!("{}.user-chosen", spec.bin_name))
+}
+
+pub fn user_chosen_version(spec: &CoreSpec, data_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(user_core_marker(spec, data_dir))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn record_user_chosen(spec: &CoreSpec, data_dir: &Path, version: &str) {
+    let _ = std::fs::create_dir_all(cores_dir(data_dir));
+    if let Err(e) = std::fs::write(user_core_marker(spec, data_dir), version) {
+        log::warn!(
+            "could not record user-chosen {} version: {e}",
+            spec.bin_name
+        );
+    }
+}
+
+/// True when `version` is acceptable to run: the pinned build, or the
+/// exact build the user explicitly updated/imported to.
+pub fn version_acceptable(spec: &CoreSpec, data_dir: &Path, version: &str) -> bool {
+    version.contains(spec.version_marker)
+        || user_chosen_version(spec, data_dir)
+            .is_some_and(|v| version.contains(&v) || v.contains(version.trim()))
+}
+
 /// Locate an already-installed core binary.
 pub fn find_core(spec: &CoreSpec, data_dir: &Path, resource_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -167,14 +201,17 @@ fn install_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
+/// `force_pinned`: explicit user reinstall from Settings — replace even a
+/// user-chosen updated core and clear its marker. Internal repair calls
+/// pass false so a user update is never silently reverted.
+pub async fn install_core(spec: &CoreSpec, data_dir: &Path, force_pinned: bool) -> Result<PathBuf> {
     let _guard = install_lock().lock().await;
     // Bounded but generous: githubusercontent is heavily throttled on
     // some networks (a 35 MB core at ~50 KB/s needs ~12 min). Downloads
     // resume from the .part file, so a timeout is not lost progress.
     match tokio::time::timeout(
         std::time::Duration::from_secs(20 * 60),
-        install_core_inner(spec, data_dir),
+        install_core_inner(spec, data_dir, force_pinned),
     )
     .await
     {
@@ -187,7 +224,11 @@ pub async fn install_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     }
 }
 
-async fn install_core_inner(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
+async fn install_core_inner(
+    spec: &CoreSpec,
+    data_dir: &Path,
+    force_pinned: bool,
+) -> Result<PathBuf> {
     let dest_dir = cores_dir(data_dir);
     std::fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(spec.bin_name);
@@ -200,7 +241,8 @@ async fn install_core_inner(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf>
             .is_file();
     if dest.is_file() && pt_present {
         match core_version(&dest, spec.engine).await {
-            Some(v) if v.contains(spec.version_marker) => return Ok(dest),
+            Some(v) if !force_pinned && version_acceptable(spec, data_dir, &v) => return Ok(dest),
+            Some(v) if v.contains(spec.version_marker) && !force_pinned => return Ok(dest),
             Some(v) => log::warn!(
                 "{} is '{v}' but px2proxy is validated against {} — reinstalling the pinned core",
                 spec.bin_name,
@@ -225,6 +267,7 @@ async fn install_core_inner(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf>
 
     let bytes = download_core_archive(&client, spec, &dest_dir).await?;
     extract_exe(&bytes, spec.archive_name, &dest)?;
+    let _ = std::fs::remove_file(user_core_marker(spec, data_dir));
     log::info!(
         "installed core {} {} at {}",
         spec.bin_name,
@@ -528,6 +571,7 @@ pub async fn import_core_bytes(spec: &CoreSpec, data_dir: &Path, file_name: &str
             if !v.contains(spec.version_marker) {
                 log::warn!("imported {} is '{v}', px2proxy is validated against {}", spec.bin_name, spec.pinned_tag);
             }
+            record_user_chosen(spec, data_dir, &v);
             log::info!("imported core {} ({v}) from {file_name}", spec.bin_name);
             Ok(dest)
         }
@@ -571,7 +615,7 @@ pub async fn update_core(spec: &CoreSpec, data_dir: &Path) -> Result<PathBuf> {
     let dest = dest_dir.join(spec.bin_name);
     extract_exe(&bytes, spec.archive_name, &dest)?;
     match core_version(&dest, spec.engine).await {
-        Some(ver) => { log::info!("updated core {} to {ver}", spec.bin_name); Ok(dest) }
+        Some(ver) => { record_user_chosen(spec, data_dir, &ver); log::info!("updated core {} to {ver}", spec.bin_name); Ok(dest) }
         None => bail!("updated {} did not report a version", spec.bin_name),
     }
 }
@@ -598,7 +642,11 @@ async fn ensure_core(
 ) -> Result<PathBuf> {
     if let Some(found) = find_core(spec, data_dir, resource_dir) {
         match core_version(&found, spec.engine).await {
-            Some(v) if v.contains(spec.version_marker) => {
+            Some(v) if version_acceptable(spec, data_dir, &v) => {
+                if !v.contains(spec.version_marker) {
+                    log::info!("using user-chosen {} '{v}' (pinned is {})", spec.bin_name, spec.pinned_tag);
+                    return Ok(found);
+                }
                 // Bundled core (Xray/sing-box ship in the installer):
                 // copy into the data cores dir on first use so updates
                 // and manual replacement have one canonical place and
@@ -627,7 +675,7 @@ async fn ensure_core(
                     found.display(),
                     spec.pinned_tag
                 );
-                return install_core(spec, data_dir).await.map_err(|e| {
+                return install_core(spec, data_dir, false).await.map_err(|e| {
                     anyhow::anyhow!(
                         "the installed {} core is '{v}' but px2proxy needs {} and the pinned core could not be downloaded ({e:#}) — connect to the internet once or reinstall the core from Settings",
                         engine_label(spec.engine),
@@ -641,7 +689,7 @@ async fn ensure_core(
                     spec.bin_name,
                     found.display()
                 );
-                return install_core(spec, data_dir).await.map_err(|e| {
+                return install_core(spec, data_dir, false).await.map_err(|e| {
                     anyhow::anyhow!(
                         "the installed {} core did not report a version and the pinned core {} could not be downloaded ({e:#})",
                         engine_label(spec.engine),
@@ -656,7 +704,7 @@ async fn ensure_core(
         engine_label(spec.engine),
         spec.pinned_tag
     );
-    install_core(spec, data_dir).await.map_err(|e| {
+    install_core(spec, data_dir, false).await.map_err(|e| {
         anyhow::anyhow!(
             "the {} core is not installed and the pinned core {} could not be downloaded ({e:#}) — connect to the internet once or install it from Settings",
             engine_label(spec.engine),
@@ -1539,7 +1587,7 @@ pub async fn start_external_node_capped(
                 log::info!(
                     "psiphon companions (pt/) are missing — installing them with the Aether core …"
                 );
-                install_core(&spec, data_dir).await?;
+                install_core(&spec, data_dir, false).await?;
             }
             if !pt_bin.is_file() && aether_needs_psiphon_bin(&a) {
                 bail!("Psiphon needs psiphon-tunnel-core from the Aether archive's pt/ folder, which is missing — reinstall the Aether core from Settings or turn Psiphon / handshake-via off");
@@ -1957,7 +2005,21 @@ pub fn kill_orphan_cores(data_dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{core_download_urls, socks5_handshake_ok, AETHER, PATTN, SINGBOX, XRAY};
+    use super::{core_download_urls, record_user_chosen, socks5_handshake_ok, version_acceptable, AETHER, PATTN, SINGBOX, XRAY};
+
+
+    #[test]
+    fn user_chosen_core_version_is_accepted_not_reverted() {
+        let dir = std::env::temp_dir().join(format!("px2proxy-core-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(version_acceptable(&XRAY, &dir, "Xray 26.12.22"));
+        assert!(!version_acceptable(&XRAY, &dir, "Xray 99.0.0"));
+        record_user_chosen(&XRAY, &dir, "Xray 99.0.0 (windows/amd64)");
+        assert!(version_acceptable(&XRAY, &dir, "Xray 99.0.0 (windows/amd64)"));
+        assert!(!version_acceptable(&XRAY, &dir, "Xray 98.0.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn core_download_urls_are_pinned_direct_then_mirrors() {

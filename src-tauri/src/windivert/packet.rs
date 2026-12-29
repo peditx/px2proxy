@@ -296,16 +296,35 @@ pub struct TcpInfo {
     pub rst: bool,
 }
 
-/// Parses an IPv4 TCP packet header. IPv6 TCP is not redirected.
-pub fn parse_tcp_v4(pkt: &[u8]) -> Option<TcpInfo> {
+/// Validated IPv4/TCP geometry: (ihl, ip_total_len, tcp_data_offset).
+/// Every TCP entry point goes through here so a malformed captured packet
+/// (total length below the headers, a fragment, a data offset outside the
+/// segment) is rejected instead of panicking on a slice/underflow.
+fn tcp_geometry(pkt: &[u8]) -> Option<(usize, usize, usize)> {
     if pkt.len() < 20 || pkt[0] >> 4 != 4 || pkt[9] != TCP {
         return None;
     }
     let ihl = (pkt[0] & 0x0f) as usize * 4;
+    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
     let frag = u16::from_be_bytes([pkt[6], pkt[7]]);
-    if ihl < 20 || pkt.len() < ihl + 20 || frag & 0x1fff != 0 {
+    // No fragments at all: MF set means the segment is incomplete, a
+    // non-zero offset means this piece has no TCP header.
+    if ihl < 20 || frag & 0x3fff != 0 {
         return None;
     }
+    if total < ihl + 20 || total > pkt.len() {
+        return None;
+    }
+    let data_off = (pkt[ihl + 12] >> 4) as usize * 4;
+    if data_off < 20 || data_off > total - ihl {
+        return None;
+    }
+    Some((ihl, total, data_off))
+}
+
+/// Parses an IPv4 TCP packet header. IPv6 TCP is not redirected.
+pub fn parse_tcp_v4(pkt: &[u8]) -> Option<TcpInfo> {
+    let (ihl, _, _) = tcp_geometry(pkt)?;
     let t = &pkt[ihl..];
     Some(TcpInfo {
         src: SocketAddrV4::new(
@@ -323,26 +342,21 @@ pub fn parse_tcp_v4(pkt: &[u8]) -> Option<TcpInfo> {
 }
 
 /// Payload length of an IPv4 TCP packet (bytes after the TCP header).
+/// 0 for anything malformed.
 pub fn tcp_payload_len(pkt: &[u8]) -> usize {
-    let Some(_) = parse_tcp_v4(pkt) else {
-        return 0;
-    };
-    let ihl = (pkt[0] & 0x0f) as usize * 4;
-    let total = (u16::from_be_bytes([pkt[2], pkt[3]]) as usize).min(pkt.len());
-    let t = &pkt[ihl..total];
-    let data_off = ((t[12] >> 4) as usize * 4).max(20);
-    t.len().saturating_sub(data_off)
+    match tcp_geometry(pkt) {
+        Some((ihl, total, data_off)) => total - ihl - data_off,
+        None => 0,
+    }
 }
 
 /// Builds the RST|ACK a server would send back for this outbound IPv4 TCP packet,
 /// to end a connection on the program's side at once.
 pub fn build_tcp_rst_v4(pkt: &[u8]) -> Option<Vec<u8>> {
     let info = parse_tcp_v4(pkt)?;
-    let ihl = (pkt[0] & 0x0f) as usize * 4;
-    let total = (u16::from_be_bytes([pkt[2], pkt[3]]) as usize).min(pkt.len());
+    let (ihl, total, data_off) = tcp_geometry(pkt)?;
     let t = &pkt[ihl..total];
-    let data_off = ((t[12] >> 4) as usize * 4).max(20);
-    let mut payload = t.len().saturating_sub(data_off) as u32;
+    let mut payload = (t.len() - data_off) as u32;
     if t[13] & 0x01 != 0 {
         payload += 1; // FIN takes a sequence number
     }
@@ -365,11 +379,9 @@ pub fn build_tcp_rst_v4(pkt: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Rewrites addresses and ports of an IPv4 TCP packet in place and recomputes the
-/// IP and TCP checksums.
+/// IP and TCP checksums. Malformed packets are left untouched (None).
 pub fn rewrite_tcp_v4(pkt: &mut [u8], src: SocketAddrV4, dst: SocketAddrV4) -> Option<()> {
-    parse_tcp_v4(pkt)?;
-    let ihl = (pkt[0] & 0x0f) as usize * 4;
-    let total = (u16::from_be_bytes([pkt[2], pkt[3]]) as usize).min(pkt.len());
+    let (ihl, total, _) = tcp_geometry(pkt)?;
     pkt[12..16].copy_from_slice(&src.ip().octets());
     pkt[16..20].copy_from_slice(&dst.ip().octets());
     pkt[ihl..ihl + 2].copy_from_slice(&src.port().to_be_bytes());
@@ -890,6 +902,54 @@ mod tests {
         assert_eq!(fold(sum(&rst[..20], 0)), 0, "IP checksum");
         let pseudo = sum(&rst[16..20], sum(&rst[12..16], 0)) + TCP as u32 + 20;
         assert_eq!(fold(sum(&rst[20..], pseudo)), 0, "TCP checksum");
+    }
+
+    #[test]
+    fn malformed_tcp_never_panics() {
+        // Valid baseline: 20-byte IP + 20-byte TCP + 3 payload.
+        let mut base = vec![
+            0x45, 0, 0, 43, 0, 0, 0x40, 0, 64, TCP, 0, 0, 10, 0, 0, 2, 93, 184, 216, 34,
+        ];
+        base.extend_from_slice(&[
+            0xc3, 0x50, 0x01, 0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0,
+        ]);
+        base.extend_from_slice(b"abc");
+        assert!(parse_tcp_v4(&base).is_some());
+        assert_eq!(tcp_payload_len(&base), 3);
+
+        let s: SocketAddrV4 = "1.2.3.4:5".parse().unwrap();
+        let d: SocketAddrV4 = "6.7.8.9:10".parse().unwrap();
+        // Every truncation and single-byte header mutation: no panic, and
+        // the geometry-corrupting ones are rejected outright.
+        for len in 0..base.len() {
+            let pkt = &base[..len];
+            let _ = parse_tcp_v4(pkt);
+            let _ = tcp_payload_len(pkt);
+            let _ = build_tcp_rst_v4(pkt);
+            let mut owned = pkt.to_vec();
+            let _ = rewrite_tcp_v4(&mut owned, s, d);
+        }
+        for (idx, val) in [
+            (0usize, 0x44u8), // ihl < 20
+            (0, 0x4f),        // ihl beyond packet
+            (2, 0xff),        // total > captured
+            (3, 10),          // total < headers (old slice panic)
+            (3, 39),          // total cuts TCP header
+            (6, 0x20),        // MF fragment
+            (7, 0x01),        // fragment offset
+            (32, 0x00),       // data offset 0
+            (32, 0x40),       // data offset < 20
+            (32, 0xf0),       // data offset beyond segment
+        ] {
+            let mut pkt = base.clone();
+            pkt[idx] = val;
+            assert!(parse_tcp_v4(&pkt).is_none(), "idx {idx} val {val:#x}");
+            assert_eq!(tcp_payload_len(&pkt), 0);
+            assert!(build_tcp_rst_v4(&pkt).is_none());
+            let before = pkt.clone();
+            assert!(rewrite_tcp_v4(&mut pkt, s, d).is_none());
+            assert_eq!(pkt, before, "malformed packet must be untouched");
+        }
     }
 
     #[test]

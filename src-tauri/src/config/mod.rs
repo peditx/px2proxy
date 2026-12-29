@@ -7,6 +7,76 @@ pub mod xray;
 use crate::models::{CoreEngine, ProtocolType, ProxyNode, ProxySettings, ServiceApp, Store, TunMode};
 use anyhow::Result;
 
+
+/// Shared Reality validation for every entry point (import, manual UI
+/// save, Xray/PattN config generation — Reality always runs on Xray, so
+/// the sing-box-only check never protected the real path). A Reality
+/// node with a missing/garbage public key, bad short id or no SNI used
+/// to import happily and die inside the core with a buried error.
+pub fn validate_reality(node: &ProxyNode) -> Result<(), String> {
+    let Some(f) = node.manual_fields.as_ref() else {
+        return Ok(());
+    };
+    if f.tls != Some(crate::models::TlsKind::Reality) {
+        return Ok(());
+    }
+    let key = f
+        .public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("Reality node {:?} is missing its public key (pbk)", node.name))?;
+    if !valid_reality_key(key) {
+        return Err(format!(
+            "Reality node {:?}: public key is not a base64 32-byte key",
+            node.name
+        ));
+    }
+    if let Some(sid) = f.short_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if sid.len() > 16 || sid.len() % 2 != 0 || !sid.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Reality node {:?}: short id {sid:?} is not even-length hex of at most 16 chars",
+                node.name
+            ));
+        }
+    }
+    let sni = f
+        .sni
+        .as_deref()
+        .map(|v| v.trim().trim_end_matches('.'))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("Reality node {:?} is missing its TLS server name (sni)", node.name))?;
+    if sni.contains('*')
+        || !(sni.parse::<std::net::IpAddr>().is_ok()
+            || (sni.len() <= 253
+                && sni.split('.').all(|l| {
+                    !l.is_empty()
+                        && l.len() <= 63
+                        && !l.starts_with('-')
+                        && !l.ends_with('-')
+                        && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })))
+    {
+        return Err(format!("Reality node {:?}: invalid SNI {sni:?}", node.name));
+    }
+    if f.allow_insecure.unwrap_or(false) {
+        return Err(format!(
+            "Reality node {:?}: allowInsecure is meaningless with Reality",
+            node.name
+        ));
+    }
+    Ok(())
+}
+
+fn valid_reality_key(raw: &str) -> bool {
+    use base64::Engine as _;
+    let raw = raw.trim().trim_end_matches('=');
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(raw));
+    matches!(decoded, Ok(bytes) if bytes.len() == 32 && bytes.iter().any(|b| *b != 0))
+}
+
 /// Decide which core engine a node needs.
 /// - hysteria2 / wireguard → sing-box (xray cannot run them)
 /// - vmess over ws, vless over ws or reality → xray (per field experience)
@@ -111,6 +181,25 @@ pub fn generate(
 mod tests {
     use super::*;
     use crate::import::uri::parse_uri;
+
+    #[test]
+    fn reality_validation_rejects_garbage_material() {
+        let good = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M&sid=abcd#X").unwrap().unwrap();
+        assert!(validate_reality(&good).is_ok());
+        for uri in [
+            "vless://abc@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=PUB&sid=abcd#X",
+            "vless://abc@1.2.3.4:443?security=reality&sni=www.microsoft.com&sid=abcd#X",
+            "vless://abc@1.2.3.4:443?security=reality&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M#X",
+            "vless://abc@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M&sid=xyz#X",
+            "vless://abc@1.2.3.4:443?security=reality&sni=www.microsoft.com&pbk=WgchQDpa3fHiQZ1YbU8W4GFbbHCrDGut0nYrixsb-0M&sid=abc#X",
+        ] {
+            let node = parse_uri(uri).unwrap().unwrap();
+            assert!(validate_reality(&node).is_err(), "{uri}");
+        }
+        // Non-Reality nodes are untouched.
+        let plain = parse_uri("vless://abc@1.2.3.4:443?security=tls&sni=example.com#X").unwrap().unwrap();
+        assert!(validate_reality(&plain).is_ok());
+    }
 
     #[test]
     fn wintun_always_means_singbox_tun() {

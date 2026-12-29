@@ -3488,9 +3488,32 @@ async fn dns_tcp_flow(
     }
 }
 
+/// Sleep `delay` while draining the flow queue (stale game/voice packets
+/// are worthless; queueing them only bursts them into the new
+/// association). Returns false when the flow was closed meanwhile.
+async fn drain_flow_for(rx: &mut FlowRx, delay: Duration) -> bool {
+    let retry = tokio::time::sleep(delay);
+    tokio::pin!(retry);
+    loop {
+        tokio::select! {
+            _ = &mut retry => return true,
+            m = rx.recv() => if m.is_none() { return false },
+        }
+    }
+}
+
 /// Carries one UDP flow through a SOCKS5 UDP association to the mixed proxy,
 /// re-opening it if the proxy or the upstream drops it. DNS flows (port 53) are
 /// diverted to [`dns_tcp_flow`] because the node drops UDP.
+///
+/// A reset on this socket is never "ignore and carry on": the socket is
+/// connected to the association's relay port only, so an ICMP
+/// port-unreachable (Windows surfaces it as ConnectionReset on recv, and
+/// often on the next send) means that relay is gone — the core expired
+/// or dropped the association while its TCP control connection stayed
+/// open. Continuing on the same association black-holes the flow for its
+/// whole lifetime; the only recovery is a fresh ASSOCIATE. The same goes
+/// for a failed send, which used to be silently swallowed.
 async fn udp_flow_task(
     shared: Arc<Shared>,
     key: FlowKey,
@@ -3505,38 +3528,53 @@ async fn udp_flow_task(
     let mut buf = vec![0u8; 65_536];
     let mut out = Vec::with_capacity(2048);
     let mut ctrl_buf = [0u8; 64];
+    // Consecutive associations that died without carrying a reply (or
+    // failed to open at all); drives the reopen backoff. A reply, or an
+    // association that lived a while before dying, resets it.
+    let mut failures: u32 = 0;
     loop {
         let assoc = match socks::Association::open(socks).await {
             Ok(a) => a,
             Err(e) => {
-                log::warn!("udp flow {key:?} exe={exe}: SOCKS UDP association via {socks} failed: {e:#}");
-                // Keep draining so the queue does not fill with stale packets.
-                let retry = tokio::time::sleep(Duration::from_secs(1));
-                tokio::pin!(retry);
-                loop {
-                    tokio::select! {
-                        _ = &mut retry => break,
-                        m = rx.recv() => if m.is_none() { return },
-                    }
+                log::warn!(
+                    "udp flow {key:?} exe={exe}: SOCKS UDP association via {socks} failed: {e:#}"
+                );
+                if !drain_flow_for(&mut rx, crate::proxy::socks5::udp_reopen_delay(failures)).await
+                {
+                    return;
                 }
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
         let Association { mut ctrl, udp } = assoc;
-        loop {
+        let opened = Instant::now();
+        let mut got_reply = false;
+        'association: loop {
             tokio::select! {
                 m = rx.recv() => {
                     let Some((dst, payload)) = m else { return };
                     socks::encode(dst, &payload, &mut out);
-                    let _ = udp.send(&out).await;
+                    if let Err(e) = udp.send(&out).await {
+                        // An oversized datagram is this packet's fault,
+                        // not the association's: drop it and carry on.
+                        if e.kind() == std::io::ErrorKind::InvalidInput {
+                            continue 'association;
+                        }
+                        log::debug!("udp flow {key:?}: association send failed ({e}), reopening");
+                        break 'association;
+                    }
                 }
                 r = udp.recv(&mut buf) => {
                     let n = match r {
                         Ok(n) => n,
-                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                        Err(_) => break,
+                        Err(e) => {
+                            log::debug!("udp flow {key:?}: association recv failed ({e}), reopening");
+                            break 'association;
+                        }
                     };
-                    let Ok((from, payload)) = socks::decode(&buf[..n]) else { continue };
+                    let Ok((from, payload)) = socks::decode(&buf[..n]) else { continue 'association };
+                    got_reply = true;
                     // DNS hijack: the program queried its own DNS server, so the
                     // clean answer must appear to come from that server, not from
                     // the upstream resolver the query was relayed to.
@@ -3550,11 +3588,18 @@ async fn udp_flow_task(
                 r = ctrl.read(&mut ctrl_buf) => {
                     if matches!(r, Ok(0) | Err(_)) {
                         log::debug!("udp flow {key:?}: association closed, reopening");
-                        break;
+                        break 'association;
                     }
                 }
             }
         }
+        if got_reply || opened.elapsed() >= Duration::from_secs(30) {
+            failures = 0;
+        }
+        if !drain_flow_for(&mut rx, crate::proxy::socks5::udp_reopen_delay(failures)).await {
+            return;
+        }
+        failures = failures.saturating_add(1);
     }
 }
 #[cfg(test)]

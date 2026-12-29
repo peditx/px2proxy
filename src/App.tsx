@@ -1141,6 +1141,12 @@ export default function App() {
                   {formatPing(pingMs ?? status.latencyMs)}
                 </span>
               </div>
+              {status.killSwitchError && (
+                <div className="flex items-center gap-1 text-[10px] font-semibold text-[#F87171]" title={status.killSwitchError}>
+                  <Shield className="h-3 w-3 shrink-0" />
+                  <span className="truncate">Kill switch NOT armed: {status.killSwitchError}</span>
+                </div>
+              )}
               {status.killSwitchActive && (
                 <div className="flex items-center gap-1 text-[10px] font-semibold text-[#F59E0B]">
                   <Shield className="h-3 w-3 shrink-0" />
