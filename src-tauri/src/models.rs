@@ -944,9 +944,9 @@ impl Store {
         let ids: Vec<String> = self.nodes.iter().map(|n| n.id.clone()).collect();
         let before = self.node_socks_ports.clone();
         self.node_socks_ports.retain(|id, _| ids.contains(id));
-        let fav_before=self.node_favorites.len();
-        self.node_favorites.retain(|id|ids.contains(id));
-        changed |= self.node_favorites.len()!=fav_before;
+        let fav_before = self.node_favorites.len();
+        self.node_favorites.retain(|id| ids.contains(id));
+        let mut changed = self.node_favorites.len() != fav_before;
 
         // First pass: keep assignments that are still collision-free, in
         // node order so the outcome is deterministic.
@@ -988,7 +988,8 @@ impl Store {
             candidate = candidate.checked_add(2).unwrap_or(12_200);
         }
         self.node_socks_ports = keep;
-        self.node_socks_ports != before
+        changed |= self.node_socks_ports != before;
+        changed
     }
 
     /// Stable-unique the favorites list (first occurrence wins, order
