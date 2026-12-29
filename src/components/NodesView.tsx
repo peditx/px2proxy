@@ -27,6 +27,7 @@ interface NodesViewProps {
   onToggleNodeFavorite: (id:string)=>void;
   onProbeAll: () => void;
   isProbing: boolean;
+  probeProgress?: {done:number;total:number};
 }
 
 const REGIONS: Array<'All' | ProxyNode['region']> = [
@@ -709,6 +710,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
   onToggleNodeFavorite,
   onProbeAll,
   isProbing,
+  probeProgress,
 }) => {
   const [regionFilter, setRegionFilter] = useState<'All' | ProxyNode['region']>('All');
   const [showImportModal, setShowImportModal] = useState(false);
@@ -912,11 +914,10 @@ export const NodesView: React.FC<NodesViewProps> = ({
         <div className="grid w-full min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center lg:w-auto">
           <button
             onClick={onProbeAll}
-            disabled={isProbing}
             className="inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-2 text-center text-[11px] font-medium leading-tight text-[#F1F5F9] hover:border-[#334155] disabled:opacity-60 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap sm:px-3 sm:text-xs"
           >
             <Activity className="h-3.5 w-3.5 text-[#A3E635]" />
-            <span>{isProbing ? t.profiles.probing : t.profiles.probeLatency}</span>
+            <span>{isProbing ? `${t.profiles.probing} ${probeProgress?.done ?? 0}/${probeProgress?.total ?? 0} · Cancel` : t.profiles.probeLatency}</span>
           </button>
           <button
             onClick={() => setGroupPing((v) => !v)}

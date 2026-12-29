@@ -965,20 +965,20 @@ fn config_multi_inner(
                 node,
                 &tag,
                 settings.ipv6_protection,
-                // Always bootstrap, never "local": the Windows system
-                // resolver ignores the ipv4_only/prefer_ipv4 strategy and
-                // hands sing-box an AAAA first, which dials as
-                // "invalid argument" on IPv4-only networks with no
-                // fallback to the A record (field log 2026-12-29).
-                // Bootstrap is bare-IP DoH detoured direct, so the
-                // strategy is honoured in every mode.
-                "bootstrap",
+                // TUN: bootstrap DoH (system resolver loops into TUN).
+                // Non-TUN: local system resolver, as in v0.4.8 — direct
+                // DoH to a bare IP is blocked on filtered networks and
+                // broke every sing-box connect in v0.6.5, while the
+                // AAAA dials in that log were literal-IPv6 hosts (now
+                // skipped above), not hostname answers. The ipv4_only /
+                // prefer_ipv4 strategy still applies to the lookup.
+                if tun { "bootstrap" } else { "local" },
             )
             .map(|ep| {
                 endpoints.push(ep);
             })
         } else {
-            outbound(node, &tag, settings.ipv6_protection, "bootstrap").map(|ob| {
+            outbound(node, &tag, settings.ipv6_protection, if tun { "bootstrap" } else { "local" }).map(|ob| {
                 outbounds.push(ob);
             })
         };
@@ -1093,12 +1093,10 @@ fn config_multi_inner(
         // DNS query into the TUN, so "local" resolves through the tunnel it is
         // supposed to bootstrap. The pure-IP bootstrap server has no such
         // dependency (v2rayN's proven pattern).
-        // Bootstrap in every mode (see outbound resolver note): the
-        // local/system resolver does not honour the address-family
-        // strategy, so a v6-first answer dials "invalid argument"
-        // instead of falling back to IPv4.
+        // See outbound resolver note: bootstrap only in TUN mode;
+        // non-TUN keeps the proven local resolver (v0.4.8 shape).
         "default_domain_resolver": domain_resolver(
-            "bootstrap",
+            if tun { "bootstrap" } else { "local" },
             settings.ipv6_protection,
         ),
     });
@@ -2628,9 +2626,9 @@ fn outbound(node: &ProxyNode, tag: &str, ipv6_protection: bool, resolver: &str) 
     // ipv4_only: with IPv6 protection on, a server hostname resolving
     // to AAAA first must not waste the dial on a v6 timeout.
     base["connect_timeout"] = json!("10s");
-    // Server hostname resolution: always bootstrap DoH (never the
-    // tunnel it creates, and never the system resolver, which ignores
-    // the family strategy and returns AAAA first on Windows).
+    // Server hostname resolution: bootstrap DoH in TUN mode (never
+    // the tunnel it creates), local system resolver outside TUN
+    // (direct DoH is blocked on filtered networks; v0.6.5 regression).
     // ipv4_only with protection on; prefer_ipv4 with it off, so a
     // dual-stack server dials IPv4 first and only falls back to IPv6
     // when there is no A record.
@@ -4828,11 +4826,13 @@ mod tests {
     }
 
     #[test]
-    fn non_tun_server_resolution_prefers_ipv4_via_bootstrap() {
-        // Field shape: WinDivert/probe (non-TUN) config, dual-stack
-        // server hostname, Windows dialled the AAAA and failed
-        // "invalid argument" with no IPv4 fallback because the local
-        // resolver ignores the family strategy.
+    fn non_tun_server_resolution_prefers_ipv4_via_local() {
+        // Field shape: WinDivert/probe (non-TUN) config. v0.6.5 moved
+        // server resolution to direct bare-IP DoH, which filtered
+        // networks block, so sing-box configs stopped connecting at
+        // all; the AAAA dials behind that change were literal-IPv6
+        // hosts (skipped fast below), not hostname answers. Non-TUN
+        // is back to the v0.4.8 local resolver, strategy intact.
         let node = parse_uri(
             "vless://11111111-2222-3333-4444-555555555555@node.example.com:9443?security=tls#X",
         )
@@ -4849,11 +4849,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg["outbounds"][0]["domain_resolver"],
-            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+            json!({"server": "local", "strategy": "ipv4_only"})
         );
         assert_eq!(
             cfg["route"]["default_domain_resolver"],
-            json!({"server": "bootstrap", "strategy": "ipv4_only"})
+            json!({"server": "local", "strategy": "ipv4_only"})
         );
         // Protection off: prefer IPv4, IPv6 only as fallback.
         let mut settings = ProxySettings::default();
@@ -4861,7 +4861,7 @@ mod tests {
         let cfg = config(&node, &settings, 2080, false, &Store::default(), &[]).unwrap();
         assert_eq!(
             cfg["outbounds"][0]["domain_resolver"],
-            json!({"server": "bootstrap", "strategy": "prefer_ipv4"})
+            json!({"server": "local", "strategy": "prefer_ipv4"})
         );
         // Literal IPv6 server: no A-record fallback exists, so with
         // protection on the node is skipped fast with a clear reason

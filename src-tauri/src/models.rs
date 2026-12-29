@@ -1540,6 +1540,10 @@ pub struct ProbeResult {
     pub detected_country: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeProgress { pub running: bool, pub done: usize, pub total: usize, pub cancelled: bool }
+
 /// Health-check / exit-IP snapshot.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]

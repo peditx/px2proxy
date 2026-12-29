@@ -1561,6 +1561,8 @@ async fn dispatch(
         "health_check" => to_value(commands::health_check(state).await?),
         "probe_node_cmd" => to_value(commands::probe_node_cmd(app.clone(), state, arg(args, "nodeId")?).await?),
         "probe_all" => to_value(commands::probe_all(app.clone(), state).await?),
+        "probe_progress" => to_value(commands::probe_progress(state).await?),
+        "cancel_probe" => to_value(commands::cancel_probe(state).await?),
         "ping_reference" => to_value(commands::ping_reference(state).await?),
         "set_app_rule" => to_value(
             commands::set_app_rule(

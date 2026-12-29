@@ -1328,7 +1328,55 @@ pub fn build_rule_set(
         .app_rules
         .get("overwatch2")
         .is_some_and(|r| r.action == RoutingAction::Proxy);
-    for svc in catalog {
+    // Critical-service fallback: the catalog is pushed by the UI, and
+    // if that push fails/races the rule set silently has no Discord /
+    // Overwatch exe or domain routes at all (field log: Discord DNS
+    // verdict=Direct while Discord was set to proxy, 0 program
+    // rules). When a stored rule exists for one of these ids but the
+    // catalog lacks it, synthesize the minimal built-in entry so the
+    // user's explicit rule is still enforced.
+    let mut owned_catalog: Vec<ServiceApp> = Vec::new();
+    for (id, name, exes, domains) in [
+        (
+            "discord",
+            "Discord",
+            &["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "updater_bootstrap.exe", "updater_launcher.exe"][..],
+            &["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "rtc.discord.gg", "updates.discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net"][..],
+        ),
+        (
+            "overwatch2",
+            "Overwatch 2",
+            &["Overwatch.exe"][..],
+            &["blizzard.com", "blizzard.net", "battle.net", "overwatch.blizzard.com", "battlenet.com", "blz-contentstack.com"][..],
+        ),
+        (
+            "battlenet",
+            "Battle.net",
+            &["Battle.net.exe", "Battle.net Helper.exe", "Battle.net Launcher.exe", "Agent.exe", "BlizzardError.exe"][..],
+            &["battle.net", "blizzard.com", "blizzard.net", "battlenet.com", "blz-contentstack.com"][..],
+        ),
+    ] {
+        if store.app_rules.contains_key(id) && !catalog.iter().any(|svc| svc.id == id) {
+            owned_catalog.push(ServiceApp {
+                id: id.to_string(),
+                name: name.to_string(),
+                category: crate::models::ServiceCategory::Games,
+                logo_key: id.to_string(),
+                brand_color: "#000000".to_string(),
+                executables: exes.iter().map(|e| e.to_string()).collect(),
+                domains: domains.iter().map(|d| d.to_string()).collect(),
+                steam_app_id: None,
+                icon_url: None,
+                icon_slug: None,
+                udp_recommended: Some(true),
+                default_routing_mode: Some(AppRoutingMode::Full),
+                region_blocked: Some(id == "overwatch2"),
+                is_custom: Some(false),
+                website_only: Some(false),
+            });
+        }
+    }
+    for svc in catalog.iter().chain(owned_catalog.iter()) {
         let Some(rule) = store.app_rules.get(&svc.id) else {
             continue;
         };
@@ -3552,10 +3600,14 @@ fn udp_watchdog_expired(
     since_reply: Duration,
     sent_since_reply: u32,
 ) -> bool {
+    // Conservative on purpose: reopening changes the exit port and
+    // breaks a live voice/game session, so only a long, busy silence
+    // counts as silent death. The v0.6.4 thresholds (10s/10s/20)
+    // false-fired on menu/idle flows and dropped sessions.
     got_reply
-        && association_age >= Duration::from_secs(10)
-        && since_reply >= Duration::from_secs(10)
-        && sent_since_reply >= 20
+        && association_age >= Duration::from_secs(30)
+        && since_reply >= Duration::from_secs(20)
+        && sent_since_reply >= 50
 }
 
 async fn udp_flow_task(
@@ -3663,13 +3715,15 @@ mod tests {
     #[test]
     fn udp_watchdog_only_fires_on_silent_bidirectional_death() {
         let s = Duration::from_secs;
-        assert!(udp_watchdog_expired(true, s(25), s(11), 40));
+        assert!(udp_watchdog_expired(true, s(45), s(25), 80));
         // Never got a reply: one-way/telemetry flows are left alone.
-        assert!(!udp_watchdog_expired(false, s(25), s(25), 40));
-        // Replies still arriving / too few sends: healthy.
-        assert!(!udp_watchdog_expired(true, s(25), s(2), 40));
-        assert!(!udp_watchdog_expired(true, s(25), s(11), 3));
-        assert!(!udp_watchdog_expired(true, s(5), s(11), 40));
+        assert!(!udp_watchdog_expired(false, s(45), s(45), 80));
+        // Replies still arriving / too few sends / young flow: healthy.
+        // The old 10s/10s/20 shape must NOT fire (menu/idle false alarm).
+        assert!(!udp_watchdog_expired(true, s(45), s(2), 80));
+        assert!(!udp_watchdog_expired(true, s(45), s(25), 3));
+        assert!(!udp_watchdog_expired(true, s(25), s(11), 40));
+        assert!(!udp_watchdog_expired(true, s(5), s(25), 80));
     }
 
     #[test]
@@ -3733,6 +3787,24 @@ mod tests {
             rules.exes["discord.exe"].service.as_deref(),
             Some("discord")
         );
+    }
+
+    #[test]
+    fn missing_catalog_still_enforces_discord_and_overwatch_rules() {
+        // Field regression: catalog push failed/raced, rule set had
+        // no Discord/Overwatch routes, DNS went Direct and neither
+        // app could connect despite proxy rules being stored.
+        let mut store = Store::default();
+        store.app_rules.insert("discord".into(), rule(RoutingAction::Proxy, None));
+        store.app_rules.insert("overwatch2".into(), rule(RoutingAction::Proxy, None));
+        let node_socks = HashMap::from([("active".to_string(), 1080u16)]);
+        let rules = build_rule_set(&store, &[], &node_socks, "active");
+        let dst = "8.8.8.8".parse().unwrap();
+        assert_eq!(rules.decide(Some("discord.exe"), dst, true).action, Action::Proxy);
+        assert_eq!(rules.decide(Some("overwatch.exe"), dst, true).action, Action::Proxy);
+        let v = rules.dns_decision(Some("svchost.exe"), Some("updates.discord.com"), dst, true);
+        assert_eq!(v.decision.action, Action::Proxy);
+        assert_eq!(v.decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
     }
 
     #[test]

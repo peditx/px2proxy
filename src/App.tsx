@@ -167,6 +167,8 @@ export default function App() {
   // Live reference ping for the Overview readout (real probe, every 5s).
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [isProbing, setIsProbing] = useState(false);
+  const [probeProgress, setProbeProgress] = useState({done:0,total:0});
+  const probingRef = useRef(false);
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
   // Persistent connection error (never a silent failure / tiny toast).
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -386,7 +388,7 @@ export default function App() {
     const tick = async () => {
       // Never overlap probes: a slow probe must not queue up behind
       // itself and land as a stale, inflated number.
-      if (inFlight) return;
+      if (inFlight || probingRef.current) return; // bulk test owns the uplink
       inFlight = true;
       try {
         const ms = await api.pingReference();
@@ -731,7 +733,17 @@ export default function App() {
   // engine rules, so this is safe before and after Connect.
   useEffect(() => {
     if (allServices.length === 0) return;
-    void api.setCatalog(allServices).catch(() => undefined);
+    // Never silent: a failed catalog push leaves the engine with no
+    // per-app rules (every app Direct). Retry a few times.
+    void (async () => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try { await api.setCatalog(allServices); return; }
+        catch (e) {
+          if (attempt === 3) console.error('setCatalog failed; per-app rules may not apply', e);
+          await new Promise((r) => window.setTimeout(r, 1000 * (attempt + 1)));
+        }
+      }
+    })();
   }, [allServices]);
 
   const handleToggleUdp = useCallback(
@@ -867,7 +879,11 @@ export default function App() {
   );
 
   const handleProbeNodes = useCallback(async () => {
+    if (probingRef.current) { await api.cancelProbe().catch(()=>undefined); return; }
+    probingRef.current = true;
     setIsProbing(true);
+    setProbeProgress({done:0,total:0});
+    const poll = window.setInterval(()=>{ void api.probeProgress().then(p=>setProbeProgress({done:p.done,total:p.total})).catch(()=>undefined); }, 500);
     try {
       const results = await api.probeAll();
       // Normalized: a failed probe becomes the timeout state instead of
@@ -882,6 +898,8 @@ export default function App() {
     } catch (e) {
       showWindowHint(String(e));
     } finally {
+      window.clearInterval(poll);
+      probingRef.current = false;
       setIsProbing(false);
     }
   }, [showWindowHint]);
@@ -1331,7 +1349,7 @@ export default function App() {
                 nodeFavorites={nodeFavorites}
                 onToggleNodeFavorite={handleToggleNodeFavorite}
                 onProbeAll={handleProbeNodes}
-                isProbing={isProbing}
+                isProbing={isProbing} probeProgress={probeProgress}
               />
             )}
 

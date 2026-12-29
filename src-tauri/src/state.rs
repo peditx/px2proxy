@@ -4,7 +4,7 @@ use crate::proxy::{RunningProxy, UpstreamRef};
 use crate::store::StoreFile;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 
@@ -110,6 +110,10 @@ pub struct AppState {
     pub kill_switch_active: AtomicBool,
     /// Last kill-switch arm failure, surfaced via status payload.
     pub kill_switch_error: RwLock<Option<String>>,
+    pub probe_running: AtomicBool,
+    pub probe_cancel: Arc<AtomicBool>,
+    pub probe_done: Arc<AtomicUsize>,
+    pub probe_total: AtomicUsize,
 }
 
 impl AppState {
@@ -137,6 +141,10 @@ impl AppState {
             connect_generation: AtomicU64::new(0),
             kill_switch_active: AtomicBool::new(false),
             kill_switch_error: RwLock::new(None),
+            probe_running: AtomicBool::new(false),
+            probe_cancel: Arc::new(AtomicBool::new(false)),
+            probe_done: Arc::new(AtomicUsize::new(0)),
+            probe_total: AtomicUsize::new(0),
         }
     }
 

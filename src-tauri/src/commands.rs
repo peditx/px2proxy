@@ -2484,6 +2484,7 @@ async fn connect_inner(
         {
             Ok((started, included, skipped)) => {
                 for (id, why) in skipped {
+                    state.probe_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let name = store_snapshot
                         .nodes
                         .iter()
@@ -3525,6 +3526,7 @@ async fn probe_nodes_e2e(
     app: &tauri::AppHandle,
     state: &State<'_, AppState>,
     nodes: Vec<ProxyNode>,
+    bulk: bool,
 ) -> Vec<ProbeResult> {
     let (snapshot, catalog) = {
         let mut store = state.store.write().await;
@@ -3532,16 +3534,21 @@ async fn probe_nodes_e2e(
         (store.clone(), state.catalog.read().await.clone())
     };
     let ports = snapshot.node_socks_ports.clone();
-    let (running, _) = state.running_node_socks().await;
-    let timeout = std::time::Duration::from_secs(5);
+    let (running, active_id) = state.running_node_socks().await;
+    let timeout = if bulk { std::time::Duration::from_millis(2500) } else { std::time::Duration::from_secs(5) };
     let mut by_id: std::collections::HashMap<String, ProbeResult> = std::collections::HashMap::new();
 
+    // Never disturb the connected node with a bulk test: its live result
+    // is left untouched and it is not returned/overwritten.
+    let nodes: Vec<ProxyNode> = if bulk && running.contains_key(&active_id) {
+        nodes.into_iter().filter(|n| n.id != active_id).collect()
+    } else { nodes };
     let running_nodes: Vec<ProxyNode> = nodes
         .iter()
         .filter(|n| running.contains_key(&n.id))
         .cloned()
         .collect();
-    for r in scanner::probe_all(&running_nodes, &running, timeout, 8).await {
+    for r in scanner::probe_all(&running_nodes, &running, timeout, if bulk { 2 } else { 8 }, bulk, state.probe_cancel.clone(), state.probe_done.clone()).await {
         by_id.insert(r.node_id.clone(), r);
     }
 
@@ -3585,10 +3592,11 @@ async fn probe_nodes_e2e(
                     .filter(|(n, _)| included.contains(&n.id))
                     .map(|(n, port)| (n.id.clone(), *port))
                     .collect();
-                for r in scanner::probe_all(&included_nodes, &included_ports, timeout, 8).await {
+                for r in scanner::probe_all(&included_nodes, &included_ports, timeout, if bulk { 3 } else { 8 }, bulk, state.probe_cancel.clone(), state.probe_done.clone()).await {
                     by_id.insert(r.node_id.clone(), r);
                 }
                 for (id, why) in skipped {
+                    state.probe_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Some(node) = singbox_nodes.iter().find(|(n, _)| n.id == id).map(|(n, _)| n) {
                         let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
                         by_id.insert(id.clone(), probe_failure(&id, why, tcping_ms));
@@ -3599,6 +3607,7 @@ async fn probe_nodes_e2e(
             Err(e) => {
                 let why = format!("ephemeral sing-box probe core failed: {e:#}");
                 for (node, _) in &singbox_nodes {
+                    state.probe_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
                     by_id.insert(node.id.clone(), probe_failure(&node.id, why.clone(), tcping_ms));
                 }
@@ -3611,15 +3620,18 @@ async fn probe_nodes_e2e(
         .filter(|n| !crate::config::is_singbox_family(n))
         .filter_map(|n| ports.get(&n.id).map(|&port| (n.clone(), port)))
         .collect();
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(if bulk { 2 } else { 4 }));
     let mut handles = Vec::new();
     for (node, port) in external_nodes {
         let settings = settings.clone();
         let data_dir = state.data_dir.clone();
         let rdir = rdir.clone();
         let semaphore = semaphore.clone();
+        let cancel = state.probe_cancel.clone();
+        let done = state.probe_done.clone();
         handles.push(tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
+            if bulk && cancel.load(std::sync::atomic::Ordering::SeqCst) { return None; }
             match engine::start_external_node_capped(
                 &node,
                 &settings,
@@ -3631,35 +3643,36 @@ async fn probe_nodes_e2e(
             .await
             {
                 Ok(started) => {
-                    let result = scanner::probe_node(&node, Some(port), timeout).await;
+                    let result = scanner::probe_node_mode(&node, Some(port), timeout, bulk).await;
                     engine::stop_core(started.child).await;
-                    result
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(result)
                 }
                 Err(e) => {
                     let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
-                    probe_failure(
+                    done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Some(probe_failure(
                         &node.id,
                         format!("ephemeral probe core failed: {e:#}"),
                         tcping_ms,
-                    )
+                    ))
                 }
             }
         }));
     }
     for h in handles {
-        if let Ok(r) = h.await {
+        if let Ok(Some(r)) = h.await {
             by_id.insert(r.node_id.clone(), r);
         }
     }
 
-    nodes
-        .iter()
-        .map(|n| {
-            by_id.remove(&n.id).unwrap_or_else(|| {
-                probe_failure(&n.id, "real SOCKS probe did not run".into(), None)
-            })
-        })
-        .collect()
+    if bulk {
+        // Cancelled/skipped nodes return nothing, so their stored ping is
+        // preserved instead of being overwritten with a fake timeout.
+        nodes.iter().filter_map(|n| by_id.remove(&n.id)).collect()
+    } else {
+        nodes.iter().map(|n| by_id.remove(&n.id).unwrap_or_else(|| probe_failure(&n.id, "real SOCKS probe did not run".into(), None))).collect()
+    }
 }
 
 #[tauri::command]
@@ -3677,7 +3690,7 @@ pub async fn probe_node_cmd(
             .cloned()
             .ok_or("node not found")?
     };
-    let result = probe_nodes_e2e(&app, &state, vec![node])
+    let result = probe_nodes_e2e(&app, &state, vec![node], false)
         .await
         .into_iter()
         .next()
@@ -3733,13 +3746,38 @@ pub async fn probe_all(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ProbeResult>, String> {
-    let nodes = {
-        let store = state.store.read().await;
-        store.nodes.clone()
-    };
-    let results = probe_nodes_e2e(&app, &state, nodes).await;
-    apply_probe_results(&state, &results).await?;
+    use std::sync::atomic::Ordering;
+    if state.probe_running.swap(true, Ordering::SeqCst) {
+        return Err("a profile test is already running".into());
+    }
+    let nodes = { state.store.read().await.nodes.clone() };
+    let (running, active_id) = state.running_node_socks().await;
+    let total = nodes.iter().filter(|n| !(running.contains_key(&active_id) && n.id == active_id)).count();
+    state.probe_cancel.store(false, Ordering::SeqCst);
+    state.probe_done.store(0, Ordering::SeqCst);
+    state.probe_total.store(total, Ordering::SeqCst);
+    let results = probe_nodes_e2e(&app, &state, nodes, true).await;
+    let applied = apply_probe_results(&state, &results).await;
+    state.probe_running.store(false, Ordering::SeqCst);
+    applied?;
     Ok(results)
+}
+
+#[tauri::command]
+pub async fn probe_progress(state: State<'_, AppState>) -> Result<crate::models::ProbeProgress, String> {
+    use std::sync::atomic::Ordering;
+    Ok(crate::models::ProbeProgress {
+        running: state.probe_running.load(Ordering::SeqCst),
+        done: state.probe_done.load(Ordering::SeqCst),
+        total: state.probe_total.load(Ordering::SeqCst),
+        cancelled: state.probe_cancel.load(Ordering::SeqCst),
+    })
+}
+
+#[tauri::command]
+pub async fn cancel_probe(state: State<'_, AppState>) -> Result<(), String> {
+    state.probe_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,8 @@
 use crate::models::{DetectedApp, ProbeResult, ProxyNode, ServiceApp};
 use crate::proxy::socks5;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn round_ms(ms: f64) -> f64 {
@@ -16,6 +18,14 @@ pub const STABILITY_ROUNDS: u32 = 5;
 const STABILITY_ROUND_GAP: Duration = Duration::from_millis(750);
 const UDP_STABILITY_PACKETS: u32 = 12;
 const UDP_STABILITY_INTERVAL: Duration = Duration::from_millis(500);
+/// Bulk profile test is intentionally lighter than a single-node test:
+/// 105 configs x the full 5-round/6-second probe saturated the uplink and
+/// disturbed the connected node. Three rounds + a 1.5 s UDP association
+/// still expose dead/unstable configs; a single test keeps full depth.
+pub const BULK_STABILITY_ROUNDS: u32 = 3;
+const BULK_ROUND_GAP: Duration = Duration::from_millis(200);
+const BULK_UDP_PACKETS: u32 = 6;
+const BULK_UDP_INTERVAL: Duration = Duration::from_millis(250);
 /// Dead-config fast fail: this many opening SOCKS rounds failing with
 /// zero successes ends the test immediately (the IPv6
 /// "invalid argument" shape fails instantly in the core, yet the old
@@ -30,6 +40,7 @@ fn should_fast_fail(failed_rounds: u32, successful_rounds: usize) -> bool {
 }
 
 fn stability_verdict(
+    expected_rounds: u32,
     round_medians: &[f64],
     socks_loss_percent: f64,
     udp: Option<crate::proxy::socks5::UdpStability>,
@@ -49,7 +60,7 @@ fn stability_verdict(
     // slow (shown poor/red by latency) but not automatically "unstable"
     // for ±80 ms; a 60 ms path swinging by 300 ms is.
     let jitter_limit = (median * 0.75).max(80.0);
-    let stable = round_medians.len() == STABILITY_ROUNDS as usize
+    let stable = round_medians.len() == expected_rounds as usize
         && socks_loss_percent <= 10.0
         && jitter <= jitter_limit
         && udp_loss <= 10.0;
@@ -70,11 +81,17 @@ fn stability_verdict(
 /// deliberately NOT a profile ping — it can be green while the config
 /// itself is dead. Callers that want a real value start an ephemeral
 /// core and probe through its SOCKS port.
-pub async fn probe_node(
+pub async fn probe_node(node: &ProxyNode, running_socks_port: Option<u16>, timeout: Duration) -> ProbeResult {
+    probe_node_mode(node, running_socks_port, timeout, false).await
+}
+
+pub async fn probe_node_mode(
     node: &ProxyNode,
     running_socks_port: Option<u16>,
     timeout: Duration,
+    bulk: bool,
 ) -> ProbeResult {
+    let rounds = if bulk { BULK_STABILITY_ROUNDS } else { STABILITY_ROUNDS };
     let tcping = async {
         crate::health::tcp_probe_stats(&node.host, node.port, timeout)
             .await
@@ -82,21 +99,22 @@ pub async fn probe_node(
             .map(|stats| round_ms(stats.median_ms))
     };
     if let Some(port) = running_socks_port {
-        let round_timeout = timeout.min(Duration::from_secs(3));
+        let round_timeout = timeout.min(if bulk { Duration::from_secs(2) } else { Duration::from_secs(3) });
         // Spawned so a dead config can abort the 6 s UDP probe and the
         // exit lookup instead of waiting them out (fast fail below).
         let udp_handle = tokio::spawn(async move {
-            socks5::udp_stability_probe(port, UDP_STABILITY_PACKETS, UDP_STABILITY_INTERVAL)
+            socks5::udp_stability_probe(port, if bulk { BULK_UDP_PACKETS } else { UDP_STABILITY_PACKETS }, if bulk { BULK_UDP_INTERVAL } else { UDP_STABILITY_INTERVAL })
                 .await
                 .ok()
         });
         // Auto country grouping comes from the real exit IP through
         // this config, measured in parallel so the stability test does
         // not get longer. Failure keeps the previously detected value.
+        let need_exit = !bulk || node.detected_country.is_none();
         let exit_handle = tokio::spawn(async move {
-            crate::health::exit_info_via_socks(port, Duration::from_secs(5))
-                .await
-                .ok()
+            if need_exit {
+                crate::health::exit_info_via_socks(port, if bulk { Duration::from_millis(2500) } else { Duration::from_secs(5) }).await.ok()
+            } else { None }
         });
         let tcping_handle = {
             let host = node.host.clone();
@@ -112,9 +130,9 @@ pub async fn probe_node(
         let mut failed_samples = 0.0f64;
         let mut failed_rounds = 0u32;
         let mut last_err = String::new();
-        for round in 0..STABILITY_ROUNDS {
+        for round in 0..rounds {
             if round > 0 {
-                tokio::time::sleep(STABILITY_ROUND_GAP).await;
+                tokio::time::sleep(if bulk { BULK_ROUND_GAP } else { STABILITY_ROUND_GAP }).await;
             }
             match crate::health::probe_via_socks_stats(port, round_timeout).await {
                 Ok(stats) => {
@@ -132,7 +150,7 @@ pub async fn probe_node(
                 }
             }
         }
-        let total = (STABILITY_ROUNDS as usize * crate::health::RTT_SAMPLES) as f64;
+        let total = (rounds as usize * crate::health::RTT_SAMPLES) as f64;
         let socks_loss = failed_samples * 100.0 / total;
         let (udp, exit) = if medians.is_empty() {
             // Dead config: do not wait out the UDP/exit probes.
@@ -151,7 +169,7 @@ pub async fn probe_node(
             None => (None, None),
         };
         let (stable, jitter, udp_loss, udp_ok) =
-            stability_verdict(&medians, socks_loss, udp);
+            stability_verdict(rounds, &medians, socks_loss, udp);
         if medians.is_empty() {
             return ProbeResult {
                 node_id: node.id.clone(),
@@ -167,7 +185,7 @@ pub async fn probe_node(
                 stable: false,
                 jitter_ms: round_ms(jitter),
                 udp_loss_percent: round_ms(udp_loss),
-                stability_rounds: STABILITY_ROUNDS,
+                stability_rounds: rounds,
                 tcping_ms,
                 exit_ip,
                 detected_country,
@@ -183,7 +201,7 @@ pub async fn probe_node(
                 format!(
                     "unstable: {}/{} SOCKS rounds, jitter {:.0} ms, UDP loss {:.0}%",
                     medians.len(),
-                    STABILITY_ROUNDS,
+                    rounds,
                     jitter,
                     udp_loss
                 )
@@ -192,7 +210,7 @@ pub async fn probe_node(
             stable,
             jitter_ms: round_ms(jitter),
             udp_loss_percent: round_ms(udp_loss),
-            stability_rounds: STABILITY_ROUNDS,
+            stability_rounds: rounds,
             tcping_ms,
             exit_ip,
             detected_country,
@@ -231,12 +249,12 @@ mod stability_tests {
 
     #[test]
     fn one_fast_round_is_never_stable() {
-        assert!(!stability_verdict(&[40.0], 0.0, udp(12)).0);
+        assert!(!stability_verdict(STABILITY_ROUNDS, &[40.0], 0.0, udp(12)).0);
     }
 
     #[test]
     fn sustained_udp_loss_is_unstable() {
-        assert!(!stability_verdict(&[80.0, 82.0, 81.0, 83.0, 80.0], 0.0, udp(6)).0);
+        assert!(!stability_verdict(STABILITY_ROUNDS, &[80.0, 82.0, 81.0, 83.0, 80.0], 0.0, udp(6)).0);
     }
 
     #[test]
@@ -249,8 +267,8 @@ mod stability_tests {
 
     #[test]
     fn jitter_spike_is_unstable_but_steady_path_is_stable() {
-        assert!(!stability_verdict(&[60.0, 65.0, 900.0, 62.0, 61.0], 0.0, udp(12)).0);
-        assert!(stability_verdict(&[80.0, 85.0, 82.0, 88.0, 84.0], 0.0, udp(12)).0);
+        assert!(!stability_verdict(STABILITY_ROUNDS, &[60.0, 65.0, 900.0, 62.0, 61.0], 0.0, udp(12)).0);
+        assert!(stability_verdict(STABILITY_ROUNDS, &[80.0, 85.0, 82.0, 88.0, 84.0], 0.0, udp(12)).0);
     }
 }
 
@@ -264,25 +282,29 @@ pub async fn probe_all(
     node_socks_map: &HashMap<String, u16>,
     timeout: Duration,
     concurrency: usize,
+    bulk: bool,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
 ) -> Vec<ProbeResult> {
     use tokio::sync::Semaphore;
-    let sem = std::sync::Arc::new(Semaphore::new(concurrency.max(1)));
-    let mut handles = Vec::with_capacity(nodes.len());
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut set = tokio::task::JoinSet::new();
     for node in nodes {
+        if cancel.load(Ordering::SeqCst) { break; }
         let node = node.clone();
         let running_port = node_socks_map.get(&node.id).copied();
         let sem = sem.clone();
-        handles.push(tokio::spawn(async move {
-            // Acquire inside the task so spawning never blocks on a permit.
+        let cancel = cancel.clone();
+        set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            probe_node(&node, running_port, timeout).await
-        }));
+            if cancel.load(Ordering::SeqCst) { return None; }
+            Some(probe_node_mode(&node, running_port, timeout, bulk).await)
+        });
     }
-    let mut results = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(r) = h.await {
-            results.push(r);
-        }
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if cancel.load(Ordering::SeqCst) { set.abort_all(); break; }
+        if let Ok(Some(r)) = joined { done.fetch_add(1, Ordering::SeqCst); results.push(r); }
     }
     results
 }

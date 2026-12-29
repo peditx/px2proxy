@@ -365,6 +365,8 @@ export const api = {
   healthCheck: () => invoke<HealthSnapshot>('health_check'),
   pingReference: () => invoke<number | null>('ping_reference'),
   probeAll: () => invoke<ProbeResult[]>('probe_all'),
+  probeProgress: () => invoke<{running:boolean;done:number;total:number;cancelled:boolean}>('probe_progress'),
+  cancelProbe: () => invoke<void>('cancel_probe'),
 
   // nodeId null/omitted clears the per-app config assignment (default/active
   // node); callers that only change action/udpBoost must pass the app's

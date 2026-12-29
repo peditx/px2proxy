@@ -153,6 +153,8 @@ pub fn run() {
             commands::health_check,
             commands::probe_node_cmd,
             commands::probe_all,
+            commands::probe_progress,
+            commands::cancel_probe,
             commands::ping_reference,
             commands::set_app_rule,
             commands::bulk_app_rule,
