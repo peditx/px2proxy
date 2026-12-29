@@ -1366,7 +1366,7 @@ export default function App() {
       </div>
 
       {/* Floating connect bar over the bottom menu */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-[calc(env(safe-area-inset-bottom,0px)+72px)] z-40 flex justify-center px-3 md:bottom-5 md:ps-52">
+      <div className="floating-connect-bar pointer-events-none fixed inset-x-0 z-40 flex justify-center md:ps-52">
         <div className="pointer-events-auto flex items-center gap-3 rounded-2xl border border-[#313C4B] bg-[#11151B]/95 py-2 pe-3 ps-2 shadow-2xl backdrop-blur">
           {isConnected || isConnecting ? (
             <button onClick={() => void handleToggleConnection()}

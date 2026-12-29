@@ -7,10 +7,10 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 
 const MAX_BODY: usize = 16 * 1024 * 1024; // 16 MB (large panels exceed 2 MB)
-const FETCH_TIMEOUT_SECS: u64 = 90; // per attempt; throttled links are slow
+const FETCH_TIMEOUT_SECS: u64 = 35; // per attempt; a stalled UA must not hang import
 const CONNECT_TIMEOUT_SECS: u64 = 15;
-const READ_TIMEOUT_SECS: u64 = 30; // max gap between body chunks
-const MAX_ATTEMPTS: u32 = 3;
+const READ_TIMEOUT_SECS: u64 = 20; // max gap between body chunks
+const MAX_ATTEMPTS: u32 = 2;
 
 fn backoff(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs(match attempt {
@@ -51,6 +51,19 @@ fn user_agent_for(kind: UserAgentKind) -> &'static str {
     }
 }
 
+/// Panels sometimes stall or reject one client UA while serving the
+/// same subscription fine to another (observed: sing-box UA hangs,
+/// v2rayN/clash.meta answer immediately). Try the chosen UA first,
+/// then fall back — v2rayN before clash because its base64 URI list
+/// is the format parse_body handles most completely.
+fn ua_candidates(kind: UserAgentKind) -> Vec<UserAgentKind> {
+    let mut out = vec![kind];
+    for k in [UserAgentKind::Xray, UserAgentKind::Clash, UserAgentKind::SingBox] {
+        if !out.contains(&k) { out.push(k); }
+    }
+    out
+}
+
 pub struct FetchMeta {
     pub title: Option<String>,
     pub used_bytes: Option<u64>,
@@ -70,29 +83,34 @@ pub async fn fetch(url: &str, ua: UserAgentKind) -> Result<(String, FetchMeta)> 
         bail!("subscription URL must be http(s)");
     }
     let host = parsed.host_str().unwrap_or("?").to_string();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .read_timeout(std::time::Duration::from_secs(READ_TIMEOUT_SECS))
-        .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::limited(20))
-        .user_agent(user_agent_for(ua))
-        .build()
-        .context("build subscription HTTP client")?;
     let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match fetch_once(&client, url, &host).await {
-            Ok(v) => return Ok(v),
-            Err((e, transient)) => {
-                log::warn!(
-                    "subscription fetch attempt {attempt}/{MAX_ATTEMPTS} failed: {}",
-                    error_chain(&e)
-                );
-                last_err = Some(e);
-                if !transient || attempt == MAX_ATTEMPTS {
-                    break;
+    for kind in ua_candidates(ua) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+            .read_timeout(std::time::Duration::from_secs(READ_TIMEOUT_SECS))
+            .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::limited(20))
+            .user_agent(user_agent_for(kind))
+            .build()
+            .context("build subscription HTTP client")?;
+        for attempt in 1..=MAX_ATTEMPTS {
+            match fetch_once(&client, url, &host).await {
+                Ok(v) => return Ok(v),
+                Err((e, transient, timed_out)) => {
+                    log::warn!(
+                        "subscription fetch ({}) attempt {attempt}/{MAX_ATTEMPTS} failed: {}",
+                        user_agent_for(kind),
+                        error_chain(&e)
+                    );
+                    last_err = Some(e);
+                    // A stalled/rejected UA will not heal on retry:
+                    // move straight to the next candidate UA.
+                    if timed_out || !transient || attempt == MAX_ATTEMPTS {
+                        break;
+                    }
+                    tokio::time::sleep(backoff(attempt)).await;
                 }
-                tokio::time::sleep(backoff(attempt)).await;
             }
         }
     }
@@ -104,7 +122,7 @@ async fn fetch_once(
     client: &reqwest::Client,
     url: &str,
     host: &str,
-) -> std::result::Result<(String, FetchMeta), (anyhow::Error, bool)> {
+) -> std::result::Result<(String, FetchMeta), (anyhow::Error, bool, bool)> {
     let mut resp = client
         .get(url)
         .header(reqwest::header::ACCEPT, "*/*")
@@ -113,16 +131,22 @@ async fn fetch_once(
         .await
         .map_err(|e| {
             let t = e.is_timeout() || e.is_connect() || e.is_request();
+            let timed_out = e.is_timeout();
             (
                 anyhow::Error::new(e.without_url()).context(format!("connect to {host}")),
                 t,
+                timed_out,
             )
         })?;
     let status = resp.status();
     if !status.is_success() {
+        // 403/404/406 are classic UA-gating answers: not transient for
+        // this UA, but the next candidate UA may be served fine.
+        let ua_gated = matches!(status.as_u16(), 403 | 404 | 406);
         return Err((
             anyhow::anyhow!("subscription HTTP {status} from {host}"),
             is_transient_status(status),
+            ua_gated,
         ));
     }
     let mut meta = FetchMeta {
@@ -179,6 +203,7 @@ async fn fetch_once(
                     MAX_BODY / 1024 / 1024
                 ),
                 false,
+                false,
             ));
         }
     }
@@ -193,6 +218,7 @@ async fn fetch_once(
                             MAX_BODY / 1024 / 1024
                         ),
                         false,
+                        false,
                     ));
                 }
                 buf.extend_from_slice(&chunk);
@@ -200,18 +226,20 @@ async fn fetch_once(
             Ok(None) => break,
             Err(e) => {
                 let t = e.is_timeout() || e.is_body() || e.is_decode() || e.is_connect();
+                let timed_out = e.is_timeout();
                 return Err((
                     anyhow::Error::new(e.without_url())
                         .context(format!(
                     "read subscription body from {host} after {} bytes (encoding {encoding})",
                     buf.len())),
                     t,
+                    timed_out,
                 ));
             }
         }
     }
     if buf.is_empty() {
-        return Err((anyhow::anyhow!("empty subscription body from {host}"), true));
+        return Err((anyhow::anyhow!("empty subscription body from {host}"), true, false));
     }
     Ok((String::from_utf8_lossy(&buf).to_string(), meta))
 }
@@ -269,7 +297,14 @@ fn parse_filename(cd: &str) -> Option<String> {
 }
 
 fn b64_decode(s: &str) -> Option<String> {
-    let s = s.trim();
+    // Panels wrap base64 at 64/76 cols and may prepend a BOM; the
+    // strict engines reject embedded whitespace outright.
+    let cleaned: String = s
+        .trim_start_matches('\u{feff}')
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let s = cleaned.as_str();
     for engine in [
         base64::engine::general_purpose::STANDARD,
         base64::engine::general_purpose::STANDARD_NO_PAD,
@@ -288,7 +323,7 @@ fn b64_decode(s: &str) -> Option<String> {
 /// Parse a subscription body into nodes. Handles base64 (single/double),
 /// JSON array of URI strings, and sing-box/xray JSON outbounds.
 pub fn parse_body(body: &str) -> Result<(Vec<ProxyNode>, u32)> {
-    let trimmed = body.trim();
+    let trimmed = body.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         bail!("empty subscription body");
     }
@@ -883,6 +918,19 @@ mod tests {
         assert_eq!(nodes.len(), 3);
         let ids: std::collections::HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids.len(), 3);
+    }
+
+    #[test]
+    fn ua_fallback_order_and_wrapped_base64() {
+        assert_eq!(ua_candidates(UserAgentKind::SingBox)[0], UserAgentKind::SingBox);
+        assert_eq!(ua_candidates(UserAgentKind::SingBox)[1], UserAgentKind::Xray);
+        assert_eq!(ua_candidates(UserAgentKind::Xray).len(), 3);
+        // Sanitized panel fixture: base64 URI list wrapped with CRLF.
+        let inner = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=ws&host=cdn.example.com&sni=example.com#One\ntrojan://pass@5.6.7.8:443?security=tls#Two";
+        let encoded = base64::engine::general_purpose::STANDARD.encode(inner);
+        let wrapped = encoded.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("\r\n");
+        let (nodes, _) = parse_body(&format!("\u{feff}{wrapped}")).unwrap();
+        assert_eq!(nodes.len(), 2);
     }
 
     #[test]

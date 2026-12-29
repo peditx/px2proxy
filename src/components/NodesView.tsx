@@ -436,7 +436,7 @@ const EditNodeModal: React.FC<{
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="chamfer-card panel-ridge flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
+      <div className="chamfer-card panel-ridge flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
         <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
           <h2 className="font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
             Edit Profile
@@ -604,7 +604,7 @@ const AetherModal: React.FC<{
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="chamfer-card panel-ridge flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
+      <div className="chamfer-card panel-ridge flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
         <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
           <h2 className="flex items-center gap-2 font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
             <Cloud className="h-4 w-4 text-[#A3E635]" />

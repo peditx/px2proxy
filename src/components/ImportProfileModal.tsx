@@ -68,7 +68,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
   // 1. Subscription state
   const [subName, setSubName] = useState('');
   const [subUrl, setSubUrl] = useState('');
-  const [subAgent, setSubAgent] = useState<'sing-box' | 'xray' | 'clash'>('sing-box');
+  const [subAgent, setSubAgent] = useState<'sing-box' | 'xray' | 'clash'>('xray');
   const [subInterval, setSubInterval] = useState(12);
   const [subPayload, setSubPayload] = useState('');
 
@@ -359,7 +359,7 @@ export const ImportProfileModal: React.FC<ImportProfileModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="chamfer-card panel-ridge flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
+      <div className="chamfer-card panel-ridge flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
           <div>

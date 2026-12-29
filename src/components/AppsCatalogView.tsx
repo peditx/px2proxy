@@ -949,7 +949,7 @@ export const AppsCatalogView: React.FC<AppsCatalogViewProps> = ({
       {/* Add Custom App Modal with Live Trusted Icon Bank Lookup */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
-          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-xl border border-[#283347] bg-[#0F141C] p-5 shadow-2xl">
+          <div className="max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-xl border border-[#283347] bg-[#0F141C] p-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#232B36] pb-3">
               <div>
                 <h3 className="font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
