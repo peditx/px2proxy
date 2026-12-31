@@ -362,8 +362,10 @@ export const api = {
 
   connect: (nodeId: string | null) => invoke<ConnStatusPayload>('connect', { nodeId }),
   disconnect: () => invoke<ConnStatusPayload>('disconnect'),
+  forceDisconnect: () => invoke<ConnStatusPayload>('force_disconnect'),
   healthCheck: () => invoke<HealthSnapshot>('health_check'),
   pingReference: () => invoke<number | null>('ping_reference'),
+  probeNode: (nodeId: string) => invoke<ProbeResult>('probe_node_cmd', { nodeId }),
   probeAll: () => invoke<ProbeResult[]>('probe_all'),
   probeProgress: () => invoke<{running:boolean;done:number;total:number;cancelled:boolean}>('probe_progress'),
   cancelProbe: () => invoke<void>('cancel_probe'),

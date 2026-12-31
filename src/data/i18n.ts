@@ -4,6 +4,7 @@ export interface TranslationDict {
   nav: Record<ViewTab, string>;
   connect: string;
   disconnect: string;
+  forceDisconnect: string;
   connecting: string;
   connectFailed: string;
   reconnecting: string;
@@ -94,6 +95,8 @@ export interface TranslationDict {
     allRegions: string;
     importUri: string;
     probeLatency: string;
+    probeOne: string;
+    probeCancel: string;
     probing: string;
     select: string;
     selected: string;
@@ -121,6 +124,42 @@ export interface TranslationDict {
     pingStable: string;
     pingUnstable: string;
     deleteConfig: string;
+    editProfile: string;
+    close: string;
+    profileName: string;
+    coreEngine: string;
+    countryBlankAuto: string;
+    autoRunPing: string;
+    exitIp: string;
+    regionGroup: string;
+    autoFromCountry: string;
+    hostIp: string;
+    port: string;
+    favorite: string;
+    toggleFavorite: string;
+    countryAutoRunPing: string;
+    auto: string;
+    manual: string;
+    jitter: string;
+    udpLoss: string;
+    favorites: string;
+    addWarpTitle: string;
+    importSubscribe: string;
+    nodes: string;
+    country: string;
+    syncSubscription: string;
+    deleteSubscription: string;
+    subscriptionCountryBlank: string;
+    subscriptionCountry: string;
+    endpoints: string;
+    profile: string;
+    protocolCore: string;
+    source: string;
+    loss: string;
+    action: string;
+    noProfiles: string;
+    noProfilesFilter: string;
+    mixed: string;
   };
   routes: {
     title: string;
@@ -306,6 +345,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     connect: 'Connect',
     disconnect: 'Disconnect',
+    forceDisconnect: 'Force disconnect',
     connecting: 'Connecting...',
     connectFailed: 'Connection failed',
     reconnecting: 'Reconnecting...',
@@ -411,6 +451,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       allRegions: 'All Regions',
       importUri: 'Import URI',
       probeLatency: 'Stability test (SOCKS + UDP)',
+      probeOne: 'Test',
+      probeCancel: 'Cancel test',
       probing: 'Testing...',
       select: 'Use',
       selected: 'Active',
@@ -438,6 +480,42 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingStable: 'Stable',
       pingUnstable: 'Unstable',
       deleteConfig: 'Delete config',
+      editProfile: 'Edit Profile',
+      close: 'Close',
+      profileName: 'Profile Name',
+      coreEngine: 'Core Engine',
+      countryBlankAuto: 'Country (blank = auto by exit IP)',
+      autoRunPing: 'Auto (run ping test)',
+      exitIp: 'Exit IP',
+      regionGroup: 'Region group',
+      autoFromCountry: 'Auto (from country)',
+      hostIp: 'Host / IP',
+      port: 'Port',
+      favorite: 'Favorite',
+      toggleFavorite: 'Toggle favorite config',
+      countryAutoRunPing: 'Country: auto — run ping test',
+      auto: 'auto',
+      manual: 'manual',
+      jitter: 'jitter',
+      udpLoss: 'UDP loss',
+      favorites: 'Favorites',
+      addWarpTitle: 'Add a Cloudflare WARP node (Aether) — no server needed',
+      importSubscribe: 'Import / Subscribe',
+      nodes: 'nodes',
+      country: 'Country',
+      syncSubscription: 'Sync subscription',
+      deleteSubscription: 'Delete subscription',
+      subscriptionCountryBlank: 'Subscription country (blank = auto)',
+      subscriptionCountry: 'Subscription country',
+      endpoints: 'endpoints',
+      profile: 'Profile',
+      protocolCore: 'Protocol / Core',
+      source: 'Source',
+      loss: 'Loss',
+      action: 'Action',
+      noProfiles: 'No profiles yet. Add a Cloudflare WARP node — no server needed — or import your own server configs.',
+      noProfilesFilter: 'No profiles match the current filter.',
+      mixed: 'Mixed',
     },
     routes: {
       title: 'Split Routes & Config',
@@ -621,6 +699,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     connect: 'اتصال',
     disconnect: 'قطع اتصال',
+    forceDisconnect: 'قطع اجباری',
     connecting: 'در حال اتصال...',
     connectFailed: 'اتصال ناموفق بود',
     reconnecting: 'در حال اتصال مجدد...',
@@ -726,6 +805,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       allRegions: 'همه مناطق',
       importUri: 'افزودن لینک',
       probeLatency: 'تست پایداری (SOCKS + UDP)',
+      probeOne: 'تست',
+      probeCancel: 'لغو تست',
       probing: 'در حال تست...',
       select: 'انتخاب',
       selected: 'فعال',
@@ -753,6 +834,42 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       pingStable: 'پایدار',
       pingUnstable: 'ناپایدار',
       deleteConfig: 'حذف کانفیگ',
+      editProfile: 'ویرایش پروفایل',
+      close: 'بستن',
+      profileName: 'نام پروفایل',
+      coreEngine: 'موتور هسته',
+      countryBlankAuto: 'کشور (خالی = خودکار از IP خروجی)',
+      autoRunPing: 'خودکار (تست پینگ بزن)',
+      exitIp: 'IP خروجی',
+      regionGroup: 'گروه منطقه',
+      autoFromCountry: 'خودکار (از کشور)',
+      hostIp: 'هاست / IP',
+      port: 'پورت',
+      favorite: 'علاقه‌مندی',
+      toggleFavorite: 'تغییر علاقه‌مندی کانفیگ',
+      countryAutoRunPing: 'کشور: خودکار — تست پینگ بزن',
+      auto: 'خودکار',
+      manual: 'دستی',
+      jitter: 'جیتر',
+      udpLoss: 'از دست رفتن UDP',
+      favorites: 'علاقه‌مندی‌ها',
+      addWarpTitle: 'افزودن نود Cloudflare WARP (Aether) — بدون نیاز به سرور',
+      importSubscribe: 'وارد کردن / اشتراک',
+      nodes: 'نود',
+      country: 'کشور',
+      syncSubscription: 'همگام‌سازی اشتراک',
+      deleteSubscription: 'حذف اشتراک',
+      subscriptionCountryBlank: 'کشور اشتراک (خالی = خودکار)',
+      subscriptionCountry: 'کشور اشتراک',
+      endpoints: 'نقطه پایانی',
+      profile: 'پروفایل',
+      protocolCore: 'پروتکل / هسته',
+      source: 'منبع',
+      loss: 'از دست رفتن',
+      action: 'عملیات',
+      noProfiles: 'هنوز پروفایلی نیست. یک نود Cloudflare WARP اضافه کن — بدون نیاز به سرور — یا کانفیگ‌های خودت را وارد کن.',
+      noProfilesFilter: 'هیچ پروفایلی با فیلتر فعلی نمی‌خواند.',
+      mixed: 'ترکیبی',
     },
     routes: {
       title: 'مسیرهای اسپلیت و خروجی JSON',
@@ -936,6 +1053,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     connect: 'Подключить',
     disconnect: 'Отключить',
+    forceDisconnect: 'Принудительно отключить',
     connecting: 'Подключение...',
     connectFailed: 'Не удалось подключиться',
     reconnecting: 'Reconnecting...',
@@ -1041,6 +1159,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       allRegions: 'Все регионы',
       importUri: 'Импорт URI',
       probeLatency: 'Реальный пинг',
+      probeOne: 'Тест',
+      probeCancel: 'Отменить тест',
       probing: 'Проверка...',
       select: 'Выбрать',
       selected: 'Активен',
@@ -1067,7 +1187,43 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       tcping: 'TCPing (server only)',
       pingStable: 'Stable',
       pingUnstable: 'Unstable',
-      deleteConfig: 'Delete config',
+      deleteConfig: 'Удалить конфигурацию',
+      editProfile: 'Редактировать профиль',
+      close: 'Закрыть',
+      profileName: 'Название профиля',
+      coreEngine: 'Ядро',
+      countryBlankAuto: 'Страна (пусто = авто по выходному IP)',
+      autoRunPing: 'Авто (запустите тест пинга)',
+      exitIp: 'Выходной IP',
+      regionGroup: 'Группа региона',
+      autoFromCountry: 'Авто (по стране)',
+      hostIp: 'Хост / IP',
+      port: 'Порт',
+      favorite: 'Избранное',
+      toggleFavorite: 'Переключить избранное',
+      countryAutoRunPing: 'Страна: авто — запустите тест пинга',
+      auto: 'авто',
+      manual: 'вручную',
+      jitter: 'джиттер',
+      udpLoss: 'потери UDP',
+      favorites: 'Избранное',
+      addWarpTitle: 'Добавить узел Cloudflare WARP (Aether) — сервер не нужен',
+      importSubscribe: 'Импорт / Подписка',
+      nodes: 'узлов',
+      country: 'Страна',
+      syncSubscription: 'Синхронизировать подписку',
+      deleteSubscription: 'Удалить подписку',
+      subscriptionCountryBlank: 'Страна подписки (пусто = авто)',
+      subscriptionCountry: 'Страна подписки',
+      endpoints: 'конечных точек',
+      profile: 'Профиль',
+      protocolCore: 'Протокол / Ядро',
+      source: 'Источник',
+      loss: 'Потери',
+      action: 'Действие',
+      noProfiles: 'Профилей пока нет. Добавьте узел Cloudflare WARP — сервер не нужен — или импортируйте свои конфигурации.',
+      noProfilesFilter: 'Нет профилей по текущему фильтру.',
+      mixed: 'Смешанно',
     },
     routes: {
       title: 'Маршруты и экспорт JSON',
@@ -1251,6 +1407,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     },
     connect: '连接',
     disconnect: '断开',
+    forceDisconnect: '强制断开',
     connecting: '连接中...',
     connectFailed: '连接失败',
     reconnecting: 'Reconnecting...',
@@ -1356,6 +1513,8 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       allRegions: '全部地区',
       importUri: '导入链接',
       probeLatency: '真实延迟测试',
+      probeOne: '测试',
+      probeCancel: '取消测试',
       probing: '测试中...',
       select: '使用',
       selected: '当前',
@@ -1382,7 +1541,43 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
       tcping: 'TCPing (server only)',
       pingStable: 'Stable',
       pingUnstable: 'Unstable',
-      deleteConfig: 'Delete config',
+      deleteConfig: '删除配置',
+      editProfile: '编辑配置',
+      close: '关闭',
+      profileName: '配置名称',
+      coreEngine: '核心引擎',
+      countryBlankAuto: '国家（留空 = 按出口 IP 自动）',
+      autoRunPing: '自动（运行延迟测试）',
+      exitIp: '出口 IP',
+      regionGroup: '区域组',
+      autoFromCountry: '自动（按国家）',
+      hostIp: '主机 / IP',
+      port: '端口',
+      favorite: '收藏',
+      toggleFavorite: '切换收藏配置',
+      countryAutoRunPing: '国家：自动 — 运行延迟测试',
+      auto: '自动',
+      manual: '手动',
+      jitter: '抖动',
+      udpLoss: 'UDP 丢包',
+      favorites: '收藏',
+      addWarpTitle: '添加 Cloudflare WARP 节点 (Aether) — 无需服务器',
+      importSubscribe: '导入 / 订阅',
+      nodes: '个节点',
+      country: '国家',
+      syncSubscription: '同步订阅',
+      deleteSubscription: '删除订阅',
+      subscriptionCountryBlank: '订阅国家（留空 = 自动）',
+      subscriptionCountry: '订阅国家',
+      endpoints: '个端点',
+      profile: '配置',
+      protocolCore: '协议 / 核心',
+      source: '来源',
+      loss: '丢包',
+      action: '操作',
+      noProfiles: '暂无配置。添加 Cloudflare WARP 节点 — 无需服务器 — 或导入自己的服务器配置。',
+      noProfilesFilter: '没有符合当前筛选的配置。',
+      mixed: '混合',
     },
     routes: {
       title: '分流规则与 JSON 导出',

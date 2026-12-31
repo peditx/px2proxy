@@ -9,7 +9,7 @@ pub fn config(node: &ProxyNode, settings: &ProxySettings, socks_port: u16) -> Re
     // unreachable network and UDP associations die as "closed pipe"
     // instead of the config failing once with a clear reason.
     if settings.ipv6_protection
-        && node.host.trim().trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok()
+        && node.host.trim().trim_matches(['[', ']']).split('%').next().unwrap_or("").parse::<std::net::Ipv6Addr>().is_ok()
     {
         anyhow::bail!("IPv6-only server address with IPv6 protection on: no IPv4 fallback");
     }
@@ -414,6 +414,8 @@ mod tests {
     fn ipv6_literal_server_fast_fails_with_protection_on() {
         let node = parse_uri("vless://11111111-2222-3333-4444-555555555555@[2a01:4f8:1c1b:285::1]:8443?security=tls&type=xhttp&host=example.com&sni=example.com#V6")
             .unwrap().unwrap();
+        let mut zoned = node.clone(); zoned.host = "2a01:4f8:1c1b:285::1%eth0".into();
+        assert!(config(&zoned, &ProxySettings::default(), 2080).unwrap_err().to_string().contains("IPv6-only"));
         let err = config(&node, &ProxySettings::default(), 2080).unwrap_err().to_string();
         assert!(err.contains("IPv6-only"), "{err}");
         let mut settings = ProxySettings::default();

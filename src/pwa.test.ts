@@ -37,5 +37,5 @@ test('mobile profile actions keep Import accessible', () => {
   const nodes = readFileSync(new URL('./components/NodesView.tsx', import.meta.url), 'utf8');
   assert.match(nodes, /grid w-full min-w-0 grid-cols-2/);
   assert.match(nodes, /order-first col-span-2[^"]*Import|order-first col-span-2/);
-  assert.match(nodes, /Import \/ Subscribe/);
+  assert.match(nodes, /importSubscribe/);
 });

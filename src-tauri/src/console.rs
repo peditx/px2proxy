@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Manager;
@@ -66,6 +66,12 @@ struct Runtime {
 }
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
+/// Serializes sync() so two concurrent reconciles cannot both spawn
+/// a child and orphan one outside RUNTIME.
+static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Bumped by stop(): a sync that was spawning while stop() ran must
+/// kill its child instead of registering it after the stop.
+static SYNC_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -151,6 +157,7 @@ fn stop_runtime() -> bool {
 }
 
 pub fn stop() {
+    SYNC_EPOCH.fetch_add(1, Ordering::SeqCst);
     if stop_runtime() {
         logs::record(LogLevel::Info, "console", "isolated console core stopped");
     }
@@ -160,6 +167,8 @@ pub fn stop() {
 /// entry point that can spawn it, and it returns immediately while the
 /// feature is off.
 pub async fn sync(app: tauri::AppHandle) {
+    let _guard = SYNC_LOCK.lock().await;
+    let epoch = SYNC_EPOCH.load(Ordering::SeqCst);
     let Some(want) = desired(&app).await else {
         let was_running = stop_runtime();
         set_error(None);
@@ -264,7 +273,19 @@ pub async fn sync(app: tauri::AppHandle) {
                     )));
                 }
                 Ok(None) => {
+                    if SYNC_EPOCH.load(Ordering::SeqCst) != epoch {
+                        // stop() ran while spawning: do not register
+                        // (and orphan) this child after the stop.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
                     let firewall = ensure_firewall_rules(want.http_port, want.dns_port).await;
+                    if SYNC_EPOCH.load(Ordering::SeqCst) != epoch {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
                     if let Ok(mut slot) = RUNTIME.lock() {
                         *slot = Some(Runtime {
                             child,
@@ -780,54 +801,114 @@ fn handle_http_client(mut stream: TcpStream, config: &ChildConfig) -> std::io::R
             return Err(error);
         }
     };
-    let text = String::from_utf8_lossy(&head);
+    let text = String::from_utf8_lossy(&head).into_owned();
     let mut parts = text.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or_default().to_ascii_uppercase();
     let target = parts.next().unwrap_or_default().to_string();
 
-    let result = if method == "CONNECT" {
-        let (host, port) = split_host_port(&target).map_err(invalid_data)?;
-        let mut upstream = socks5_dial(config.socks_port, &host, port.unwrap_or(443))?;
-        stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        relay(&mut stream, &mut upstream)
-    } else if matches!(
-        method.as_str(),
-        "GET" | "POST" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "PATCH"
-    ) {
-        let rest = target.strip_prefix("http://").ok_or_else(|| {
-            invalid_data("plain HTTP proxy expects an http:// absolute URI".into())
-        })?;
-        let (origin, path) = match rest.split_once('/') {
-            Some((origin, path)) => (origin, format!("/{path}")),
-            None => (rest, "/".into()),
-        };
-        let (host, port) = split_host_port(origin).map_err(invalid_data)?;
-        let mut upstream = socks5_dial(config.socks_port, &host, port.unwrap_or(80))?;
-        let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
-        for line in text.lines().skip(1) {
-            let lower = line.to_ascii_lowercase();
-            if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
-                continue;
+    // Closure so `?` on the upstream dial lands in `result` and can be
+    // answered with 502, instead of exiting and closing silently
+    // (PS5/Xbox showed a generic network error when the tunnel was down).
+    let mut responded = false;
+    let result = (|| -> std::io::Result<()> {
+        if method == "CONNECT" {
+            let (host, port) = split_host_port(&target).map_err(invalid_data)?;
+            check_console_target(&host)?;
+            let mut upstream = socks5_dial(config.socks_port, &host, port.unwrap_or(443))?;
+            stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+            responded = true;
+            relay(&mut stream, &mut upstream)
+        } else if matches!(
+            method.as_str(),
+            "GET" | "POST" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "PATCH"
+        ) {
+            let rest = target.strip_prefix("http://").ok_or_else(|| {
+                invalid_data("plain HTTP proxy expects an http:// absolute URI".into())
+            })?;
+            let (origin, path) = match rest.split_once('/') {
+                Some((origin, path)) => (origin, format!("/{path}")),
+                None => (rest, "/".into()),
+            };
+            let (host, port) = split_host_port(origin).map_err(invalid_data)?;
+            check_console_target(&host)?;
+            let mut upstream = socks5_dial(config.socks_port, &host, port.unwrap_or(80))?;
+            let mut rewritten = format!("{method} {path} HTTP/1.1\r\n");
+            for line in text.lines().skip(1) {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
+                    continue;
+                }
+                rewritten.push_str(line);
+                rewritten.push_str("\r\n");
             }
-            rewritten.push_str(line);
             rewritten.push_str("\r\n");
+            upstream.write_all(rewritten.as_bytes())?;
+            responded = true;
+            relay(&mut stream, &mut upstream)
+        } else {
+            stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")?;
+            responded = true;
+            Ok(())
         }
-        rewritten.push_str("\r\n");
-        upstream.write_all(rewritten.as_bytes())?;
-        relay(&mut stream, &mut upstream)
-    } else {
-        stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")?;
-        return Ok(());
-    };
+    })();
 
     if let Err(error) = result {
-        let _ = stream.write_all(
-            format!(
-                "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nconsole core upstream failed: {error}\n"
-            )
-            .as_bytes(),
-        );
+        if !responded {
+            let (code, label) = match error.kind() {
+                std::io::ErrorKind::PermissionDenied => (403, "Forbidden"),
+                std::io::ErrorKind::InvalidData => (400, "Bad Request"),
+                _ => (502, "Bad Gateway"),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {code} {label}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nconsole core upstream failed: {error}\n"
+                )
+                .as_bytes(),
+            );
+        }
         return Err(error);
+    }
+    Ok(())
+}
+
+/// LAN console clients are unauthenticated: they must not use the PC
+/// as a jump host into loopback/private/link-local targets. Public
+/// hostnames still resolve at the SOCKS exit; IP literals and local
+/// names are refused here with 403.
+fn check_console_target(host: &str) -> std::io::Result<()> {
+    let host_l = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let local_name = host_l == "localhost"
+        || [".localhost", ".local", ".lan", ".home", ".internal", ".intranet"]
+            .iter()
+            .any(|suffix| host_l.ends_with(suffix));
+    let private_ip = host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.octets()[0] == 0
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_private() || v4.is_loopback() || v4.is_link_local()
+                })
+        }
+    });
+    if local_name || private_ip {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "console proxy refuses private/loopback targets",
+        ));
     }
     Ok(())
 }
@@ -1116,9 +1197,16 @@ mod tests {
         client
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nping")
             .unwrap();
-        let mut response = [0u8; 128];
-        let n = client.read(&mut response).unwrap();
-        let response = String::from_utf8_lossy(&response[..n]);
+        let mut response = Vec::new();
+        let mut buf = [0u8; 128];
+        while !(String::from_utf8_lossy(&response).contains("200 Connection Established")
+            && String::from_utf8_lossy(&response).contains("ping"))
+        {
+            let n = client.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed before full response");
+            response.extend_from_slice(&buf[..n]);
+        }
+        let response = String::from_utf8_lossy(&response);
         assert!(
             response.contains("200 Connection Established"),
             "{response}"
@@ -1131,5 +1219,40 @@ mod tests {
             seen.lock().unwrap().clone(),
             vec![("example.com".into(), 443), ("1.1.1.1".into(), 53),]
         );
+    }
+
+    #[test]
+    fn console_targets_block_private_and_loopback() {
+        for host in ["127.0.0.1", "10.0.0.5", "192.168.1.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "::1", "fe80::1", "fd00::1", "localhost", "router.local", "nas.lan"] {
+            assert_eq!(check_console_target(host).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{host}");
+        }
+        for host in ["example.com", "8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(check_console_target(host).is_ok(), "{host}");
+        }
+    }
+
+    #[test]
+    fn tunnel_down_connect_gets_502_not_silent_close() {
+        // No SOCKS listener on this port: dial fails before any response.
+        let dead = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let http_port = listener.local_addr().unwrap().port();
+        let config = ChildConfig {
+            http_port,
+            dns_port: 5353,
+            socks_port: dead_port,
+            resolver: "1.1.1.1:53".into(),
+            status_file: None,
+            parent_pid: None,
+        };
+        std::thread::spawn(move || serve_http(listener, config));
+        let mut client = TcpStream::connect(("127.0.0.1", http_port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.contains("502 Bad Gateway"), "{response}");
     }
 }

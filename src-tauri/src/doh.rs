@@ -174,16 +174,53 @@ pub async fn resolve_all(proxy: &str, domains: &[String]) -> HashMap<String, Vec
 /// user's Remote DNS setting in pre-warm.
 fn doh_endpoints(remote_dns: &str) -> Vec<String> {
     let url = remote_dns.trim().trim_end_matches(['?', '&']);
-    if url.contains("8.8.8.8") || url.contains("8.8.4.4") {
-        return vec![
+    let google = || {
+        vec![
             "https://8.8.8.8/resolve".to_string(),
             "https://8.8.4.4/resolve".to_string(),
-        ];
+        ]
+    };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return google();
+    };
+    if scheme != "https" && scheme != "http" {
+        return google();
     }
-    if url.starts_with("https://") || url.starts_with("http://") {
-        return vec![url.to_string()];
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, tail)) => (h, tail.strip_prefix(':')),
+            None => (authority, None),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => (h, Some(p)),
+            _ => (authority, None),
+        }
+    };
+    let host_l = host.to_ascii_lowercase();
+    let default_path = path.is_empty() || path == "/dns-query";
+    if host_l == "dns.google" && port.is_none() && default_path {
+        return google();
     }
-    vec!["https://8.8.8.8/resolve".to_string()]
+    if (host_l == "8.8.8.8" || host_l == "8.8.4.4") && port.is_none() && default_path {
+        return google();
+    }
+    // Custom port/path (e.g. https://8.8.8.8:8443/custom) is preserved
+    // verbatim; a hostname endpoint also gets the IP fallback so a
+    // failed resolver-name lookup does not kill pre-warm entirely.
+    let mut endpoints = vec![url.to_string()];
+    if host.parse::<std::net::IpAddr>().is_err() {
+        endpoints.extend(google());
+    } else if host_l == "8.8.8.8" || host_l == "8.8.4.4" {
+        let other = if host_l == "8.8.8.8" { "8.8.4.4" } else { "8.8.8.8" };
+        let port_part = port.map(|p| format!(":{p}")).unwrap_or_default();
+        endpoints.push(format!("{scheme}://{other}{port_part}{path}"));
+    }
+    endpoints
 }
 const MAX_CONCURRENT: usize = 4;
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
@@ -433,7 +470,35 @@ mod tests {
         assert_eq!(cache_ttl(&[rec(5)]), Duration::from_secs(60));
         assert_eq!(cache_ttl(&[rec(300)]), Duration::from_secs(300));
         assert_eq!(cache_ttl(&[rec(99999)]), Duration::from_secs(3600));
-        assert!(DOH_ENDPOINTS.iter().all(|e| !e.contains("dns.google")));
+        assert!(doh_endpoints("https://8.8.8.8/dns-query")
+            .iter()
+            .all(|e| !e.contains("dns.google")));
+    }
+
+    #[test]
+    fn doh_endpoints_hostname_fallback_and_custom_port_path() {
+        assert_eq!(
+            doh_endpoints("https://dns.example.net/dns-query"),
+            vec![
+                "https://dns.example.net/dns-query".to_string(),
+                "https://8.8.8.8/resolve".to_string(),
+                "https://8.8.4.4/resolve".to_string(),
+            ]
+        );
+        assert_eq!(
+            doh_endpoints("https://8.8.8.8:8443/custom"),
+            vec![
+                "https://8.8.8.8:8443/custom".to_string(),
+                "https://8.8.4.4:8443/custom".to_string(),
+            ]
+        );
+        assert_eq!(
+            doh_endpoints("https://8.8.8.8/dns-query"),
+            vec![
+                "https://8.8.8.8/resolve".to_string(),
+                "https://8.8.4.4/resolve".to_string(),
+            ]
+        );
     }
 
     #[test]

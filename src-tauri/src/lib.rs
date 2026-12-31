@@ -150,6 +150,7 @@ pub fn run() {
             commands::set_subscription_country,
             commands::connect,
             commands::disconnect,
+            commands::force_disconnect,
             commands::health_check,
             commands::probe_node_cmd,
             commands::probe_all,
@@ -369,6 +370,7 @@ fn start_takeover_watcher() {
                             .status();
                     }
                 }
+                crate::console::stop();
                 std::process::exit(0);
             }
         })

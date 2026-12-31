@@ -1050,19 +1050,21 @@ pub async fn udp_stability_probe(
     let mut pending: std::collections::HashMap<u16, Instant> = std::collections::HashMap::new();
     let mut rtts: Vec<f64> = Vec::new();
     let mut sent = 0u32;
+    let mut attempted = 0u32;
     let start = Instant::now();
     // Send on schedule, then keep listening one extra interval + 1.5s so
     // the final datagrams get a fair chance on a slow tunnel.
     let deadline = start + interval * packets.max(1) + Duration::from_millis(1500);
     let mut buf = vec![0u8; 2048];
     while Instant::now() < deadline {
-        while sent < packets && start + interval * sent <= Instant::now() {
-            let txid = base_txid.wrapping_add(sent as u16);
+        while attempted < packets && start + interval * attempted <= Instant::now() {
+            let txid = base_txid.wrapping_add(attempted as u16);
             let packet = wrap_udp_packet(target, &build_dns_query(txid, "example.com"));
             if udp.send_to(&packet, relay_addr).await.is_ok() {
                 pending.insert(txid, Instant::now());
+                sent += 1;
             }
-            sent += 1;
+            attempted += 1;
         }
         let wait = Duration::from_millis(50)
             .min(deadline.saturating_duration_since(Instant::now()));

@@ -447,7 +447,7 @@ fn parse_ipify(body: &str) -> Option<String> {
     ip.parse::<std::net::IpAddr>().ok().map(|_| ip.to_string())
 }
 
-/// ip-api.com `/json[/<ip>]?fields=status,country,query` ->
+/// ip-api.com `/json[/<ip>]?fields=status,country,countryCode,query` ->
 /// (exit ip from `query`, country). Either may be absent on failure.
 fn parse_ip_api(body: &str) -> (Option<String>, Option<String>) {
     let Ok(v) = serde_json::from_str::<Value>(body.trim()) else {
@@ -467,7 +467,8 @@ fn parse_ip_api(body: &str) -> (Option<String>, Option<String>) {
         .and_then(|c| c.as_str())
         .map(str::trim)
         .filter(|c| !c.is_empty())
-        .map(String::from);
+        .map(|c| if c.eq_ignore_ascii_case("Iran (Islamic Republic of)") { "Iran".to_string() } else { c.to_string() })
+        .or_else(|| v.get("countryCode").and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty()).map(String::from));
     (ip, country)
 }
 
@@ -492,7 +493,7 @@ where
         }
         Err(e) => errors.push(format!("api.ipify.org: {e:#}")),
     }
-    match fetch("ip-api.com", "/json/?fields=status,country,query", timeout).await {
+    match fetch("ip-api.com", "/json/?fields=status,country,countryCode,query", timeout).await {
         Ok(body) => {
             let (ip, country) = parse_ip_api(&body);
             if let Some(ip) = ip {
@@ -533,7 +534,7 @@ pub async fn exit_info_timeout(
         &upstream,
         "ip-api.com",
         80,
-        &format!("/json/{ip}?fields=status,country,query"),
+        &format!("/json/{ip}?fields=status,country,countryCode,query"),
         "ip-api.com",
         timeout,
     )
@@ -568,7 +569,7 @@ pub async fn direct_exit_info(timeout: Duration) -> Result<(String, Option<Strin
     let geo = http_get_direct(
         "ip-api.com",
         80,
-        &format!("/json/{ip}?fields=status,country,query"),
+        &format!("/json/{ip}?fields=status,country,countryCode,query"),
         "ip-api.com",
         timeout,
     )
@@ -688,6 +689,14 @@ mod tests {
         assert_eq!(
             parse_ip_api(r#"{"status":"success","country":"Germany","query":"203.0.113.7"}"#),
             (Some("203.0.113.7".into()), Some("Germany".into()))
+        );
+        assert_eq!(
+            parse_ip_api(r#"{"status":"success","country":"Iran (Islamic Republic of)","countryCode":"IR","query":"203.0.113.7"}"#).1.as_deref(),
+            Some("Iran")
+        );
+        assert_eq!(
+            parse_ip_api(r#"{"status":"success","countryCode":"AU","query":"203.0.113.7"}"#).1.as_deref(),
+            Some("AU")
         );
         assert_eq!(
             parse_ip_api(r#"{"status":"fail","message":"reserved range"}"#),

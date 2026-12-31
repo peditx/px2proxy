@@ -35,7 +35,8 @@ import type {
   ViewTab,
 } from './types/proxy';
 import { DEFAULT_SERVICES } from './data/services';
-import { dedupeServices, serviceIdentity } from './data/favorites';
+import { canonicalBuiltinId, dedupeServices, serviceIdentity } from './data/favorites';
+import { pushCatalogWithRetry } from './data/catalog-push';
 import { TRANSLATIONS } from './data/i18n';
 import { applyProbeResult, formatPing, normalizePing } from './data/ping';
 import { api, downloadText, isRemote, type ConnStatusPayload, type FullState, type WdStats } from './api';
@@ -167,6 +168,7 @@ export default function App() {
   // Live reference ping for the Overview readout (real probe, every 5s).
   const [pingMs, setPingMs] = useState<number | null>(null);
   const [isProbing, setIsProbing] = useState(false);
+  const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
   const [probeProgress, setProbeProgress] = useState({done:0,total:0});
   const probingRef = useRef(false);
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
@@ -488,6 +490,28 @@ export default function App() {
     t.connectFailed,
   ]);
 
+  const handleForceDisconnect = useCallback(async () => {
+    // Always available, even while busy/connecting/reconnecting or when
+    // graceful disconnect hangs: invalidate any in-flight connect
+    // promise, show disconnected immediately, then force it backend-side.
+    const token = ++connectTokenRef.current;
+    setBusy(false);
+    setConnectError(null);
+    setActionError(null);
+    setStatus((prev) => ({ ...prev, status: 'idle', error: null, reconnectAttempt: undefined, reconnectReason: null }));
+    try {
+      const st = await api.forceDisconnect();
+      if (connectTokenRef.current !== token) return;
+      statusRef.current = st;
+      setStatus(st);
+      setHealthStatus({ googleMs: null, cloudflareMs: null, checking: false, error: null });
+    } catch (e) {
+      if (connectTokenRef.current !== token) return;
+      setConnectError(String(e));
+      void reload();
+    }
+  }, [reload]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && e.key.toLowerCase() === 'c') {
@@ -735,15 +759,9 @@ export default function App() {
     if (allServices.length === 0) return;
     // Never silent: a failed catalog push leaves the engine with no
     // per-app rules (every app Direct). Retry a few times.
-    void (async () => {
-      for (let attempt = 0; attempt < 4; attempt += 1) {
-        try { await api.setCatalog(allServices); return; }
-        catch (e) {
-          if (attempt === 3) console.error('setCatalog failed; per-app rules may not apply', e);
-          await new Promise((r) => window.setTimeout(r, 1000 * (attempt + 1)));
-        }
-      }
-    })();
+    let current = true;
+    void pushCatalogWithRetry(allServices, (services) => api.setCatalog(services), () => current);
+    return () => { current = false; };
   }, [allServices]);
 
   const handleToggleUdp = useCallback(
@@ -828,12 +846,10 @@ export default function App() {
     async (app: ServiceApp) => {
       try {
         applyFull(await api.addCustomApp(app));
-        // Discord duplicates canonicalize to the built-in service on the
-        // backend; write the rule there, not under the scan's random id
-        // (a dead rule the engine never sees, leaving Discord Direct).
-        const targetId = app.executables.some((e) => e.toLowerCase() === 'discord.exe')
-          ? 'discord'
-          : app.id;
+        // A duplicate of ANY built-in (same exe/Steam id) canonicalizes
+        // to that built-in; write the rule there, not under the scan's
+        // random id (a dead rule the engine never sees).
+        const targetId = canonicalBuiltinId(app, DEFAULT_SERVICES) ?? app.id;
         // Brand-new app: no config assignment yet, so default/active (null).
         applyFull(await api.setAppRule(targetId, 'proxy', Boolean(app.udpRecommended), null));
       } catch (e) {
@@ -861,7 +877,7 @@ export default function App() {
           const known = new Map(allServices.map(s=>[serviceIdentity(s),s.id]));
           const resolvedIds=[...existingIds];
           for (const app of dedupeServices(newApps)) {
-            const existing=known.get(serviceIdentity(app));
+            const existing=canonicalBuiltinId(app, DEFAULT_SERVICES) ?? known.get(serviceIdentity(app));
             if(existing){resolvedIds.push(existing);continue;}
             applyFull(await api.addCustomApp(app)); resolvedIds.push(app.id); known.set(serviceIdentity(app),app.id);
           }
@@ -884,31 +900,55 @@ export default function App() {
     [allServices, applyFull, enqueueMutation, reload, showWindowHint],
   );
 
+  const applyProbeResults = useCallback((results: Awaited<ReturnType<typeof api.probeAll>>) => {
+    setNodes((prev) =>
+      prev.map((node) => {
+        const result = results.find((x) => x.nodeId === node.id);
+        const applied = applyProbeResult(result);
+        return applied ? { ...node, ...applied, latencyE2e: true, tcpingMs: result?.tcpingMs ?? 0, pingStable: result?.stable ?? false, jitterMs: result?.jitterMs ?? 0, udpLossPercent: result?.udpLossPercent ?? 100, stabilityRounds: result?.stabilityRounds ?? 0, exitIp: result?.exitIp ?? node.exitIp ?? null, detectedCountry: result?.detectedCountry ?? node.detectedCountry ?? null, country: node.manualCountry ?? result?.detectedCountry ?? node.country, gamingReady: Boolean(result?.stable && result?.udpOk && !(node.aether?.tor || node.aether?.psiphon)) } : node;
+      }),
+    );
+  }, []);
+
   const handleProbeNodes = useCallback(async () => {
     if (probingRef.current) { await api.cancelProbe().catch(()=>undefined); return; }
     probingRef.current = true;
     setIsProbing(true);
+    setProbingNodeId(null);
     setProbeProgress({done:0,total:0});
     const poll = window.setInterval(()=>{ void api.probeProgress().then(p=>setProbeProgress({done:p.done,total:p.total})).catch(()=>undefined); }, 500);
     try {
-      const results = await api.probeAll();
-      // Normalized: a failed probe becomes the timeout state instead of
-      // keeping the previous stale ping (see data/ping.ts).
-      setNodes((prev) =>
-        prev.map((node) => {
-          const applied = applyProbeResult(results.find((x) => x.nodeId === node.id));
-          const result = results.find((x) => x.nodeId === node.id);
-          return applied ? { ...node, ...applied, latencyE2e: true, tcpingMs: result?.tcpingMs ?? 0, pingStable: result?.stable ?? false, jitterMs: result?.jitterMs ?? 0, udpLossPercent: result?.udpLossPercent ?? 100, stabilityRounds: result?.stabilityRounds ?? 0, exitIp: result?.exitIp ?? node.exitIp ?? null, detectedCountry: result?.detectedCountry ?? node.detectedCountry ?? null, country: node.manualCountry ?? result?.detectedCountry ?? node.country, gamingReady: Boolean(result?.stable && result?.udpOk) } : node;
-        }),
-      );
+      applyProbeResults(await api.probeAll());
     } catch (e) {
       showWindowHint(String(e));
     } finally {
       window.clearInterval(poll);
       probingRef.current = false;
       setIsProbing(false);
+      setProbingNodeId(null);
     }
-  }, [showWindowHint]);
+  }, [applyProbeResults, showWindowHint]);
+
+  const handleProbeNode = useCallback(async (nodeId: string) => {
+    if (probingRef.current) { await api.cancelProbe().catch(()=>undefined); return; }
+    probingRef.current = true;
+    setIsProbing(true);
+    setProbingNodeId(nodeId);
+    setProbeProgress({done:0,total:1});
+    const poll = window.setInterval(()=>{ void api.probeProgress().then(p=>setProbeProgress({done:p.done,total:p.total})).catch(()=>undefined); }, 500);
+    try {
+      applyProbeResults([await api.probeNode(nodeId)]);
+    } catch (e) {
+      // A user-cancelled single probe persists nothing on the backend and
+      // rejects; that is not an error worth a banner.
+      if (!String(e).includes('cancelled')) showWindowHint(String(e));
+    } finally {
+      window.clearInterval(poll);
+      probingRef.current = false;
+      setIsProbing(false);
+      setProbingNodeId(null);
+    }
+  }, [applyProbeResults, showWindowHint]);
 
   const handleUpdateSettings = useCallback(
     async (patch: Partial<ProxySettings>) => {
@@ -1282,6 +1322,12 @@ export default function App() {
                 >
                   {t.disconnect}
                 </button>
+                <button
+                  onClick={() => void handleForceDisconnect()}
+                  className="shrink-0 rounded-lg border border-[#E11D48]/60 px-2.5 py-1 font-display text-[10px] font-bold uppercase tracking-wide text-[#FDA4AF] hover:bg-[#2A0E14]"
+                >
+                  {t.forceDisconnect}
+                </button>
               </div>
             )}
             {activeTab === 'home' && (
@@ -1355,6 +1401,8 @@ export default function App() {
                 nodeFavorites={nodeFavorites}
                 onToggleNodeFavorite={handleToggleNodeFavorite}
                 onProbeAll={handleProbeNodes}
+                onProbeNode={handleProbeNode}
+                probingNodeId={probingNodeId}
                 isProbing={isProbing} probeProgress={probeProgress}
               />
             )}
@@ -1440,7 +1488,12 @@ export default function App() {
               <span>{t.connect}</span>
             </button>
           )}
-          <span className="flex items-center gap-1.5 text-xs font-medium text-[#F1F5F9]">
+          <button onClick={() => void handleForceDisconnect()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#E11D48]/60 px-3 py-2 text-xs font-bold text-[#FDA4AF] hover:bg-[#2A0E14]">
+            <Power className="h-3.5 w-3.5" />
+            <span>{t.forceDisconnect}</span>
+          </button>
+          <span className="hidden items-center gap-1.5 text-xs font-medium text-[#F1F5F9] sm:flex">
             <span className={`h-2 w-2 rounded-full ${isConnected ? 'bg-[#A3E635]' : 'bg-[#6C7787]'}`} />
             {t.apps.activeRoutes.replace('{count}', String(routedCount))}
           </span>

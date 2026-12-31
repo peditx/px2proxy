@@ -741,6 +741,10 @@ export const DEFAULT_SERVICES: ServiceApp[] = [
       'gateway.discord.gg',
       'cdn.discordapp.com',
       'media.discordapp.net',
+      // Attachment bytes PUT here (signed GCS URL from discord.com API);
+      // without it svchost DNS for the upload host goes Direct and the
+      // upload dies while chat/voice work.
+      'discord-attachments-uploads-prd.storage.googleapis.com',
     ],
     iconSlug: 'discord',
     udpRecommended: true,

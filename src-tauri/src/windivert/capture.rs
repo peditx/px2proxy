@@ -761,6 +761,16 @@ impl RuleSet {
         }
     }
 
+    /// True only for an explicit per-app UDP Direct verdict (user set
+    /// the app Direct / gameplay-direct / custom UDP direct). A shunt
+    /// selective-Direct verdict for one destination is NOT explicit:
+    /// the same socket talks to many servers and its live association
+    /// must stay pinned across rule refreshes.
+    pub fn explicit_udp_direct(&self, exe: Option<&str>) -> bool {
+        exe.and_then(|name| self.exes.get(name))
+            .is_some_and(|r| !r.shunt && r.udp == Action::Direct)
+    }
+
     /// Decision for a destination IP learned from a domain route, if any.
     /// Attributed entries use their route directly. Legacy unattributed
     /// entries (see [`DomainIpMap`]) resolve only when every route agrees;
@@ -971,6 +981,22 @@ impl RuleSet {
         // not override a proxied domain/shunt route (field regression:
         // updates.discord.com resolved Direct while Discord was Full).
         if exe == Some("svchost.exe") {
+            // Explicit custom process Block/Direct for svchost itself wins;
+            // only a generic app rule is overridden by the domain route.
+            for (pat, lt) in &self.proc_rules {
+                if pat_match(pat, "svchost.exe") {
+                    let action = list_action(*lt);
+                    if action == Action::Block || action == Action::Direct {
+                        return verdict(Decision::new(action, None), false);
+                    }
+                    break;
+                }
+            }
+            if let Some(r) = self.exes.get("svchost.exe") {
+                if r.tcp == Action::Block || r.udp == Action::Block {
+                    return verdict(Decision::block(), false);
+                }
+            }
             if let Some(q) = qname {
                 if let Some((_, route)) = self.domain_route_for(q) {
                     if route.tcp == Action::Proxy || route.udp == Action::Proxy {
@@ -1272,6 +1298,7 @@ fn expand_geosite(pattern: &str) -> Option<&'static [&'static str]> {
             "discordapp.net",
             "updates.discord.com",
             "gateway.discord.gg",
+            "discord-attachments-uploads-prd.storage.googleapis.com",
         ],
         "openai" => &["openai.com", "chatgpt.com"],
         // Exact Blizzard/Battle.net + CDN hosts, mirroring
@@ -1375,7 +1402,7 @@ pub fn build_rule_set(
             "discord",
             "Discord",
             &["Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "updater_bootstrap.exe", "updater_launcher.exe"][..],
-            &["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "rtc.discord.gg", "updates.discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net"][..],
+            &["discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "rtc.discord.gg", "updates.discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net", "discord-attachments-uploads-prd.storage.googleapis.com"][..],
         ),
         (
             "overwatch2",
@@ -2141,12 +2168,15 @@ impl WdEngine {
             let decision = self
                 .shared
                 .decide_owner(&rules, f.pid, name, f.dst, f.dst_port, true);
-            // Pin live association on Direct verdict for last dst:
-            // one socket talks to many servers (shunt), re-evaluating
-            // only last dst on refresh reset voice/game exit port.
-            // New packets still get per-packet verdicts. Cut only on
-            // Block or move to another node.
-            let keep = decision.action != Action::Block
+            // Pin live association on a shunt selective-Direct verdict
+            // for last dst: one socket talks to many servers,
+            // re-evaluating only last dst on refresh reset voice/game
+            // exit port. But an explicit user Direct mid-call must cut
+            // the proxied association at once, otherwise new packets go
+            // direct while replies keep arriving via the tunnel
+            // (split-brain RTP). Cut also on Block / node move.
+            let keep = !rules.explicit_udp_direct(name)
+                && decision.action != Action::Block
                 && (decision.socks.is_none() || decision.socks == Some(f.socks));
             if keep {
                 f.last_active = Instant::now();
@@ -3645,6 +3675,14 @@ fn udp_watchdog_expired(
         && sent_since_reply >= 50
 }
 
+/// A dead association reopens at once only if it was genuinely
+/// healthy: it lived a while, or carried several replies. A single
+/// reply then death, repeated, is a reconnect storm and must take
+/// the backoff path instead of resetting the failure counter.
+fn udp_reopen_immediately(reply_count: u32, association_age: Duration) -> bool {
+    association_age >= Duration::from_secs(30) || reply_count >= 5
+}
+
 async fn udp_flow_task(
     shared: Arc<Shared>,
     key: FlowKey,
@@ -3680,7 +3718,7 @@ async fn udp_flow_task(
         };
         let Association { mut ctrl, udp } = assoc;
         let opened = Instant::now();
-        let mut got_reply = false;
+        let mut reply_count: u32 = 0;
         let mut last_reply = Instant::now();
         let mut sent_since_reply: u32 = 0;
         let mut reopen_immediately = false;
@@ -3690,7 +3728,7 @@ async fn udp_flow_task(
                 r = udp.recv(&mut buf) => {
                     let n = match r { Ok(n)=>n, Err(e)=>{ log::debug!("udp flow {key:?}: association recv failed ({e}), reopening"); break 'association; } };
                     let Ok((from,payload)) = socks::decode(&buf[..n]) else { continue 'association };
-                    got_reply=true;
+                    reply_count = reply_count.saturating_add(1);
                     last_reply = Instant::now();
                     sent_since_reply = 0;
                     let from = if key.remote.port()==DNS_PORT { key.remote } else { from };
@@ -3717,7 +3755,7 @@ async fn udp_flow_task(
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    if udp_watchdog_expired(got_reply, opened.elapsed(), last_reply.elapsed(), sent_since_reply) {
+                    if udp_watchdog_expired(reply_count > 0, opened.elapsed(), last_reply.elapsed(), sent_since_reply) {
                         log::debug!("udp flow {key:?}: no reply for {:?} despite {sent_since_reply} sent (silent association death), reopening", last_reply.elapsed());
                         reopen_immediately = true;
                         break 'association;
@@ -3725,12 +3763,13 @@ async fn udp_flow_task(
                 }
             }
         }
-        if got_reply || opened.elapsed() >= Duration::from_secs(30) {
+        if udp_reopen_immediately(reply_count, opened.elapsed()) {
             failures = 0;
             // A healthy association that died (or silently black-holed)
             // reopens at once and keeps the queued packets: draining
             // them during a backoff sleep is exactly the voice drop
-            // the user hears. Backoff is only for repeated failures.
+            // the user hears. One-reply-then-death associations take
+            // the backoff below instead (reconnect storm).
             reopen_immediately = true;
         }
         if reopen_immediately {
@@ -3759,6 +3798,16 @@ mod tests {
         assert!(!udp_watchdog_expired(true, s(45), s(25), 3));
         assert!(!udp_watchdog_expired(true, s(25), s(11), 40));
         assert!(!udp_watchdog_expired(true, s(5), s(25), 80));
+    }
+
+    #[test]
+    fn one_reply_association_takes_backoff_not_immediate_reopen() {
+        let s = Duration::from_secs;
+        assert!(!udp_reopen_immediately(0, s(2)));
+        assert!(!udp_reopen_immediately(1, s(2)));
+        assert!(!udp_reopen_immediately(4, s(29)));
+        assert!(udp_reopen_immediately(5, s(2)));
+        assert!(udp_reopen_immediately(1, s(30)));
     }
 
     #[test]
@@ -3838,6 +3887,11 @@ mod tests {
         assert_eq!(rules.decide(Some("discord.exe"), dst, true).action, Action::Proxy);
         assert_eq!(rules.decide(Some("overwatch.exe"), dst, true).action, Action::Proxy);
         let v = rules.dns_decision(Some("svchost.exe"), Some("updates.discord.com"), dst, true);
+        assert_eq!(v.decision.action, Action::Proxy);
+        assert_eq!(v.decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
+        // Attachment upload host (signed GCS URL): its DNS must ride the
+        // config too, or uploads fail while chat/voice work.
+        let v = rules.dns_decision(Some("svchost.exe"), Some("discord-attachments-uploads-prd.storage.googleapis.com"), dst, true);
         assert_eq!(v.decision.action, Action::Proxy);
         assert_eq!(v.decision.socks, Some("127.0.0.1:1080".parse().unwrap()));
     }
@@ -3990,6 +4044,22 @@ mod tests {
             Decision::block()
         );
     }
+    #[test]
+    fn explicit_udp_direct_is_not_shunt_direct() {
+        let mut store = Store::default();
+        store.app_rules.insert("discord".into(), rule(RoutingAction::Direct, None));
+        let mut shunt = rule(RoutingAction::Proxy, Some("node-a"));
+        shunt.routing_mode = AppRoutingMode::Shunt;
+        store.app_rules.insert("steam".into(), shunt);
+        let catalog = vec![app("discord", "Discord.exe"), app("steam", "steam.exe")];
+        let node_socks = HashMap::from([("node-a".to_string(), 1081u16)]);
+        let rules = build_rule_set(&store, &catalog, &node_socks, "node-a");
+        assert!(rules.explicit_udp_direct(Some("discord.exe")));
+        assert!(!rules.explicit_udp_direct(Some("steam.exe")));
+        assert!(!rules.explicit_udp_direct(Some("unknown.exe")));
+        assert!(!rules.explicit_udp_direct(None));
+    }
+
     #[test]
     fn shunt_app_selective_verdicts() {
         let mut store = Store::default();
@@ -4453,6 +4523,11 @@ mod tests {
             svc_rules.dns_decision(Some("svchost.exe"), Some("updates.youtube.com"), resolver, true).decision,
             Decision::new(Action::Proxy, Some(node_b))
         );
+        // Explicit custom Block/Direct for svchost itself is honoured.
+        svc_rules.proc_rules.push(("svchost.exe".into(), RuleListType::Block));
+        assert_eq!(svc_rules.dns_decision(Some("svchost.exe"), Some("updates.youtube.com"), resolver, true).decision, Decision::block());
+        svc_rules.proc_rules[0].1 = RuleListType::Exclude;
+        assert_eq!(svc_rules.dns_decision(Some("svchost.exe"), Some("updates.youtube.com"), resolver, true).decision, Decision::direct());
         // No app rule: a domain-service name hijacks through that
         // service's node and learns under the route key.
         let v = dns(Some("browser.exe"), Some("www.youtube.com"), true);

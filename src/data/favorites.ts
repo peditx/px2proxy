@@ -9,3 +9,8 @@ export function scannedServiceId(s:Pick<ServiceApp,'name'|'executables'|'steamAp
 export function dedupeServices<T extends Pick<ServiceApp,'id'|'name'|'executables'|'steamAppId'>>(items:T[]):T[]{
  const seen=new Set<string>(); return items.filter(x=>{const k=serviceIdentity(x); if(seen.has(k))return false; seen.add(k); return true;});
 }
+export function canonicalBuiltinId(app:Pick<ServiceApp,'id'|'executables'|'steamAppId'>,builtins:ServiceApp[]):string|null{
+ const exes=new Set(app.executables.map(e=>e.toLowerCase()));
+ const hit=builtins.find(b=>b.id!==app.id&&!b.isCustom&&((app.steamAppId&&b.steamAppId===app.steamAppId)||b.executables.some(e=>exes.has(e.toLowerCase()))));
+ return hit?hit.id:null;
+}

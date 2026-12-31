@@ -5,7 +5,7 @@ use crate::logs;
 use crate::models::*;
 use crate::proxy::{self, Upstream};
 use crate::scanner;
-use crate::state::AppState;
+use crate::state::{AppState, ProbeSession};
 use anyhow::Result;
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -2207,6 +2207,10 @@ pub async fn delete_subscription(
 // Connection
 // ---------------------------------------------------------------------------
 
+fn connect_cancelled(state: &State<'_, AppState>, generation: u64) -> bool {
+    state.user_disconnected() || state.generation() != generation
+}
+
 #[tauri::command]
 pub async fn connect(
     app: tauri::AppHandle,
@@ -2216,7 +2220,12 @@ pub async fn connect(
     // Manual connect (UI or tray): clear the disconnect latch and
     // supersede any auto-reconnect loop still backing off.
     state.note_user_connect();
-    connect_inner(&app, &state, node_id, ConnectKind::Manual).await
+    let result = connect_inner(&app, &state, node_id, ConnectKind::Manual).await;
+    // Console follow-active must follow the node connect just made
+    // active, not stay silently on the previous node's SOCKS port
+    // until the next status poll.
+    crate::console::sync(app.clone()).await;
+    result
 }
 
 /// The one connect path — the command, tray, and every safe reconnect go
@@ -2232,6 +2241,9 @@ async fn connect_inner(
     // auto-reconnect it spawns abort when user intent moves past it.
     let generation = state.generation();
     let mut tunnel = state.tunnel.lock().await;
+    if connect_cancelled(state, generation) {
+        return Err("connect cancelled by user disconnect".into());
+    }
 
     // Arm kill switch first: blocking before teardown/core start/gate.
     arm_kill_switch_early(state, &kind).await;
@@ -2455,6 +2467,14 @@ async fn connect_inner(
         }
     }
 
+    if connect_cancelled(state, generation) {
+        stop_sessions(sessions).await;
+        stop_wd_engine(state).await;
+        *state.upstream.write().await = Upstream::Direct;
+        remove_kill_switch(state).await;
+        *state.status.write().await = ConnStatusPayload::default();
+        return Err("connect cancelled by user disconnect".into());
+    }
     // The main sing-box: needed when there are sing-box nodes, and always in
     // Wintun mode (it owns the TUN and reaches external cores via socks
     // outbounds) — even with zero sing-box nodes.
@@ -2484,7 +2504,6 @@ async fn connect_inner(
         {
             Ok((started, included, skipped)) => {
                 for (id, why) in skipped {
-                    state.probe_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let name = store_snapshot
                         .nodes
                         .iter()
@@ -2650,6 +2669,14 @@ async fn connect_inner(
     // gate watcher disables blocking on Connected, re-enables on drop,
     // and rules persist blocking after a drop until user disconnect.
 
+    if connect_cancelled(state, generation) {
+        stop_sessions(sessions).await;
+        stop_wd_engine(state).await;
+        *state.upstream.write().await = Upstream::Direct;
+        remove_kill_switch(state).await;
+        *state.status.write().await = ConnStatusPayload::default();
+        return Err("connect cancelled by user disconnect".into());
+    }
     *tunnel = Some(crate::state::TunnelState {
         active_node_id: active_id.clone(),
         node_socks: node_socks.clone(),
@@ -3047,7 +3074,18 @@ async fn prune_dead_sessions(state: &State<'_, AppState>) {
 /// status payload or kill-switch rules. Returns the system-proxy
 /// restore error, if any.
 async fn teardown_session(state: &State<'_, AppState>, dns_reason: &str) -> Option<String> {
+    teardown_session_checked(state, dns_reason, None).await
+}
+
+async fn teardown_session_checked(
+    state: &State<'_, AppState>,
+    dns_reason: &str,
+    generation: Option<u64>,
+) -> Option<String> {
     let mut tunnel = state.tunnel.lock().await;
+    if generation.is_some_and(|g| state.generation() != g || !state.user_disconnected()) {
+        return None; // a newer session owns the tunnel now
+    }
     if let Some(old) = tunnel.take() {
         stop_sessions(old.sessions).await;
     }
@@ -3393,6 +3431,68 @@ async fn disconnect_inner(state: &State<'_, AppState>) -> Option<String> {
     restore_err
 }
 
+async fn disconnect_inner_checked(
+    state: &State<'_, AppState>,
+    generation: u64,
+) -> Option<String> {
+    let restore_err = teardown_session_checked(state, "force disconnect", Some(generation)).await;
+    if state.generation() == generation && state.user_disconnected() {
+        remove_kill_switch(state).await;
+        *state.status.write().await = ConnStatusPayload::default();
+    }
+    restore_err
+}
+
+async fn force_cleanup(state: &State<'_, AppState>, generation: u64) {
+    // Teardown can wait behind connect_inner's tunnel lock while cores
+    // start. Retry with a timeout until it lands, but never touch a
+    // newer session the user started after the force disconnect.
+    for _ in 0..120 {
+        if state.generation() != generation || !state.user_disconnected() {
+            return;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            disconnect_inner_checked(state, generation),
+        )
+        .await
+        {
+            Ok(_) => {
+                if state.generation() == generation {
+                    *state.status.write().await = ConnStatusPayload::default();
+                }
+                return;
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
+    logs::record(LogLevel::Error, "tunnel", "force disconnect cleanup still pending");
+}
+
+/// Force disconnect: never waits for a stuck connect/reconnect. Latches
+/// user intent (aborting backoff/gate/watchers), flips status to Idle
+/// immediately, kills known core PIDs, and finishes teardown
+/// (cores/TUN/WinDivert/kill-switch/system-proxy) in the background.
+#[tauri::command]
+pub async fn force_disconnect(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnStatusPayload, String> {
+    let generation = state.note_user_disconnect();
+    *state.upstream.write().await = Upstream::Direct;
+    *state.status.write().await = ConnStatusPayload::default();
+    for pid in core_child_pids() {
+        tokio::spawn(async move { kill_pid(pid).await; });
+    }
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app2.state::<AppState>();
+        force_cleanup(&state, generation).await;
+    });
+    logs::record(LogLevel::Info, "tunnel", "force disconnected");
+    Ok(ConnStatusPayload::default())
+}
+
 #[tauri::command]
 pub async fn disconnect(state: State<'_, AppState>) -> Result<ConnStatusPayload, String> {
     // Latch user intent FIRST so a backing-off auto-reconnect loop or
@@ -3421,6 +3521,20 @@ mod reconnect_tests {
         assert!(!subscription_due(6, 100 * h, 105 * h));
         assert!(subscription_due(6, 100 * h, 106 * h));
         assert!(!subscription_due(24, 100 * h, 100 * h));
+    }
+
+    #[test]
+    fn user_disconnect_cancels_inflight_connect_generation() {
+        let dir = std::env::temp_dir().join("px2proxy-force-disconnect-test");
+        let state = AppState::new(dir);
+        let generation = state.note_user_connect();
+        // connect_cancelled takes State; assert the underlying latch
+        // semantics it reads.
+        assert!(!state.user_disconnected());
+        assert_eq!(state.generation(), generation);
+        state.note_user_disconnect();
+        assert!(state.user_disconnected());
+        assert_ne!(state.generation(), generation);
     }
 
     #[test]
@@ -3527,6 +3641,7 @@ async fn probe_nodes_e2e(
     state: &State<'_, AppState>,
     nodes: Vec<ProxyNode>,
     bulk: bool,
+    session: &ProbeSession,
 ) -> Vec<ProbeResult> {
     let (snapshot, catalog) = {
         let mut store = state.store.write().await;
@@ -3548,7 +3663,7 @@ async fn probe_nodes_e2e(
         .filter(|n| running.contains_key(&n.id))
         .cloned()
         .collect();
-    for r in scanner::probe_all(&running_nodes, &running, timeout, if bulk { 2 } else { 8 }, bulk, state.probe_cancel.clone(), state.probe_done.clone()).await {
+    for r in scanner::probe_all(&running_nodes, &running, timeout, if bulk { 2 } else { 8 }, bulk, session.cancel.clone(), session.done.clone()).await {
         by_id.insert(r.node_id.clone(), r);
     }
 
@@ -3592,11 +3707,12 @@ async fn probe_nodes_e2e(
                     .filter(|(n, _)| included.contains(&n.id))
                     .map(|(n, port)| (n.id.clone(), *port))
                     .collect();
-                for r in scanner::probe_all(&included_nodes, &included_ports, timeout, if bulk { 3 } else { 8 }, bulk, state.probe_cancel.clone(), state.probe_done.clone()).await {
+                for r in scanner::probe_all(&included_nodes, &included_ports, timeout, if bulk { 3 } else { 8 }, bulk, session.cancel.clone(), session.done.clone()).await {
                     by_id.insert(r.node_id.clone(), r);
                 }
                 for (id, why) in skipped {
-                    state.probe_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if session.cancelled() { break; }
+                    session.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if let Some(node) = singbox_nodes.iter().find(|(n, _)| n.id == id).map(|(n, _)| n) {
                         let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
                         by_id.insert(id.clone(), probe_failure(&id, why, tcping_ms));
@@ -3607,7 +3723,8 @@ async fn probe_nodes_e2e(
             Err(e) => {
                 let why = format!("ephemeral sing-box probe core failed: {e:#}");
                 for (node, _) in &singbox_nodes {
-                    state.probe_done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if session.cancelled() { break; }
+                    session.done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
                     by_id.insert(node.id.clone(), probe_failure(&node.id, why.clone(), tcping_ms));
                 }
@@ -3627,11 +3744,11 @@ async fn probe_nodes_e2e(
         let data_dir = state.data_dir.clone();
         let rdir = rdir.clone();
         let semaphore = semaphore.clone();
-        let cancel = state.probe_cancel.clone();
-        let done = state.probe_done.clone();
+        let cancel = session.cancel.clone();
+        let done = session.done.clone();
         handles.push(tokio::spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
-            if bulk && cancel.load(std::sync::atomic::Ordering::SeqCst) { return None; }
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) { return None; }
             match engine::start_external_node_capped(
                 &node,
                 &settings,
@@ -3645,10 +3762,12 @@ async fn probe_nodes_e2e(
                 Ok(started) => {
                     let result = scanner::probe_node_mode(&node, Some(port), timeout, bulk).await;
                     engine::stop_core(started.child).await;
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) { return None; }
                     done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Some(result)
                 }
                 Err(e) => {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) { return None; }
                     let tcping_ms = crate::health::tcp_probe(&node.host, node.port, timeout).await.ok();
                     done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Some(probe_failure(
@@ -3666,13 +3785,42 @@ async fn probe_nodes_e2e(
         }
     }
 
-    if bulk {
+    if bulk || session.cancelled() {
         // Cancelled/skipped nodes return nothing, so their stored ping is
         // preserved instead of being overwritten with a fake timeout.
+        // (Bulk keeps results that genuinely completed before cancel;
+        // the single-probe caller discards everything when cancelled.)
         nodes.iter().filter_map(|n| by_id.remove(&n.id)).collect()
     } else {
         nodes.iter().map(|n| by_id.remove(&n.id).unwrap_or_else(|| probe_failure(&n.id, "real SOCKS probe did not run".into(), None))).collect()
     }
+}
+
+/// Claim the single probe gate (single and bulk share ephemeral cores
+/// and stored SOCKS ports, so they must never overlap). Each session
+/// gets fresh cancel/progress state.
+fn begin_probe(state: &State<'_, AppState>, total: usize) -> Result<ProbeSession, String> {
+    let mut gate = state
+        .probe_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gate.try_begin(total)
+        .ok_or_else(|| "a profile test is already running".to_string())
+}
+
+fn finish_probe(state: &State<'_, AppState>, session: &ProbeSession) {
+    let mut gate = state
+        .probe_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gate.finish(session);
+}
+
+/// A cancelled single probe persists nothing (its partial/absent result
+/// is not a measurement). Bulk keeps only results that genuinely
+/// completed before the cancel; cancelled/skipped nodes return nothing.
+fn discard_cancelled_probe(bulk: bool, cancelled: bool) -> bool {
+    cancelled && !bulk
 }
 
 #[tauri::command]
@@ -3690,12 +3838,19 @@ pub async fn probe_node_cmd(
             .cloned()
             .ok_or("node not found")?
     };
-    let result = probe_nodes_e2e(&app, &state, vec![node], false)
-        .await
-        .into_iter()
-        .next()
-        .ok_or("probe produced no result")?;
-    apply_probe_results(&state, std::slice::from_ref(&result)).await?;
+    let session = begin_probe(&state, 1)?;
+    let results = probe_nodes_e2e(&app, &state, vec![node], false, &session).await;
+    if discard_cancelled_probe(false, session.cancelled()) {
+        finish_probe(&state, &session);
+        return Err("profile test cancelled".into());
+    }
+    let Some(result) = results.into_iter().next() else {
+        finish_probe(&state, &session);
+        return Err("probe produced no result".into());
+    };
+    let applied = apply_probe_results(&state, std::slice::from_ref(&result)).await;
+    finish_probe(&state, &session);
+    applied?;
     Ok(result)
 }
 
@@ -3746,38 +3901,50 @@ pub async fn probe_all(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ProbeResult>, String> {
-    use std::sync::atomic::Ordering;
-    if state.probe_running.swap(true, Ordering::SeqCst) {
-        return Err("a profile test is already running".into());
-    }
     let nodes = { state.store.read().await.nodes.clone() };
     let (running, active_id) = state.running_node_socks().await;
     let total = nodes.iter().filter(|n| !(running.contains_key(&active_id) && n.id == active_id)).count();
-    state.probe_cancel.store(false, Ordering::SeqCst);
-    state.probe_done.store(0, Ordering::SeqCst);
-    state.probe_total.store(total, Ordering::SeqCst);
-    let results = probe_nodes_e2e(&app, &state, nodes, true).await;
+    let session = begin_probe(&state, total)?;
+    let results = probe_nodes_e2e(&app, &state, nodes, true, &session).await;
+    // Bulk: `results` holds only genuinely completed probes, even after
+    // a cancel; cancelled/skipped nodes are absent and keep stored ping.
     let applied = apply_probe_results(&state, &results).await;
-    state.probe_running.store(false, Ordering::SeqCst);
+    finish_probe(&state, &session);
     applied?;
     Ok(results)
 }
 
 #[tauri::command]
 pub async fn probe_progress(state: State<'_, AppState>) -> Result<crate::models::ProbeProgress, String> {
-    use std::sync::atomic::Ordering;
-    Ok(crate::models::ProbeProgress {
-        running: state.probe_running.load(Ordering::SeqCst),
-        done: state.probe_done.load(Ordering::SeqCst),
-        total: state.probe_total.load(Ordering::SeqCst),
-        cancelled: state.probe_cancel.load(Ordering::SeqCst),
-    })
+    let gate = state
+        .probe_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Ok(gate.progress())
 }
 
 #[tauri::command]
 pub async fn cancel_probe(state: State<'_, AppState>) -> Result<(), String> {
-    state.probe_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut gate = state
+        .probe_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gate.cancel();
     Ok(())
+}
+
+#[cfg(test)]
+mod probe_cancel_tests {
+    use super::discard_cancelled_probe;
+
+    #[test]
+    fn cancelled_single_probe_persists_nothing() {
+        assert!(discard_cancelled_probe(false, true));
+        assert!(!discard_cancelled_probe(false, false));
+        // Bulk keeps genuinely completed results after a cancel.
+        assert!(!discard_cancelled_probe(true, true));
+        assert!(!discard_cancelled_probe(true, false));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4015,8 +4182,9 @@ pub async fn add_custom_app(
     app: ServiceApp,
 ) -> Result<FullState, String> {
     {
+        let catalog = state.catalog.read().await.clone();
         let mut store = state.store.write().await;
-        store.add_custom_service(app);
+        store.add_custom_service_with_catalog(app, &catalog);
     }
     state.save_store().await.map_err(err)?;
     refresh_engine_rules(&state).await;

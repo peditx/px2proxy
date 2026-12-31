@@ -848,7 +848,7 @@ fn config_multi_inner(
         // domain_resolver are the loop prevention.
         let mut route_exclude: Vec<String> = Vec::new();
         let mut exclude_host = |host: &str| {
-            if let Ok(ip) = host.trim().trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            if let Ok(ip) = host.trim().trim_matches(['[', ']']).split('%').next().unwrap_or("").parse::<std::net::IpAddr>() {
                 let cidr = if ip.is_ipv4() {
                     format!("{ip}/32")
                 } else {
@@ -947,7 +947,7 @@ fn config_multi_inner(
             && node
                 .host
                 .trim()
-                .trim_matches(['[', ']'])
+                .trim_matches(['[', ']']).split('%').next().unwrap_or("")
                 .parse::<std::net::Ipv6Addr>()
                 .is_ok()
         {
@@ -4867,7 +4867,7 @@ mod tests {
         // protection on the node is skipped fast with a clear reason
         // instead of repeated invalid-argument dials; off includes it.
         let mut v6 = node.clone();
-        v6.host = "2a01:4f8:1c1b:20cb::1".to_string();
+        v6.host = "2a01:4f8:1c1b:20cb::1%eth0".to_string();
         let multi = config_multi(
             &[(v6.clone(), 2280)],
             &[],

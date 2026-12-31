@@ -19,6 +19,11 @@ test('region from detected country name or code', () => {
   assert.equal(regionFromCountry('United Arab Emirates'), 'Middle East');
   assert.equal(regionFromCountry('Singapore'), 'Asia');
   assert.equal(regionFromCountry('United States'), 'North America');
+  assert.equal(regionFromCountry('Iran (Islamic Republic of)'), 'Middle East');
+  assert.equal(regionFromCountry('Australia'), 'Asia');
+  assert.equal(regionFromCountry('NZ'), 'Asia');
+  assert.equal(regionFromCountry('South Africa'), 'Asia');
+  assert.equal(regionFromCountry('TÜRKIYE'), 'Europe');
   assert.equal(regionFromCountry(''), 'Other');
 });
 

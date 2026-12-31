@@ -39,6 +39,15 @@ fn should_fast_fail(failed_rounds: u32, successful_rounds: usize) -> bool {
     successful_rounds == 0 && failed_rounds >= FAST_FAIL_ROUNDS
 }
 
+/// Bulk rounds use a short 2 s timeout for speed, so a slow-but-alive
+/// config can fail every bulk round. Before bulk may persist it as
+/// dead, one confirmation round with a generous timeout must also
+/// fail; a success there reports the node alive-but-unstable.
+fn bulk_needs_confirmation(bulk: bool, successful_rounds: usize) -> bool {
+    bulk && successful_rounds == 0
+}
+const BULK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(6);
+
 fn stability_verdict(
     expected_rounds: u32,
     round_medians: &[f64],
@@ -144,9 +153,24 @@ pub async fn probe_node_mode(
                     last_err = format!("{e:#}");
                     failed_samples += crate::health::RTT_SAMPLES as f64;
                     failed_rounds += 1;
-                    if should_fast_fail(failed_rounds, medians.len()) {
+                    if !bulk && should_fast_fail(failed_rounds, medians.len()) {
                         break;
                     }
+                }
+            }
+        }
+        if bulk_needs_confirmation(bulk, medians.len()) {
+            match crate::health::probe_via_socks_stats(port, BULK_CONFIRM_TIMEOUT).await {
+                Ok(stats) => {
+                    medians.push(stats.median_ms);
+                    // Count the confirmation as one successful round;
+                    // the failed bulk rounds stay in the loss figure,
+                    // so the verdict is alive-but-unstable, never green.
+                    failed_samples = (rounds as f64 - 1.0) * crate::health::RTT_SAMPLES as f64
+                        + stats.loss_percent / 100.0 * crate::health::RTT_SAMPLES as f64;
+                }
+                Err(e) => {
+                    last_err = format!("{e:#}");
                 }
             }
         }
@@ -263,6 +287,14 @@ mod stability_tests {
         assert!(should_fast_fail(2, 0));
         assert!(!should_fast_fail(2, 1));
         assert!(!should_fast_fail(5, 3));
+    }
+
+    #[test]
+    fn bulk_dead_verdict_needs_long_confirmation() {
+        assert!(bulk_needs_confirmation(true, 0));
+        assert!(!bulk_needs_confirmation(true, 1));
+        assert!(!bulk_needs_confirmation(false, 0));
+        assert!(BULK_CONFIRM_TIMEOUT > Duration::from_secs(2));
     }
 
     #[test]

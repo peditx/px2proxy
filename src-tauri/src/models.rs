@@ -149,16 +149,16 @@ impl Region {
     /// Grouping region for a country name or ISO code (as returned by
     /// ip-api, e.g. "Germany", or typed by the user, e.g. "DE").
     pub fn from_country(country: &str) -> Region {
-        let c = country.trim().to_ascii_lowercase();
+        let c = country.trim().to_lowercase();
         let c = c.as_str();
         if matches!(c,
             "de"|"germany"|"fr"|"france"|"gb"|"uk"|"united kingdom"|"nl"|"netherlands"|"pl"|"poland"|"se"|"sweden"|"it"|"italy"|"es"|"spain"|"tr"|"turkey"|"türkiye"|"ru"|"russia"|"ua"|"ukraine"|"cz"|"czechia"|"czech republic"|"fi"|"finland"|"no"|"norway"|"dk"|"denmark"|"at"|"austria"|"ch"|"switzerland"|"be"|"belgium"|"ie"|"ireland"|"pt"|"portugal"|"gr"|"greece"|"ro"|"romania"|"hu"|"hungary"|"bg"|"bulgaria"|"hr"|"croatia"|"sk"|"slovakia"|"si"|"slovenia"|"lt"|"lithuania"|"lv"|"latvia"|"ee"|"estonia"|"is"|"iceland"|"lu"|"luxembourg"|"mt"|"malta"|"cy"|"cyprus"|"al"|"albania"|"rs"|"serbia"|"ba"|"bosnia and herzegovina"|"me"|"montenegro"|"mk"|"north macedonia"|"md"|"moldova"|"by"|"belarus") {
             Region::Europe
         } else if matches!(c,
-            "ae"|"united arab emirates"|"ir"|"iran"|"qa"|"qatar"|"om"|"oman"|"kw"|"kuwait"|"bh"|"bahrain"|"jo"|"jordan"|"iq"|"iraq"|"il"|"israel"|"sa"|"saudi arabia"|"eg"|"egypt"|"lb"|"lebanon"|"ps"|"palestine"|"sy"|"syria"|"ye"|"yemen") {
+            "ae"|"united arab emirates"|"ir"|"iran"|"iran (islamic republic of)"|"qa"|"qatar"|"om"|"oman"|"kw"|"kuwait"|"bh"|"bahrain"|"jo"|"jordan"|"iq"|"iraq"|"il"|"israel"|"sa"|"saudi arabia"|"eg"|"egypt"|"lb"|"lebanon"|"ps"|"palestine"|"sy"|"syria"|"ye"|"yemen") {
             Region::MiddleEast
         } else if matches!(c,
-            "cn"|"china"|"jp"|"japan"|"kr"|"south korea"|"korea"|"sg"|"singapore"|"in"|"india"|"hk"|"hong kong"|"tw"|"taiwan"|"th"|"thailand"|"my"|"malaysia"|"id"|"indonesia"|"vn"|"vietnam"|"ph"|"philippines"|"pk"|"pakistan"|"bd"|"bangladesh"|"lk"|"sri lanka"|"np"|"nepal"|"kz"|"kazakhstan"|"uz"|"uzbekistan"|"ge"|"georgia"|"am"|"armenia"|"az"|"azerbaijan"|"mn"|"mongolia"|"kh"|"cambodia"|"mm"|"myanmar"|"la"|"laos"|"bn"|"brunei") {
+            "cn"|"china"|"jp"|"japan"|"kr"|"south korea"|"korea"|"sg"|"singapore"|"in"|"india"|"hk"|"hong kong"|"tw"|"taiwan"|"th"|"thailand"|"my"|"malaysia"|"id"|"indonesia"|"vn"|"vietnam"|"ph"|"philippines"|"pk"|"pakistan"|"bd"|"bangladesh"|"lk"|"sri lanka"|"np"|"nepal"|"kz"|"kazakhstan"|"uz"|"uzbekistan"|"ge"|"georgia"|"am"|"armenia"|"az"|"azerbaijan"|"mn"|"mongolia"|"kh"|"cambodia"|"mm"|"myanmar"|"la"|"laos"|"bn"|"brunei"|"au"|"australia"|"nz"|"new zealand"|"za"|"south africa") {
             Region::Asia
         } else if matches!(c,
             "us"|"usa"|"united states"|"ca"|"canada"|"br"|"brazil"|"mx"|"mexico"|"ar"|"argentina"|"cl"|"chile"|"co"|"colombia"|"pe"|"peru") {
@@ -398,7 +398,8 @@ impl ProxyNode {
         self.detected_country = clean(self.detected_country.as_deref()).map(String::from);
         let effective = clean(self.manual_country.as_deref())
             .or_else(|| clean(subscription_country))
-            .or_else(|| clean(self.detected_country.as_deref()));
+            .or_else(|| clean(self.detected_country.as_deref()))
+            .or_else(|| (self.core == CoreEngine::Aether).then_some("Cloudflare"));
         self.country = effective.unwrap_or_default().to_string();
         self.region = self
             .manual_region
@@ -1182,16 +1183,22 @@ impl Store {
         if remap.is_empty(){return false;}
         for f in self.favorites.iter_mut(){if let Some(id)=remap.get(f){*f=id.clone();}}
         self.dedupe_favorites();
-        for (old,new) in remap{if let Some(rule)=self.app_rules.remove(&old){self.app_rules.entry(new).or_insert(rule);}}
+        for (old,new) in remap{if let Some(rule)=self.app_rules.remove(&old){let rank=|r:&AppRuleState|match r.action{RoutingAction::Block=>2,RoutingAction::Proxy=>1,RoutingAction::Direct=>0};match self.app_rules.get(&new){Some(cur) if rank(cur)>=rank(&rule)=>{},_=>{self.app_rules.insert(new,rule);}}}}
         self.custom_services.len()!=before
     }
     pub fn add_custom_service(&mut self,app:ServiceApp)->String{
-        // Discord is a built-in service. A scanned/manual duplicate must
-        // never create a second, UI-hidden identity whose rule shadows
-        // (or replaces) the built-in `discord` rule.
+        self.add_custom_service_with_catalog(app,&[])
+    }
+    pub fn add_custom_service_with_catalog(&mut self,app:ServiceApp,catalog:&[ServiceApp])->String{
+        // A scanned/manual duplicate of ANY built-in (same exe or Steam
+        // id) must never create a second, UI-hidden identity whose rule
+        // shadows the built-in rule. Discord keeps its legacy migration.
         if app.executables.iter().any(|e|e.eq_ignore_ascii_case("Discord.exe")){
             self.migrate_legacy_service_ids();
             return "discord".to_string();
+        }
+        if let Some(builtin)=catalog.iter().find(|b|b.id!=app.id&&b.is_custom!=Some(true)&&((app.steam_app_id.is_some()&&b.steam_app_id==app.steam_app_id)||b.executables.iter().any(|e|app.executables.iter().any(|a|a.eq_ignore_ascii_case(e))))){
+            return builtin.id.clone();
         }
         self.dedupe_custom_services();
         let key=Self::service_identity(&app);
@@ -1691,6 +1698,25 @@ mod tests {
         assert_eq!(n.region, Region::Asia);
         assert_eq!(Region::from_country("DE"), Region::Europe);
         assert_eq!(Region::from_country("United Arab Emirates"), Region::MiddleEast);
+        assert_eq!(Region::from_country("Iran (Islamic Republic of)"), Region::MiddleEast);
+        assert_eq!(Region::from_country("TÜRKIYE"), Region::Europe);
+        assert_eq!(Region::from_country("Australia"), Region::Asia);
+        assert_eq!(Region::from_country("NZ"), Region::Asia);
+        assert_eq!(Region::from_country("South Africa"), Region::Asia);
+        let mut warp = node("w"); warp.core = CoreEngine::Aether; warp.country = "Cloudflare".into();
+        warp.refresh_country_grouping(None);
+        assert_eq!(warp.country, "Cloudflare");
+    }
+
+    #[test]
+    fn dedupe_keeps_strongest_duplicate_rule() {
+        let mut store = Store::default();
+        let svc = |id: &str| serde_json::from_value::<ServiceApp>(serde_json::json!({"id":id,"name":id,"category":"games","logoKey":"","brandColor":"","executables":["Same.exe"],"domains":[]})).unwrap();
+        store.custom_services = vec![svc("a"), svc("b")];
+        store.app_rules.insert("a".into(), AppRuleState { action: RoutingAction::Direct, ..Default::default() });
+        store.app_rules.insert("b".into(), AppRuleState { action: RoutingAction::Block, ..Default::default() });
+        assert!(store.dedupe_custom_services());
+        assert_eq!(store.app_rules["a"].action, RoutingAction::Block);
     }
 
     #[test]
@@ -1971,6 +1997,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn duplicate_exe_canonicalizes_to_any_builtin(){
+        let mut store=Store::default();
+        let builtin=ServiceApp{id:"steam".into(),name:"Steam".into(),category:ServiceCategory::Launchers,logo_key:String::new(),brand_color:String::new(),executables:vec!["steam.exe".into()],domains:vec![],steam_app_id:None,icon_url:None,icon_slug:None,udp_recommended:None,default_routing_mode:None,region_blocked:None,is_custom:None,website_only:None};
+        let dup=ServiceApp{id:"scan-1".into(),executables:vec!["STEAM.EXE".into()],is_custom:Some(true),..builtin.clone()};
+        assert_eq!(store.add_custom_service_with_catalog(dup,&[builtin]),"steam");
+        assert!(store.custom_services.is_empty());
+    }
     #[test]
     fn favorites_dedupe_toggle_and_bulk_add() {
         let mut store = Store::default();

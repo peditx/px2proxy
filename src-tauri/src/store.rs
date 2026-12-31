@@ -277,6 +277,10 @@ mod tests {
         let loaded = file.load().unwrap();
         assert!(loaded.nodes.is_empty());
         assert!(!file.path.exists(), "corrupt file moved aside, not overwritten");
+        let quarantined: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corrupt")).collect();
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(fs::read_to_string(quarantined[0].path()).unwrap(), "garbage");
         let _ = fs::remove_dir_all(&dir);
     }
 

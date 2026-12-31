@@ -26,6 +26,8 @@ interface NodesViewProps {
   nodeFavorites: string[];
   onToggleNodeFavorite: (id:string)=>void;
   onProbeAll: () => void;
+  onProbeNode: (id: string) => void;
+  probingNodeId: string | null;
   isProbing: boolean;
   probeProgress?: {done:number;total:number};
 }
@@ -370,10 +372,11 @@ const AetherFields: React.FC<{
 /** Edit an existing profile: name/host/port/region/core, optionally re-import
  *  credentials from a fresh share link. Persists via the backend save_node upsert. */
 const EditNodeModal: React.FC<{
+  t: TranslationDict;
   node: ProxyNode;
   onClose: () => void;
   onSaved: (node: ProxyNode) => void;
-}> = ({ node, onClose, onSaved }) => {
+}> = ({ t, node, onClose, onSaved }) => {
   const [name, setName] = useState(node.name);
   const [host, setHost] = useState(node.host);
   const [port, setPort] = useState(node.port);
@@ -451,11 +454,11 @@ const EditNodeModal: React.FC<{
       <div className="chamfer-card panel-ridge flex max-h-[88dvh] w-full max-w-lg flex-col overflow-hidden border border-[#2F3C50] bg-[#0E131B]">
         <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
           <h2 className="font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
-            Edit Profile
+            {t.profiles.editProfile}
           </h2>
           <button
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t.profiles.close}
             className="rounded-md p-1.5 text-[#8B97AA] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
           >
             ✕
@@ -469,11 +472,11 @@ const EditNodeModal: React.FC<{
           )}
           <div className="grid grid-cols-2 gap-3">
             <div className="col-span-2">
-              <label className="text-[11px] text-[#9BA6B6]">Profile Name</label>
+              <label className="text-[11px] text-[#9BA6B6]">{t.profiles.profileName}</label>
               <input value={name} onChange={(e) => setName(e.target.value)} className={inputCls} />
             </div>
             <div>
-              <label className="text-[11px] text-[#9BA6B6]">Core Engine</label>
+              <label className="text-[11px] text-[#9BA6B6]">{t.profiles.coreEngine}</label>
               <select
                 value={core}
                 onChange={(e) => setCore(e.target.value as CoreEngine)}
@@ -485,12 +488,12 @@ const EditNodeModal: React.FC<{
               </select>
             </div>
             <div>
-              <label className="text-[11px] text-[#9BA6B6]">Country (blank = auto by exit IP)</label>
+              <label className="text-[11px] text-[#9BA6B6]">{t.profiles.countryBlankAuto}</label>
               <input
                 value={manualCountry}
                 onChange={(e) => setManualCountry(e.target.value)}
                 list="px2-country-suggestions"
-                placeholder={node.detectedCountry ? `Auto: ${node.detectedCountry}` : 'Auto (run ping test)'}
+                placeholder={node.detectedCountry ? `${t.profiles.auto}: ${node.detectedCountry}` : t.profiles.autoRunPing}
                 className={inputCls}
               />
               <datalist id="px2-country-suggestions">
@@ -498,18 +501,18 @@ const EditNodeModal: React.FC<{
               </datalist>
               {node.exitIp && (
                 <p className="mt-1 font-mono text-[10px] text-[#6C7787]">
-                  Exit IP {node.exitIp}{node.detectedCountry ? ` · ${node.detectedCountry}` : ''}
+                  {t.profiles.exitIp} {node.exitIp}{node.detectedCountry ? ` · ${node.detectedCountry}` : ''}
                 </p>
               )}
             </div>
             <div>
-              <label className="text-[11px] text-[#9BA6B6]">Region group</label>
+              <label className="text-[11px] text-[#9BA6B6]">{t.profiles.regionGroup}</label>
               <select
                 value={region}
                 onChange={(e) => setRegion(e.target.value as ProxyNode['region'] | 'Auto')}
                 className={inputCls}
               >
-                <option value="Auto">Auto (from country)</option>
+                <option value="Auto">{t.profiles.autoFromCountry}</option>
                 {NODE_REGIONS.map((r) => (
                   <option key={r} value={r}>{r}</option>
                 ))}
@@ -518,11 +521,11 @@ const EditNodeModal: React.FC<{
             {core !== 'aether' && (
               <>
                 <div>
-                  <label className="text-[11px] text-[#9BA6B6]">Host / IP</label>
+                  <label className="text-[11px] text-[#9BA6B6]">{t.profiles.hostIp}</label>
                   <input dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} className={`${inputCls} font-mono`} />
                 </div>
                 <div>
-                  <label className="text-[11px] text-[#9BA6B6]">Port</label>
+                  <label className="text-[11px] text-[#9BA6B6]">{t.profiles.port}</label>
                   <input
                     dir="ltr"
                     type="number"
@@ -590,9 +593,10 @@ const EditNodeModal: React.FC<{
  *  standalone client — no server to fill in — so this is a self-contained form
  *  with just a name and the full tunnel-option panel. */
 const AetherModal: React.FC<{
+  t: TranslationDict;
   onClose: () => void;
   onSaved: (node: ProxyNode) => void;
-}> = ({ onClose, onSaved }) => {
+}> = ({ t, onClose, onSaved }) => {
   const [name, setName] = useState('');
   const [aether, setAether] = useState<AetherOptions>(DEFAULT_AETHER);
   const [busy, setBusy] = useState(false);
@@ -639,11 +643,11 @@ const AetherModal: React.FC<{
         <div className="flex items-center justify-between border-b border-[#212A39] bg-[#0A0D13] px-5 py-3.5">
           <h2 className="flex items-center gap-2 font-display text-base font-bold uppercase tracking-wide text-[#F1F5F9]">
             <Cloud className="h-4 w-4 text-[#A3E635]" />
-            Add WARP (Aether)
+            {t.profiles.addWarpTitle}
           </h2>
           <button
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t.profiles.close}
             className="rounded-md p-1.5 text-[#8B97AA] hover:bg-[#1A2230] hover:text-[#F1F5F9]"
           >
             ✕
@@ -709,6 +713,8 @@ export const NodesView: React.FC<NodesViewProps> = ({
   nodeFavorites,
   onToggleNodeFavorite,
   onProbeAll,
+  onProbeNode,
+  probingNodeId,
   isProbing,
   probeProgress,
 }) => {
@@ -788,7 +794,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
                 <tr key={node.id} className={selected ? 'bg-[#121A14]' : 'hover:bg-[#141B26]'}>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1.5 font-display text-sm font-semibold text-[#F1F5F9]">
-                      <button onClick={()=>onToggleNodeFavorite(node.id)} aria-label="Toggle favorite config" title="Favorite" className="shrink-0 text-white/70 hover:text-[#FACC15]"><Star className={`h-4 w-4 ${nodeFavorites.includes(node.id)?'fill-[#FACC15] text-[#FACC15]':''}`}/></button><span className="min-w-0 break-words">{node.name}</span><button onClick={() => { if (window.confirm(`${t.profiles.deleteConfig}: ${node.name}?`)) onDeleteNode(node.id); }} aria-label={`${t.profiles.deleteConfig}: ${node.name}`} title={t.profiles.deleteConfig} className="inline-flex shrink-0 items-center gap-1 rounded border border-[#EF4444]/40 px-1.5 py-0.5 text-[10px] font-medium text-[#F87171] hover:bg-[#EF4444]/10"><Trash2 className="h-3.5 w-3.5" /><span>{t.profiles.deleteConfig}</span></button>
+                      <button onClick={()=>onToggleNodeFavorite(node.id)} aria-label={t.profiles.toggleFavorite} title={t.profiles.favorite} className="shrink-0 text-white/70 hover:text-[#FACC15]"><Star className={`h-4 w-4 ${nodeFavorites.includes(node.id)?'fill-[#FACC15] text-[#FACC15]':''}`}/></button><span className="min-w-0 break-words">{node.name}</span><button onClick={() => { if (window.confirm(`${t.profiles.deleteConfig}: ${node.name}?`)) onDeleteNode(node.id); }} aria-label={`${t.profiles.deleteConfig}: ${node.name}`} title={t.profiles.deleteConfig} className="inline-flex shrink-0 items-center gap-1 rounded border border-[#EF4444]/40 px-1.5 py-0.5 text-[10px] font-medium text-[#F87171] hover:bg-[#EF4444]/10"><Trash2 className="h-3.5 w-3.5" /><span>{t.profiles.deleteConfig}</span></button><button onClick={() => onProbeNode(node.id)} disabled={isProbing && probingNodeId !== node.id} aria-label={`${probingNodeId === node.id ? t.profiles.probeCancel : t.profiles.probeOne}: ${node.name}`} title={probingNodeId === node.id ? t.profiles.probeCancel : t.profiles.probeLatency} className="inline-flex shrink-0 items-center gap-1 rounded border border-[#A3E635]/40 px-1.5 py-0.5 text-[10px] font-medium text-[#A3E635] hover:bg-[#A3E635]/10 disabled:cursor-not-allowed disabled:opacity-40"><Activity className={`h-3.5 w-3.5 ${probingNodeId === node.id ? 'animate-pulse' : ''}`} /><span>{probingNodeId === node.id ? t.profiles.probing : t.profiles.probeOne}</span></button>
                     </div>
                     <div className="mt-0.5 font-mono text-[10px] text-[#6C7787]">
                       {node.core === 'aether' ? 'Cloudflare WARP' : `${node.host}:${node.port}`}
@@ -796,8 +802,8 @@ export const NodesView: React.FC<NodesViewProps> = ({
                     </div>
                     <div className="mt-0.5 text-[10px] text-[#8B97AA]">
                       {effectiveCountry(node, subscriptions)
-                        ? `${effectiveCountry(node, subscriptions)} · ${effectiveRegion(node, subscriptions)}${countrySource(node, subscriptions) === 'auto' ? ' (auto)' : countrySource(node, subscriptions) ? ' (manual)' : ''}${node.exitIp ? ` · ${node.exitIp}` : ''}`
-                        : 'Country: auto — run ping test'}
+                        ? `${effectiveCountry(node, subscriptions)} · ${effectiveRegion(node, subscriptions)}${countrySource(node, subscriptions) === 'auto' ? ` (${t.profiles.auto})` : countrySource(node, subscriptions) ? ` (${t.profiles.manual})` : ''}${node.exitIp ? ` · ${node.exitIp}` : ''}`
+                        : t.profiles.countryAutoRunPing}
                     </div>
                     {(status.status === 'connected' || status.status === 'connecting') &&
                       status.nodeSocks?.[node.id] === undefined &&
@@ -856,7 +862,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
                     {(node.stabilityRounds ?? 0) > 0 && ping.ms !== null && (
                       <div className={`mt-0.5 font-mono text-[10px] font-medium ${node.pingStable ? 'text-[#A3E635]' : 'text-[#F59E0B]'}`}>
                         {node.pingStable ? t.profiles.pingStable : t.profiles.pingUnstable}
-                        {` · jitter ${Math.round(node.jitterMs ?? 0)} ms · UDP loss ${Math.round(node.udpLossPercent ?? 0)}%`}
+                        {` · ${t.profiles.jitter} ${Math.round(node.jitterMs ?? 0)} ms · ${t.profiles.udpLoss} ${Math.round(node.udpLossPercent ?? 0)}%`}
                       </div>
                     )}
                   </td>
@@ -868,22 +874,10 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       <button
                         onClick={() => setEditingNode(node)}
                         className="p-1 text-[#6C7787] hover:text-[#A3E635]"
-                        aria-label="Edit profile"
-                        title="Edit profile"
+                        aria-label={t.profiles.editProfile}
+                        title={t.profiles.editProfile}
                       >
                         <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => {
-                          if (window.confirm(`${t.profiles.deleteConfig}: ${node.name}?`)) {
-                            onDeleteNode(node.id);
-                          }
-                        }}
-                        className="p-1 text-[#6C7787] hover:text-[#EF4444]"
-                        aria-label={`${t.profiles.deleteConfig}: ${node.name}`}
-                        title={t.profiles.deleteConfig}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
                       <button
                         onClick={() => onSelectNode(node.id)}
@@ -914,10 +908,11 @@ export const NodesView: React.FC<NodesViewProps> = ({
         <div className="grid w-full min-w-0 grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center lg:w-auto">
           <button
             onClick={onProbeAll}
+            disabled={isProbing && probingNodeId !== null}
             className="inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-2 text-center text-[11px] font-medium leading-tight text-[#F1F5F9] hover:border-[#334155] disabled:opacity-60 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap sm:px-3 sm:text-xs"
           >
             <Activity className="h-3.5 w-3.5 text-[#A3E635]" />
-            <span>{isProbing ? `${t.profiles.probing} ${probeProgress?.done ?? 0}/${probeProgress?.total ?? 0} · Cancel` : t.profiles.probeLatency}</span>
+            <span>{isProbing ? `${t.profiles.probing} ${probeProgress?.done ?? 0}/${probeProgress?.total ?? 0} · ${t.profiles.probeCancel}` : t.profiles.probeLatency}</span>
           </button>
           <button
             onClick={() => setGroupPing((v) => !v)}
@@ -930,10 +925,10 @@ export const NodesView: React.FC<NodesViewProps> = ({
           >
             <span>{t.profiles.groupByPing}</span>
           </button>
-          <button onClick={()=>setOnlyFavorites(v=>!v)} aria-pressed={onlyFavorites} className={`inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border px-2 text-center text-[11px] leading-tight sm:h-8.5 sm:px-3 sm:text-xs ${onlyFavorites?'border-[#FACC15]/60 text-[#FACC15]':'border-[#242E3F] text-[#F1F5F9]'}`}><Star className="h-3.5 w-3.5"/>Favorites</button>
+          <button onClick={()=>setOnlyFavorites(v=>!v)} aria-pressed={onlyFavorites} className={`inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border px-2 text-center text-[11px] leading-tight sm:h-8.5 sm:px-3 sm:text-xs ${onlyFavorites?'border-[#FACC15]/60 text-[#FACC15]':'border-[#242E3F] text-[#F1F5F9]'}`}><Star className="h-3.5 w-3.5"/>{t.profiles.favorites}</button>
           <button
             onClick={() => setShowAetherModal(true)}
-            title="Add a Cloudflare WARP node (Aether) — no server needed"
+            title={t.profiles.addWarpTitle}
             className="inline-flex h-9 min-w-0 items-center justify-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-2 text-center text-[11px] font-medium leading-tight text-[#F1F5F9] hover:border-[#A3E635] disabled:opacity-60 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap sm:px-3 sm:text-xs"
           >
             <Cloud className="h-3.5 w-3.5 text-[#A3E635]" />
@@ -944,7 +939,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
             className="chamfer-sm order-first col-span-2 inline-flex h-10 min-w-0 items-center justify-center gap-1.5 bg-[#A3E635] px-4 text-center font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264] sm:order-none sm:col-span-1 sm:h-8.5 sm:shrink-0 sm:whitespace-nowrap"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Import / Subscribe</span>
+            <span>{t.profiles.importSubscribe}</span>
           </button>
         </div>
       </div>
@@ -968,25 +963,25 @@ export const NodesView: React.FC<NodesViewProps> = ({
                       </span>
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[10px] text-[#6C7787]">
-                      {sub.userAgent} · {sub.nodeCount} nodes · {sub.lastUpdated}
+                      {sub.userAgent} · {sub.nodeCount} {t.profiles.nodes} · {sub.lastUpdated}
                     </div>
                     <div className="mt-1 text-[10px] text-[#8B97AA]">
-                      Country: {subscriptionCountry(sub, nodes) ?? 'auto — run ping test'}
-                      {sub.manualCountry ? ' (manual)' : subscriptionCountry(sub, nodes) ? ' (auto)' : ''}
+                      {t.profiles.country}: {subscriptionCountry(sub, nodes) === 'Mixed' ? t.profiles.mixed : subscriptionCountry(sub, nodes) ?? t.profiles.autoRunPing}
+                      {sub.manualCountry ? ` (${t.profiles.manual})` : subscriptionCountry(sub, nodes) ? ` (${t.profiles.auto})` : ''}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <button
                       onClick={() => onSyncSubscription(sub.id)}
                       className="rounded border border-[#242E3F] bg-[#07090D] px-2 py-1 text-[10px] font-medium text-[#CBD5E1] hover:border-[#A3E635] hover:text-[#A3E635]"
-                      title="Sync subscription"
+                      title={t.profiles.syncSubscription}
                     >
                       <RefreshCw className="h-3 w-3" />
                     </button>
                     <button
                       onClick={() => onDeleteSubscription(sub.id)}
                       className="rounded border border-[#242E3F] bg-[#07090D] px-2 py-1 text-[#6C7787] hover:border-[#EF4444]/60 hover:text-[#F87171]"
-                      title="Delete subscription"
+                      title={t.profiles.deleteSubscription}
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>
@@ -997,8 +992,8 @@ export const NodesView: React.FC<NodesViewProps> = ({
                     value={subCountryDraft[sub.id] ?? sub.manualCountry ?? ''}
                     onChange={(e)=>setSubCountryDraft((d)=>({...d,[sub.id]:e.target.value}))}
                     list="px2-country-suggestions"
-                    placeholder="Subscription country (blank = auto)"
-                    aria-label="Subscription country"
+                    placeholder={t.profiles.subscriptionCountryBlank}
+                    aria-label={t.profiles.subscriptionCountry}
                     className="h-8 min-w-0 flex-1 rounded-md border border-[#242E3F] bg-[#07090D] px-2 text-[11px] text-[#F1F5F9] placeholder-[#5B677B] focus:border-[#A3E635] focus:outline-none"
                   />
                   <datalist id="px2-country-suggestions">
@@ -1055,7 +1050,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
             ))}
           </div>
           <span className="font-mono text-[11px] tnum text-[#9BA6B6]">
-            {visibleNodes.length} endpoints
+            {visibleNodes.length} {t.profiles.endpoints}
           </span>
         </div>
       </section>
@@ -1065,13 +1060,13 @@ export const NodesView: React.FC<NodesViewProps> = ({
         <table className="w-full min-w-[760px] border-collapse text-xs">
           <thead>
             <tr className="border-b border-[#212A39] text-[10px] font-semibold uppercase tracking-wider text-[#6C7787]">
-              <th className="px-4 py-2.5 text-start">Profile</th>
-              <th className="px-4 py-2.5 text-start">Protocol / Core</th>
-              <th className="px-4 py-2.5 text-start">Source</th>
+              <th className="px-4 py-2.5 text-start">{t.profiles.profile}</th>
+              <th className="px-4 py-2.5 text-start">{t.profiles.protocolCore}</th>
+              <th className="px-4 py-2.5 text-start">{t.profiles.source}</th>
               <th className="px-4 py-2.5 text-end">{t.profiles.tcping}</th>
               <th className="px-4 py-2.5 text-end">{t.profiles.realPing}</th>
-              <th className="px-4 py-2.5 text-end">Loss</th>
-              <th className="px-4 py-2.5 text-end">Action</th>
+              <th className="px-4 py-2.5 text-end">{t.profiles.loss}</th>
+              <th className="px-4 py-2.5 text-end">{t.profiles.action}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#1A2230]">
@@ -1093,8 +1088,8 @@ export const NodesView: React.FC<NodesViewProps> = ({
                   <div className="flex flex-col items-center gap-3">
                     <p className="max-w-md text-xs leading-relaxed text-[#8B97AA]">
                       {nodes.length === 0
-                        ? 'No profiles yet. Add a Cloudflare WARP node — no server needed — or import your own server configs.'
-                        : 'No profiles match the current filter.'}
+                        ? t.profiles.noProfiles
+                        : t.profiles.noProfilesFilter}
                     </p>
                     {nodes.length === 0 && (
                       <div className="flex flex-wrap justify-center gap-2">
@@ -1103,14 +1098,14 @@ export const NodesView: React.FC<NodesViewProps> = ({
                           className="chamfer-sm inline-flex h-8.5 items-center gap-1.5 bg-[#A3E635] px-4 font-display text-xs font-bold uppercase tracking-wide text-[#07090D] hover:bg-[#BEF264]"
                         >
                           <Cloud className="h-3.5 w-3.5" />
-                          Add WARP (Aether)
+                          {t.profiles.addWarpTitle}
                         </button>
                         <button
                           onClick={() => setShowImportModal(true)}
                           className="inline-flex h-8.5 items-center gap-1.5 rounded-md border border-[#242E3F] bg-[#0E131B] px-3 text-xs font-medium text-[#F1F5F9] hover:border-[#334155]"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          Import / Subscribe
+                          {t.profiles.importSubscribe}
                         </button>
                       </div>
                     )}
@@ -1131,6 +1126,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
 
       {showAetherModal && (
         <AetherModal
+          t={t}
           onClose={() => setShowAetherModal(false)}
           onSaved={(node) => onImportNodes([node])}
         />
@@ -1138,6 +1134,7 @@ export const NodesView: React.FC<NodesViewProps> = ({
 
       {editingNode && (
         <EditNodeModal
+          t={t}
           node={editingNode}
           onClose={() => setEditingNode(null)}
           onSaved={(node) => onImportNodes([node])}

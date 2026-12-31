@@ -38,7 +38,7 @@ test('CS2 skin markets are website-only with domains and artwork sources', () =>
 test('Discord update/gateway domains route with the app', () => {
   const discord = DEFAULT_SERVICES.find((s) => s.id === 'discord');
   assert.ok(discord);
-  for (const d of ['discord.com','updates.discord.com','gateway.discord.gg','discordapp.com']) assert.ok(discord.domains.includes(d), d);
+  for (const d of ['discord.com','updates.discord.com','gateway.discord.gg','discordapp.com','discord-attachments-uploads-prd.storage.googleapis.com']) assert.ok(discord.domains.includes(d), d);
   assert.ok(discord.executables.includes('Discord.exe'));
   assert.equal(discord.defaultRoutingMode, 'full');
 });

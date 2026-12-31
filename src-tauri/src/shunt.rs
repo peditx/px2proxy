@@ -54,6 +54,9 @@ pub const SHUNT_DOMAINS: &[&str] = &[
     "discord.media",
     "discordapp.com",
     "discordapp.net",
+    // Discord attachment upload bytes (signed GCS URL); exact host only,
+    // never the shared storage.googleapis.com suffix.
+    "discord-attachments-uploads-prd.storage.googleapis.com",
     "ea.com",
     "eapressportal.com",
     "epicgames.com",
@@ -271,6 +274,9 @@ mod tests {
         assert!(!domain_matches("akamaized.net"));
         assert!(shunt_proxies(false, 443, Some("discord.com")));
         assert!(shunt_proxies(false, 443, Some("gateway.discord.gg")));
+        assert!(shunt_proxies(false, 443, Some("discord-attachments-uploads-prd.storage.googleapis.com")));
+        assert!(!domain_matches("storage.googleapis.com"));
+        assert!(!domain_matches("other.storage.googleapis.com"));
         assert!(!shunt_proxies(false, 443, Some("example.com")));
         assert!(!shunt_proxies(false, 443, None));
         // Suffix match must not swallow lookalike hosts.

@@ -1,11 +1,11 @@
 //! Shared application state.
-use crate::models::{ConnStatusPayload, HealthSnapshot, ServiceApp, Store};
+use crate::models::{ConnStatusPayload, HealthSnapshot, ProbeProgress, ServiceApp, Store};
 use crate::proxy::{RunningProxy, UpstreamRef};
 use crate::store::StoreFile;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{broadcast, Mutex, RwLock};
 
 /// One managed core child process.
@@ -75,6 +75,91 @@ pub struct SystemProxyBackup {
     pub proxy_override: Option<String>,
 }
 
+/// Handle for the one profile-probe session allowed at a time.
+///
+/// Single-node and bulk probes share ephemeral cores and the same stored
+/// SOCKS ports, so they must never overlap. Each admitted session gets
+/// fresh cancel/progress atomics: a cancel left over from an earlier bulk
+/// test can therefore never poison the next single probe (which used to
+/// synthesize and persist a fake loss=100), and a rejected concurrent
+/// probe cannot reset the running session's progress.
+#[derive(Clone)]
+pub struct ProbeSession {
+    id: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub done: Arc<AtomicUsize>,
+}
+
+impl ProbeSession {
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+}
+
+struct ActiveProbe {
+    id: u64,
+    total: usize,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
+}
+
+#[derive(Default)]
+pub struct ProbeGate {
+    next_id: u64,
+    active: Option<ActiveProbe>,
+    /// Last finished session, kept only so progress polling can report
+    /// its final done/total/cancelled state after it ends.
+    last: Option<ActiveProbe>,
+}
+
+impl ProbeGate {
+    /// Admit a probe session, or `None` when one is already running.
+    pub fn try_begin(&mut self, total: usize) -> Option<ProbeSession> {
+        if self.active.is_some() {
+            return None;
+        }
+        self.next_id += 1;
+        let session = ProbeSession {
+            id: self.next_id,
+            cancel: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicUsize::new(0)),
+        };
+        self.active = Some(ActiveProbe {
+            id: session.id,
+            total,
+            cancel: session.cancel.clone(),
+            done: session.done.clone(),
+        });
+        Some(session)
+    }
+
+    /// Release the gate. A stale session finishing late cannot release
+    /// a newer session's gate.
+    pub fn finish(&mut self, session: &ProbeSession) {
+        if self.active.as_ref().is_some_and(|a| a.id == session.id) {
+            self.last = self.active.take();
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(active) = &self.active {
+            active.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn progress(&self) -> ProbeProgress {
+        match self.active.as_ref().or(self.last.as_ref()) {
+            Some(p) => ProbeProgress {
+                running: self.active.is_some(),
+                done: p.done.load(Ordering::SeqCst),
+                total: p.total,
+                cancelled: p.cancel.load(Ordering::SeqCst),
+            },
+            None => ProbeProgress::default(),
+        }
+    }
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub store_file: StoreFile,
@@ -110,10 +195,7 @@ pub struct AppState {
     pub kill_switch_active: AtomicBool,
     /// Last kill-switch arm failure, surfaced via status payload.
     pub kill_switch_error: RwLock<Option<String>>,
-    pub probe_running: AtomicBool,
-    pub probe_cancel: Arc<AtomicBool>,
-    pub probe_done: Arc<AtomicUsize>,
-    pub probe_total: AtomicUsize,
+    pub probe_gate: StdMutex<ProbeGate>,
 }
 
 impl AppState {
@@ -141,10 +223,7 @@ impl AppState {
             connect_generation: AtomicU64::new(0),
             kill_switch_active: AtomicBool::new(false),
             kill_switch_error: RwLock::new(None),
-            probe_running: AtomicBool::new(false),
-            probe_cancel: Arc::new(AtomicBool::new(false)),
-            probe_done: Arc::new(AtomicUsize::new(0)),
-            probe_total: AtomicUsize::new(0),
+            probe_gate: StdMutex::new(ProbeGate::default()),
         }
     }
 
@@ -187,5 +266,52 @@ impl AppState {
                 (HashMap::new(), active)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_gate_tests {
+    use super::*;
+
+    #[test]
+    fn single_and_bulk_probes_are_mutually_exclusive() {
+        let mut gate = ProbeGate::default();
+        let bulk = gate.try_begin(105).expect("first probe admitted");
+        // A single probe (and a second bulk) must be rejected, not share
+        // ephemeral cores/ports/cancel/progress with the running bulk.
+        assert!(gate.try_begin(1).is_none());
+        assert!(gate.try_begin(105).is_none());
+        gate.finish(&bulk);
+        assert!(gate.try_begin(1).is_some());
+    }
+
+    #[test]
+    fn stale_cancel_never_poisons_next_probe() {
+        let mut gate = ProbeGate::default();
+        let bulk = gate.try_begin(105).unwrap();
+        gate.cancel();
+        assert!(bulk.cancelled());
+        gate.finish(&bulk);
+        // Regression: the next single probe starts un-cancelled, with
+        // fresh progress, instead of inheriting loss=100.
+        let single = gate.try_begin(1).unwrap();
+        assert!(!single.cancelled());
+        assert_eq!(single.done.load(Ordering::SeqCst), 0);
+        let progress = gate.progress();
+        assert!(progress.running && !progress.cancelled && progress.total == 1);
+    }
+
+    #[test]
+    fn cancel_without_running_probe_is_noop_and_stale_finish_is_safe() {
+        let mut gate = ProbeGate::default();
+        gate.cancel();
+        let first = gate.try_begin(1).unwrap();
+        assert!(!first.cancelled());
+        gate.finish(&first);
+        let second = gate.try_begin(1).unwrap();
+        gate.finish(&first); // stale: must not release second's gate
+        assert!(gate.try_begin(1).is_none());
+        gate.finish(&second);
+        assert!(gate.try_begin(1).is_some());
     }
 }

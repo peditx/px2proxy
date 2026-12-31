@@ -1558,6 +1558,9 @@ async fn dispatch(
             to_value(commands::connect(app.clone(), state, opt_arg(args, "nodeId")?).await?)
         }
         "disconnect" => to_value(commands::disconnect(state).await?),
+        "force_disconnect" => {
+            to_value(commands::force_disconnect(app.clone(), state).await?)
+        }
         "health_check" => to_value(commands::health_check(state).await?),
         "probe_node_cmd" => to_value(commands::probe_node_cmd(app.clone(), state, arg(args, "nodeId")?).await?),
         "probe_all" => to_value(commands::probe_all(app.clone(), state).await?),
