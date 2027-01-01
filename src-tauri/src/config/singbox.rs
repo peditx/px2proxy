@@ -115,6 +115,24 @@ fn normalized_host(raw: &str) -> Result<String, String> {
         }
         return Ok(bare.to_string());
     }
+    // IPv6 literal with a zone id (fe80::1%eth0): IpAddr does not parse
+    // the zone, but it is a real server address shape. Accept it here so
+    // the IPv6-protection fast-fail (or the core, when protection is
+    // off) decides its fate, instead of a misleading "embedded port".
+    if let Some((addr, zone)) = bare.split_once('%') {
+        if let Ok(ip) = addr.parse::<std::net::Ipv6Addr>() {
+            if ip.is_unspecified() {
+                return Err("server host is the unspecified address".to_string());
+            }
+            if !zone.is_empty()
+                && zone
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Ok(bare.to_string());
+            }
+        }
+    }
     if bare.contains(':') {
         // A colon means an embedded port (or a broken IPv6 literal); the
         // port has its own field.

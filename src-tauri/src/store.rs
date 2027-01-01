@@ -276,7 +276,12 @@ mod tests {
         fs::write(&file.path, "garbage").unwrap();
         let loaded = file.load().unwrap();
         assert!(loaded.nodes.is_empty());
-        assert!(!file.path.exists(), "corrupt file moved aside, not overwritten");
+        // The corrupt bytes are quarantined below; load() then runs
+        // migrations on the defaults and re-saves, so store.json exists
+        // again — but as valid JSON, never the corrupt content.
+        let raw = fs::read_to_string(&file.path).unwrap();
+        assert_ne!(raw, "garbage");
+        assert!(serde_json::from_str::<Store>(&raw).is_ok());
         let quarantined: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains("corrupt")).collect();
         assert_eq!(quarantined.len(), 1);
