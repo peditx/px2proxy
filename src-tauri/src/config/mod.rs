@@ -98,6 +98,18 @@ pub fn engine_for_node(node: &ProxyNode) -> CoreEngine {
     if reality && node.core != CoreEngine::PattN {
         return CoreEngine::Xray;
     }
+    // XHTTP is Xray-only in the pinned cores: sing-box-extended rejects
+    // the generated xhttp transport as an unknown field at startup, which
+    // would take the whole sing-box process (and every node in it) down.
+    // Route every XHTTP node to Xray (PattN is a patched Xray and keeps
+    // its own core), whatever core the node was imported/stored with.
+    let xhttp = matches!(
+        f.and_then(|f| f.transport),
+        Some(crate::models::TransportKind::Xhttp)
+    );
+    if xhttp && node.core != CoreEngine::PattN {
+        return CoreEngine::Xray;
+    }
     if node.core != CoreEngine::Xray {
         return node.core;
     }
@@ -240,6 +252,18 @@ mod tests {
         .unwrap();
         assert_eq!(engine_for_node(&reality), CoreEngine::Xray);
         assert!(is_external(&reality));
+        // XHTTP+TLS imported/stored as sing-box must still route to Xray:
+        // the pinned sing-box-extended rejects the xhttp transport field.
+        let xhttp_tls = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&path=%2Fxh&sni=example.com#X",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(engine_for_node(&xhttp_tls), CoreEngine::Xray);
+        assert!(is_external(&xhttp_tls));
+        let mut xhttp_singbox = xhttp_tls.clone();
+        xhttp_singbox.core = CoreEngine::SingBox;
+        assert_eq!(engine_for_node(&xhttp_singbox), CoreEngine::Xray);
         node.core = CoreEngine::Aether;
         assert!(is_external(&node));
         // SOCKS5/HTTP protocol nodes join the main sing-box process.

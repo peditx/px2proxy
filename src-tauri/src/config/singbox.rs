@@ -279,15 +279,15 @@ fn validate_transport_tls(node: &ProxyNode, f: &ManualProtocolFields) -> Result<
         return Err("UDP transport is not supported by this config builder".to_string());
     }
     if transport == Some(TransportKind::Xhttp) {
-        if let Some(mode) = non_empty(&f.xhttp_mode) {
-            // "stat" is an Xray-only mode the extended core rejects at
-            // startup; it is dropped (auto) in transport_block. Anything
-            // else unknown skips the node instead of killing the config.
-            let mode = mode.to_ascii_lowercase();
-            if !["auto", "packet-up", "stream-up", "stream-one", "stat"].contains(&mode.as_str()) {
-                return Err(format!("invalid xhttp mode {mode:?}"));
-            }
-        }
+        // XHTTP is Xray-only: the pinned sing-box-extended rejects the
+        // generated xhttp transport as an unknown field at startup.
+        // engine_for_node routes these nodes to Xray; if one still lands
+        // here (stored/manual core), skip it with a clear reason instead
+        // of emitting a config that kills the whole sing-box process.
+        return Err(
+            "XHTTP transport requires Xray; sing-box-extended rejects the xhttp field"
+                .to_string(),
+        );
     }
     if tls_emitted && non_empty(&f.fingerprint).is_some() && valid_fingerprint(f).is_none() {
         log_warn(format!(
@@ -2793,26 +2793,6 @@ fn transport_block(f: &ManualProtocolFields) -> Option<Value> {
             }
             Some(t)
         }
-        Some(crate::models::TransportKind::Xhttp) => {
-            // XHTTP needs sing-box-extended, which rejects an unset padding
-            // range. 100-1000 is Xray's default.
-            let mut t = json!({"type": "xhttp", "x_padding_bytes": "100-1000"});
-            if let Some(path) = non_empty(&f.obfs_password) {
-                t["path"] = json!(path);
-            }
-            if let Some(host) = non_empty(&f.obfs) {
-                t["host"] = json!(host.trim_end_matches('.'));
-            }
-            if let Some(mode) = non_empty(&f.xhttp_mode) {
-                let mode = mode.to_ascii_lowercase();
-                // "stat" is Xray-only and fatal on the extended core;
-                // dropping it falls back to auto negotiation.
-                if mode != "stat" {
-                    t["mode"] = json!(mode);
-                }
-            }
-            Some(t)
-        }
         _ => None,
     }
 }
@@ -3086,7 +3066,7 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_transport_block_is_xhttp() {
+    fn xhttp_node_is_rejected_by_singbox_builder() {
         let node = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&type=xhttp&path=%2Fxhttp&host=cdn.example.com&mode=packet-up&sni=www.microsoft.com&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&sid=abcd&fp=chrome#X")
             .unwrap()
             .unwrap();
@@ -3097,14 +3077,13 @@ mod tests {
             false,
             &Store::default(),
             &[],
-        )
-        .unwrap();
-        let ob = &cfg["outbounds"][0];
-        assert_eq!(ob["type"], "vless");
-        assert_eq!(ob["transport"]["type"], "xhttp");
-        assert_eq!(ob["transport"]["path"], "/xhttp");
-        assert_eq!(ob["transport"]["host"], "cdn.example.com");
-        assert_eq!(ob["transport"]["mode"], "packet-up");
+        );
+        // Regression: sing-box-extended rejects the xhttp transport as an
+        // unknown field, so the builder must refuse the node (it routes
+        // to Xray via engine_for_node) instead of emitting it.
+        let err = cfg.unwrap_err().to_string();
+        assert!(err.contains("XHTTP"), "{err}");
+        assert!(validate_node(&node).is_err());
     }
 
     fn svc(id: &str, exes: &[&str]) -> ServiceApp {
@@ -4679,18 +4658,16 @@ mod tests {
     }
 
     #[test]
-    fn xhttp_stat_dropped_unknown_mode_skips_and_bad_fp_dropped() {
-        let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&path=%2Fx&mode=stat&sni=example.com&fp=chrome120#X");
-        let ob = &cfg["outbounds"][0];
-        assert!(ob["transport"].get("mode").is_none());
-        assert!(
-            ob["tls"].get("utls").is_none(),
-            "invalid fp dropped, node kept"
-        );
-        let bad = parse_uri("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&mode=bogus#X")
-            .unwrap()
-            .unwrap();
-        assert!(validate_node(&bad).is_err());
+    fn xhttp_rejected_and_bad_fp_dropped() {
+        // Any XHTTP node is refused by the sing-box builder (Xray-only),
+        // whatever its mode; it must never reach the generated config.
+        for uri in [
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&path=%2Fx&mode=stat&sni=example.com&fp=chrome120#X",
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&type=xhttp&mode=bogus#X",
+        ] {
+            let node = parse_uri(uri).unwrap().unwrap();
+            assert!(validate_node(&node).is_err(), "{uri}");
+        }
         // Extended fingerprint list + case/dot normalisation.
         let cfg = cfg_of("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.com.&fp=Chrome_PQ_PSK#X");
         let ob = &cfg["outbounds"][0];

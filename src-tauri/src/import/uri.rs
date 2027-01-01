@@ -341,8 +341,12 @@ fn parse_vless(base: &str, name: &str) -> Result<ProxyNode> {
         f.cipher = Some(enc.trim().to_string());
     }
     // Reality always runs on Xray (engine_for_node forces it anyway);
-    // ws historically too. XHTTP+TLS stays on sing-box (extended build).
-    let core = if transport == TransportKind::Ws || tls == TlsKind::Reality {
+    // ws historically too, and XHTTP is Xray-only (the pinned
+    // sing-box-extended rejects the xhttp transport field).
+    let core = if transport == TransportKind::Ws
+        || transport == TransportKind::Xhttp
+        || tls == TlsKind::Reality
+    {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -440,7 +444,10 @@ fn parse_vmess(base: &str, name: &str) -> Result<ProxyNode> {
     } else {
         format!("{host}:{port}")
     };
-    let core = if transport == TransportKind::Ws || tls == TlsKind::Reality {
+    let core = if transport == TransportKind::Ws
+        || transport == TransportKind::Xhttp
+        || tls == TlsKind::Reality
+    {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -511,7 +518,7 @@ fn parse_trojan(base: &str, name: &str) -> Result<ProxyNode> {
             .map(|m| m.trim().to_ascii_lowercase())
             .filter(|m| !m.is_empty() && m != "stat");
     }
-    let core = if tls == TlsKind::Reality {
+    let core = if transport == TransportKind::Xhttp || tls == TlsKind::Reality {
         CoreEngine::Xray
     } else {
         CoreEngine::SingBox
@@ -1013,7 +1020,8 @@ mod tests {
             .unwrap();
         let f = n.manual_fields.unwrap();
         assert_eq!(f.transport, Some(TransportKind::Xhttp));
-        assert_eq!(f.xhttp_mode, None); // stat is not a sing-box mode
+        assert_eq!(f.xhttp_mode, None); // stat is dropped on import
+        assert_eq!(n.core, CoreEngine::Xray); // XHTTP is Xray-only
         for t in ["kcp", "quic", "mkcp"] {
             let uri =
                 format!("vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?type={t}#X");

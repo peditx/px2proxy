@@ -80,8 +80,13 @@ fn validate_node_gate(node: &ProxyNode) -> Result<(), String> {
     if node.port == 0 {
         return Err(format!("config {:?}: missing server port", node.name));
     }
-    crate::config::singbox::validate_node(node)
-        .map_err(|e| format!("config {:?}: {e}", node.name))?;
+    // sing-box validation only for nodes that will actually run there:
+    // Xray-only shapes (XHTTP, Reality) are rejected by the sing-box
+    // builder by design and are dry-run through the Xray builder below.
+    if crate::config::is_singbox_family(node) {
+        crate::config::singbox::validate_node(node)
+            .map_err(|e| format!("config {:?}: {e}", node.name))?;
+    }
     crate::config::validate_reality(node)?;
     // Dry-run the real engine's config builder where it is pure.
     if matches!(

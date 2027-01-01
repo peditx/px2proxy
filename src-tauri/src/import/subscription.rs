@@ -772,19 +772,22 @@ fn node_from_outbound(ob: &serde_json::Value) -> Option<ProxyNode> {
     } else {
         (server, port)
     };
-    // Reality/WS nodes run on Xray like share-link imports do.
-    let core =
-        if fields.tls == Some(TlsKind::Reality) || fields.transport == Some(TransportKind::Ws) {
-            if proto_type == crate::models::ProtocolType::Hysteria2
-                || proto_type == crate::models::ProtocolType::WireGuard
-            {
-                core
-            } else {
-                CoreEngine::Xray
-            }
-        } else {
+    // Reality/WS/XHTTP nodes run on Xray like share-link imports do
+    // (XHTTP is Xray-only; sing-box-extended rejects its transport field).
+    let core = if fields.tls == Some(TlsKind::Reality)
+        || fields.transport == Some(TransportKind::Ws)
+        || fields.transport == Some(TransportKind::Xhttp)
+    {
+        if proto_type == crate::models::ProtocolType::Hysteria2
+            || proto_type == crate::models::ProtocolType::WireGuard
+        {
             core
-        };
+        } else {
+            CoreEngine::Xray
+        }
+    } else {
+        core
+    };
     Some(ProxyNode {
         id: format!("n-{}", uuid::Uuid::new_v4()),
         name: tag,

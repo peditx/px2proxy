@@ -72,19 +72,16 @@ async fn real_core_carries_tcp_and_udp_through_the_node() {
     let udp_addr2 = port_echo().await;
 
     let id = "b831381d-6324-4d53-ad4f-8cda48b30811";
-    for transport in ["tcp", "tcp-tls", "xhttp", "xhttp-tls"] {
+    // XHTTP is Xray-only: the pinned sing-box-extended rejects the xhttp
+    // transport field on both inbound and outbound, so it is covered by
+    // the Xray config tests, not by this sing-box e2e.
+    for transport in ["tcp", "tcp-tls"] {
         for tun in [false, true] {
             let case = format!("{transport} tun={tun}");
             let (server_port, core_port) = (free_port().await, free_port().await);
             let mut inbound = json!({"type": "vless", "listen": "127.0.0.1",
                 "listen_port": server_port, "users": [{"uuid": id}]});
-            if transport.starts_with("xhttp") {
-                inbound["transport"] = json!({"type": "xhttp", "path": "/x", "x_padding_bytes": "100-1000"});
-            }
             let mut query = "type=tcp".to_string();
-            if transport.starts_with("xhttp") {
-                query = "type=xhttp&path=%2Fx".into();
-            }
             if transport.ends_with("-tls") {
                 let (key, certificate) = tls_keypair(&bin).await;
                 inbound["tls"] = json!({"enabled": true, "key": key, "certificate": certificate});

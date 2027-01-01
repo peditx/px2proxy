@@ -42,7 +42,7 @@ Made by [PeDitX](https://peditx.ir)
 
 ### Protocols & engines
 - VLESS (incl. Reality), VMess, Trojan-GFW, Shadowsocks, Hysteria2, WireGuard, SOCKS5, HTTP.
-- Tunnel engines **sing-box** ([sing-box-extended](https://github.com/shtorm-7/sing-box-extended), for XHTTP) and **Xray-core** are managed as child processes — configs are
+- Tunnel engines **sing-box** ([sing-box-extended](https://github.com/shtorm-7/sing-box-extended); XHTTP nodes run on Xray) and **Xray-core** are managed as child processes — configs are
   generated from your node automatically. **Xray-core, sing-box-extended and Wintun are bundled in the installer** and are
   ready on first launch — no core download is needed to start. PattN and Aether remain
   optional downloads. Every core can be **imported from a local ZIP/EXE file** and

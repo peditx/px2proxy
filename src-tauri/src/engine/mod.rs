@@ -49,7 +49,7 @@ pub const XRAY: CoreSpec = CoreSpec {
 
 pub const SINGBOX: CoreSpec = CoreSpec {
     engine: CoreEngine::SingBox,
-    // sing-box-extended: upstream sing-box has no XHTTP transport. Stored
+    // sing-box-extended (XHTTP nodes route to Xray; see engine_for_node). Stored
     // under its own name so an already installed stock core is not reused.
     bin_name: "sing-box-extended.exe",
     archive_name: "sing-box.exe",
